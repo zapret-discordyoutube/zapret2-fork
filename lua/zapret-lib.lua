@@ -154,14 +154,17 @@ function apply_arg_prefix(desync)
 	if desync.arg.__prefix_applied then return end
 	for a,v in pairs(desync.arg) do
 		local c = string.sub(v,1,1)
-		if c=='#' then
+		if c=='-' and string.sub(v,2,2)=='#' then
+			local blb = blob(desync,string.sub(v,3))
+			desync.arg[a] = tostring(type(blb)=='string' and -#blb or 0)
+		elseif c=='#' then
 			local blb = blob(desync,string.sub(v,2))
 			desync.arg[a] = tostring(type(blb)=='string' and #blb or 0)
 		elseif c=='%' then
 			desync.arg[a] = blob(desync,string.sub(v,2))
 		elseif c=='\\' then
 			c = string.sub(v,2,2);
-			if c=='#' or c=='%' then
+			if c=='#' or c=='%' or c=='-' and string.sub(v,3,3)=='#' then
 				desync.arg[a] = string.sub(v,2)
 			end
 		end
