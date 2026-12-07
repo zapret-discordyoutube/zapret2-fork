@@ -3962,12 +3962,12 @@ function wssize_fixer(ctx, desync)
 - arg: cutoff - the position after which the wsize/scale replacement stops. format is compatible with [range](#in-profile-filters) single position.
 
 The function is similar to wssize with one important difference - when the cutoff condition is reached instead of calling [instance_cutoff](#instance_cutoff)
-function will increase wsize by 2*(orig_scale-scale) times till the end of the connection. If the new value is greater than 65535, 65535 is selected.
+function will increase wsize by `2**(orig_scale-scale)` times till the end of the connection. If the new value is greater than 65535, 65535 is selected.
 If the scale option was not in the SYN packet, or if your scale is no smaller than the original, [instance_cutoff](#instance_cutoff) is executed - nothing else needs to be done.
 
 This allows you to save download speed at the cost of the need to track the connection to the end and increased CPU load.
 If you use [startup scripts](#startup-scripts), you must add the port to `NFQWS2_PORTS_TCP_KEEPALIVE`.
-In the case of your own ip/nf tables rules, you must not use the connbytes filter.
+In the case of your own ip/nf tables rules, you must not use the connbytes filter for outgoing packets.
 On Windows, using `--wf-tcp-out` requires the `--wf-tcp-empty` option.
 In BSD, the whole tcp is already intercepted - there is nothing special to do there.
 
