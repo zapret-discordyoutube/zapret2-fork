@@ -6,6 +6,8 @@
 #include "include/wordexp.h"
 #include "include/sys/utsname.h"
 #include "include/sys/cygwin.h"
+#include "include/ifaddrs.h"
+#include <iphlpapi.h>
 #include "args.h"
 
 #define WN_PATH_MAX 32768
@@ -871,6 +873,63 @@ static struct
 	struct sockaddr_storage peer;
 	int peerlen;
 } wn_socks[WN_SOCK_MAX];
+
+// getifaddrs : every unicast address of every adapter, one node per address. the node, its address and the
+// adapter name sit in one allocation, so freeifaddrs frees node by node. iphlpapi is loaded at run time :
+// winws.exe (zapret1) links compat.c too and must not get a new import for a function it never calls.
+typedef ULONG (WINAPI *t_GetAdaptersAddresses)(ULONG, ULONG, PVOID, PIP_ADAPTER_ADDRESSES, PULONG);
+int getifaddrs(struct ifaddrs **ifap)
+{
+	if (!ifap) { errno = EINVAL; return -1; }
+	*ifap = NULL;
+	HMODULE lib = LoadLibraryW(L"iphlpapi.dll");
+	t_GetAdaptersAddresses gaa = lib ? (t_GetAdaptersAddresses)(void*)GetProcAddress(lib, "GetAdaptersAddresses") : NULL;
+	if (!gaa) { errno = ENOSYS; return -1; }
+	ULONG flags = GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST | GAA_FLAG_SKIP_DNS_SERVER | GAA_FLAG_SKIP_FRIENDLY_NAME;
+	ULONG size = 16384, rc;
+	PIP_ADAPTER_ADDRESSES aa = NULL;
+	for (int tries = 0; tries < 4; tries++)
+	{
+		free(aa);
+		if (!(aa = (PIP_ADAPTER_ADDRESSES)malloc(size))) { errno = ENOMEM; return -1; }
+		rc = gaa(AF_UNSPEC, flags, NULL, aa, &size);
+		if (rc != ERROR_BUFFER_OVERFLOW) break;
+	}
+	if (rc == ERROR_NO_DATA) { free(aa); return 0; }
+	if (rc != NO_ERROR) { free(aa); errno = EIO; return -1; }
+	struct ifaddrs *head = NULL, **tail = &head;
+	for (PIP_ADAPTER_ADDRESSES a = aa; a; a = a->Next)
+	{
+		size_t nlen = a->AdapterName ? strlen(a->AdapterName) + 1 : 1;
+		for (PIP_ADAPTER_UNICAST_ADDRESS u = a->FirstUnicastAddress; u; u = u->Next)
+		{
+			int alen = u->Address.iSockaddrLength;
+			if (!u->Address.lpSockaddr || alen <= 0 || alen > (int)sizeof(struct sockaddr_storage)) continue;
+			struct ifaddrs *n = (struct ifaddrs*)calloc(1, sizeof(*n) + sizeof(struct sockaddr_storage) + nlen);
+			if (!n) { freeifaddrs(head); free(aa); errno = ENOMEM; return -1; }
+			struct sockaddr *sa = (struct sockaddr*)(n + 1);
+			memcpy(sa, u->Address.lpSockaddr, alen);
+			n->ifa_addr = sa;
+			n->ifa_name = (char*)sa + sizeof(struct sockaddr_storage);
+			if (a->AdapterName) memcpy(n->ifa_name, a->AdapterName, nlen);
+			n->ifa_flags = a->OperStatus == IfOperStatusUp ? 1 : 0; // IFF_UP
+			*tail = n;
+			tail = &n->ifa_next;
+		}
+	}
+	free(aa);
+	*ifap = head;
+	return 0;
+}
+void freeifaddrs(struct ifaddrs *ifa)
+{
+	while (ifa)
+	{
+		struct ifaddrs *next = ifa->ifa_next;
+		free(ifa);
+		ifa = next;
+	}
+}
 
 int wn_socket(int domain, int type, int protocol)
 {

@@ -31,6 +31,13 @@
 #ifndef s6_addr16
 #define s6_addr16 u.Word
 #endif
+// unix address tests (ws2ipdef.h, which has them, is kept out)
+#ifndef IN6_IS_ADDR_UNSPECIFIED
+#define IN6_IS_ADDR_UNSPECIFIED(a) ({ const uint8_t *_a = (const uint8_t*)(a); int _z = 1; for (int _i = 0; _i < 16; _i++) if (_a[_i]) { _z = 0; break; } _z; })
+#endif
+#ifndef IN6_IS_ADDR_LOOPBACK
+#define IN6_IS_ADDR_LOOPBACK(a) ({ const uint8_t *_a = (const uint8_t*)(a); int _l = _a[15] == 1; for (int _i = 0; _i < 15 && _l; _i++) if (_a[_i]) _l = 0; _l; })
+#endif
 struct sockaddr_in
 {
 	sa_family_t sin_family;

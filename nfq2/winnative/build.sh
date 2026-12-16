@@ -84,13 +84,15 @@ GH_HASH=$(git -C "$SRCROOT" rev-parse HEAD 2>/dev/null || echo unknown)
 
 CFLAGS="-std=gnu99 $WN_OPTIMIZE -flto -ffunction-sections -fdata-sections $LJ_CPU \
 	-Wno-address-of-packed-member -Wno-parentheses -Wno-pointer-sign -Wno-logical-op-parentheses -Wno-dangling-else \
-	-I$DEPS/include -I$DEPS/include/luajit-2.1 -DLUAJIT -DZAPRET_GH_VER=$GH_VER-native -DZAPRET_GH_HASH=$GH_HASH"
+	-I$DEPS/include -I$DEPS/include/luajit-2.1 -DLUAJIT -DHAS_LUAPOSIX=0 -DHAS_LINENOISE=0 -DZAPRET_GH_VER=$GH_VER-native -DZAPRET_GH_HASH=$GH_HASH"
 
 cd "$SRC"
 rm -f "$OBJ"/*.o
 W=$HERE
 for f in *.c crypto/*.c; do
-	$TRIPLE-clang $CFLAGS -include "$W/compat.h" -I"$W/include" -Iwindows -c "$f" -o "$OBJ/$(echo "$f" | tr / _).o"
+	# pre/<file>.h : a header force-included before compat.h for one upstream file that needs it
+	PRE=; [ -f "$W/pre/$f.h" ] && PRE="-include $W/pre/$f.h"
+	$TRIPLE-clang $CFLAGS $PRE -include "$W/compat.h" -I"$W/include" -Iwindows -c "$f" -o "$OBJ/$(echo "$f" | tr / _).o"
 done
 $TRIPLE-clang $CFLAGS -c "$W/compat.c" -o "$OBJ/winnative_compat.o"
 $TRIPLE-clang $CFLAGS -c "$W/args.c" -o "$OBJ/winnative_args.o"
