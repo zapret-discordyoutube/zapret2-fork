@@ -84,7 +84,7 @@ GH_HASH=$(git -C "$SRCROOT" rev-parse HEAD 2>/dev/null || echo unknown)
 
 CFLAGS="-std=gnu99 $WN_OPTIMIZE -flto -ffunction-sections -fdata-sections $LJ_CPU \
 	-Wno-address-of-packed-member -Wno-parentheses -Wno-pointer-sign -Wno-logical-op-parentheses -Wno-dangling-else \
-	-I$DEPS/include -I$DEPS/include/luajit-2.1 -DLUAJIT -DHAS_LUAPOSIX=0 -DHAS_LINENOISE=0 -DZAPRET_GH_VER=$GH_VER-native -DZAPRET_GH_HASH=$GH_HASH"
+	-I$DEPS/include -I$DEPS/include/luajit-2.1 -DLUAJIT -DZAPRET_GH_VER=$GH_VER-native -DZAPRET_GH_HASH=$GH_HASH"
 
 cd "$SRC"
 rm -f "$OBJ"/*.o
@@ -97,6 +97,15 @@ done
 $TRIPLE-clang $CFLAGS -c "$W/compat.c" -o "$OBJ/winnative_compat.o"
 $TRIPLE-clang $CFLAGS -c "$W/args.c" -o "$OBJ/winnative_args.o"
 $TRIPLE-clang $CFLAGS -include "$W/compat.h" -I"$W/include" -Iwindows -c "$W/batch.c" -o "$OBJ/winnative_batch.o"
+# built-in Lua modules of --interpreter mode (luaposix, linenoise) over the posix layer of compat.c; winws2 only
+if [ "$WN_ENGINE" = winws2 ]; then
+	for f in lua_posix/ext/posix.c lua_linenoise/*.c lua_linenoise/encodings/*.c; do
+		$TRIPLE-clang $CFLAGS -Ilua_posix/include -DPACKAGE=\"luaposix\" -DVERSION=\"39\" -include "$W/compat.h" -I"$W/include" -Iwindows \
+			-c "$f" -o "$OBJ/mod_$(echo "$f" | tr / _).o"
+	done
+else
+	CFLAGS="$CFLAGS -DHAS_LUAPOSIX=0 -DHAS_LINENOISE=0"
+fi
 # program filter (--applist): process lookup from WinDivert SOCKET events, upstream lookup as the fallback
 WRAP=
 if [ "$WN_ENGINE" = winws2 ]; then

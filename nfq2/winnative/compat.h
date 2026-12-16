@@ -156,6 +156,8 @@ int wn_mkdir(const char *path);
 #define S_IWOTH 0
 #endif
 
+#include "compat_posix.h"
+
 // ---- utf-8 aware file api. msvcrt narrow functions use ANSI code page. all strings inside winws2 are utf-8
 FILE *wn_fopen(const char *path, const char *mode);
 int wn_open(const char *path, int flags, ...);
@@ -169,8 +171,13 @@ struct wn_stat
 	gid_t st_gid;
 	int64_t st_size;
 	struct timespec st_atim, st_mtim, st_ctim;
+	unsigned int st_rdev;
+	long st_blksize;
+	int64_t st_blocks;
 };
 int wn_stat(const char *path, struct wn_stat *st);
+int wn_lstat(const char *path, struct wn_stat *st);
+int wn_fstat(int fd, struct wn_stat *st);
 int wn_unlink(const char *path);
 int wn_access(const char *path, int mode);
 int wn_rename(const char *from, const char *to);
@@ -195,6 +202,8 @@ int wn_rename(const char *from, const char *to);
 #define rename wn_rename
 // struct tag and function live in different namespaces. one macro renames both
 #define stat wn_stat
+#define lstat wn_lstat
+#define fstat wn_fstat
 #undef st_atime
 #undef st_mtime
 #undef st_ctime
@@ -262,6 +271,8 @@ int wn_usleep(useconds_t us);
 #define WinDivertSend wn_WinDivertSend
 #define WinDivertClose wn_WinDivertClose
 #define usleep wn_usleep
+#define pipe wn_pipe
+#define read wn_read
 
 // real entry point is in compat.c. it converts utf-16 command line to utf-8 argv
 #define main wn_main

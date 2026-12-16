@@ -7,6 +7,12 @@
 #include "include/sys/utsname.h"
 #include "include/sys/cygwin.h"
 #include "include/ifaddrs.h"
+#include "include/glob.h"
+#include "include/termios.h"
+#include "include/sys/wait.h"
+#include "include/sys/ioctl.h"
+#include "include/pwd.h"
+#include "include/grp.h"
 #include <iphlpapi.h>
 #include "args.h"
 
@@ -415,6 +421,8 @@ int wn_stat(const char *path, struct wn_stat *st)
 		st->st_atim.tv_sec = s.st_atime;
 		st->st_ctim.tv_sec = s.st_ctime;
 		st->st_mtim.tv_sec = s.st_mtime;
+		st->st_blksize = 4096;
+		st->st_blocks = (s.st_size + 511) / 512;
 		// sub-second part of modification time. reload check relies on seconds only
 		WIN32_FILE_ATTRIBUTE_DATA fa;
 		if (GetFileAttributesExW(w, GetFileExInfoStandard, &fa))
@@ -425,6 +433,37 @@ int wn_stat(const char *path, struct wn_stat *st)
 	}
 	free(w);
 	return r;
+}
+// like stat, but a symbolic link (reparse point) is reported as S_IFLNK and is not followed
+int wn_lstat(const char *path, struct wn_stat *st)
+{
+	wchar_t *w = path_to_w(path);
+	if (!w) { errno = ENOENT; return -1; }
+	DWORD attr = GetFileAttributesW(w);
+	free(w);
+	if (attr == INVALID_FILE_ATTRIBUTES) { errno = ENOENT; return -1; }
+	if (!(attr & FILE_ATTRIBUTE_REPARSE_POINT)) return wn_stat(path, st);
+	if (wn_stat(path, st)) memset(st, 0, sizeof(*st)); // a dangling link still exists as a link
+	st->st_mode = (unsigned short)(S_IFLNK | 0777);
+	errno = 0;
+	return 0;
+}
+int wn_fstat(int fd, struct wn_stat *st)
+{
+	struct __stat64 s;
+	if (_fstat64(fd, &s)) return -1;
+	memset(st, 0, sizeof(*st));
+	st->st_dev = s.st_dev;
+	st->st_ino = s.st_ino;
+	st->st_mode = s.st_mode;
+	st->st_nlink = s.st_nlink;
+	st->st_size = s.st_size;
+	st->st_atim.tv_sec = s.st_atime;
+	st->st_ctim.tv_sec = s.st_ctime;
+	st->st_mtim.tv_sec = s.st_mtime;
+	st->st_blksize = 4096;
+	st->st_blocks = (s.st_size + 511) / 512;
+	return 0;
 }
 int wn_unlink(const char *path)
 {
@@ -929,6 +968,363 @@ void freeifaddrs(struct ifaddrs *ifa)
 		free(ifa);
 		ifa = next;
 	}
+}
+
+// ---- POSIX for the built-in Lua modules (compat_posix.h): luaposix and linenoise, only in --interpreter mode.
+// What has a windows meaning works; the rest fails with ENOSYS (as luaposix does on systems without the call).
+
+int fcntl(int fd, int cmd, ...)
+{
+	va_list ap;
+	va_start(ap, cmd);
+	intptr_t arg = va_arg(ap, intptr_t);
+	va_end(ap);
+	HANDLE h = (HANDLE)_get_osfhandle(fd);
+	if (h == INVALID_HANDLE_VALUE) { errno = EBADF; return -1; }
+	DWORD flags;
+	switch (cmd)
+	{
+	case F_DUPFD:
+		return _dup(fd);
+	case F_GETFD:
+		if (!GetHandleInformation(h, &flags)) { errno = EBADF; return -1; }
+		return (flags & HANDLE_FLAG_INHERIT) ? 0 : FD_CLOEXEC;
+	case F_SETFD:
+		if (!SetHandleInformation(h, HANDLE_FLAG_INHERIT, (arg & FD_CLOEXEC) ? 0 : HANDLE_FLAG_INHERIT)) { errno = EBADF; return -1; }
+		return 0;
+	case F_GETFL:
+		return O_RDWR;
+	case F_SETFL:
+		return 0;
+	default:
+		errno = ENOSYS; // locks and owners
+		return -1;
+	}
+}
+
+int mkfifo(const char *path, mode_t mode) { (void)path; (void)mode; errno = ENOSYS; return -1; }
+int wn_pipe(int fds[2]) { return _pipe(fds, 65536, _O_BINARY); }
+int fsync(int fd) { return _commit(fd); }
+void sync(void) {}
+unsigned int alarm(unsigned int seconds) { (void)seconds; errno = ENOSYS; return 0; }
+int nice(int inc) { (void)inc; return 0; }
+
+long pathconf(const char *path, int name)
+{
+	(void)path;
+	switch (name)
+	{
+	case _PC_LINK_MAX: return 1024;
+	case _PC_MAX_CANON: case _PC_MAX_INPUT: case _PC_NAME_MAX: return 255;
+	case _PC_PATH_MAX: return 32767;
+	case _PC_PIPE_BUF: return 4096;
+	case _PC_CHOWN_RESTRICTED: case _PC_NO_TRUNC: return 1;
+	case _PC_VDISABLE: return 0;
+	}
+	errno = EINVAL;
+	return -1;
+}
+
+long sysconf(int name)
+{
+	SYSTEM_INFO si;
+	switch (name)
+	{
+	case _SC_ARG_MAX: return 32767;
+	case _SC_CHILD_MAX: return 65536;
+	case _SC_CLK_TCK: return 1000;
+	case _SC_NGROUPS_MAX: return 0;
+	case _SC_OPEN_MAX: return _getmaxstdio();
+	case _SC_PAGESIZE: GetSystemInfo(&si); return si.dwPageSize;
+	case _SC_JOB_CONTROL: case _SC_SAVED_IDS: return 0;
+	case _SC_VERSION: return 200809L;
+	case _SC_STREAM_MAX: return _getmaxstdio();
+	case _SC_TZNAME_MAX: return 64;
+	}
+	errno = EINVAL;
+	return -1;
+}
+
+char *ttyname(int fd) { if (_isatty(fd)) return "CON"; errno = ENOTTY; return NULL; }
+char *ctermid(char *s) { static char con[] = "CON"; if (s) { strcpy(s, con); return s; } return con; }
+pid_t tcgetpgrp(int fd) { (void)fd; errno = ENOSYS; return -1; }
+int tcsetpgrp(int fd, pid_t pgrp) { (void)fd; (void)pgrp; errno = ENOSYS; return -1; }
+uid_t geteuid(void) { return getuid(); }
+gid_t getgid(void) { return 0; }
+gid_t getegid(void) { return 0; }
+int getgroups(int size, gid_t list[]) { (void)size; (void)list; return 0; }
+pid_t getpgrp(void) { return (pid_t)GetCurrentProcessId(); }
+int setuid(uid_t uid) { (void)uid; errno = ENOSYS; return -1; }
+int seteuid(uid_t uid) { (void)uid; errno = ENOSYS; return -1; }
+int setgid(gid_t gid) { (void)gid; errno = ENOSYS; return -1; }
+int setegid(gid_t gid) { (void)gid; errno = ENOSYS; return -1; }
+int setpgid(pid_t pid, pid_t pgid) { (void)pid; (void)pgid; errno = ENOSYS; return -1; }
+int lchown(const char *path, uid_t owner, gid_t group) { return chown(path, owner, group); }
+struct passwd *getpwnam(const char *name) { (void)name; return NULL; }
+struct group *getgrnam(const char *name) { (void)name; return NULL; }
+int killpg(pid_t pgrp, int sig) { (void)pgrp; (void)sig; errno = ENOSYS; return -1; }
+
+char *getlogin(void)
+{
+	static char name[256];
+	wchar_t w[256];
+	DWORD n = 256;
+	if (!GetUserNameW(w, &n)) { errno = ENOENT; return NULL; }
+	if (!WideCharToMultiByte(CP_UTF8, 0, w, -1, name, sizeof(name), NULL, NULL)) return NULL;
+	return name;
+}
+
+int sigprocmask(int how, const sigset_t *set, sigset_t *oset)
+{
+	(void)how; (void)set;
+	if (oset) *oset = 0; // there is nothing to block: windows has no unix signals
+	return 0;
+}
+
+// a process stopped by kill() exits with 128 + signal, the way a shell reports a signalled process
+int kill(pid_t pid, int sig)
+{
+	if (pid <= 0) { errno = ENOSYS; return -1; }
+	HANDLE h = OpenProcess(sig ? PROCESS_TERMINATE : PROCESS_QUERY_LIMITED_INFORMATION, FALSE, (DWORD)pid);
+	if (!h) { errno = GetLastError() == ERROR_ACCESS_DENIED ? EPERM : ESRCH; return -1; }
+	BOOL ok = TRUE;
+	if (sig) ok = TerminateProcess(h, 128 + (sig & 0x7f));
+	CloseHandle(h);
+	if (!ok) { errno = EPERM; return -1; }
+	return 0;
+}
+
+pid_t waitpid(pid_t pid, int *status, int options)
+{
+	if (pid <= 0) { errno = ECHILD; return -1; }
+	HANDLE h = OpenProcess(SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION, FALSE, (DWORD)pid);
+	if (!h) { errno = ECHILD; return -1; }
+	DWORD r = WaitForSingleObject(h, (options & WNOHANG) ? 0 : INFINITE);
+	if (r == WAIT_TIMEOUT) { CloseHandle(h); return 0; }
+	DWORD code = 0;
+	GetExitCodeProcess(h, &code);
+	CloseHandle(h);
+	if (status)
+		*status = (code > 128 && code < 128 + 64) ? (int)(code - 128) : (int)((code & 0xff) << 8);
+	return pid;
+}
+
+ssize_t readlink(const char *path, char *buf, size_t size)
+{
+	wchar_t *w = path_to_w(path);
+	if (!w) { errno = ENOMEM; return -1; }
+	DWORD attr = GetFileAttributesW(w);
+	if (attr == INVALID_FILE_ATTRIBUTES) { free(w); errno = ENOENT; return -1; }
+	if (!(attr & FILE_ATTRIBUTE_REPARSE_POINT)) { free(w); errno = EINVAL; return -1; }
+	HANDLE h = CreateFileW(w, 0, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, NULL);
+	free(w);
+	if (h == INVALID_HANDLE_VALUE) { errno = ENOENT; return -1; }
+	wchar_t target[WN_PATH_MAX];
+	DWORD n = GetFinalPathNameByHandleW(h, target, WN_PATH_MAX, FILE_NAME_NORMALIZED);
+	CloseHandle(h);
+	if (!n || n >= WN_PATH_MAX) { errno = ENAMETOOLONG; return -1; }
+	const wchar_t *t = target;
+	if (!wcsncmp(t, L"\\\\?\\", 4)) t += 4;
+	char *u = w_to_u8(t);
+	if (!u) { errno = ENOMEM; return -1; }
+	size_t len = strlen(u);
+	if (len > size) len = size; // readlink does not terminate the string
+	memcpy(buf, u, len);
+	free(u);
+	return (ssize_t)len;
+}
+
+int symlink(const char *target, const char *path)
+{
+	wchar_t *wt = path_to_w(target), *wp = path_to_w(path);
+	BOOL ok = FALSE;
+	if (wt && wp)
+	{
+		DWORD attr = GetFileAttributesW(wt);
+		DWORD flags = 0x2; // SYMBOLIC_LINK_FLAG_ALLOW_UNPRIVILEGED_CREATE (developer mode)
+		if (attr != INVALID_FILE_ATTRIBUTES && (attr & FILE_ATTRIBUTE_DIRECTORY)) flags |= SYMBOLIC_LINK_FLAG_DIRECTORY;
+		ok = CreateSymbolicLinkW(wp, wt, flags);
+		if (!ok && GetLastError() == ERROR_INVALID_PARAMETER) ok = CreateSymbolicLinkW(wp, wt, flags & ~0x2);
+	}
+	free(wt); free(wp);
+	if (!ok) { errno = GetLastError() == ERROR_PRIVILEGE_NOT_HELD ? EPERM : EACCES; return -1; }
+	return 0;
+}
+
+int link(const char *target, const char *path)
+{
+	wchar_t *wt = path_to_w(target), *wp = path_to_w(path);
+	BOOL ok = wt && wp && CreateHardLinkW(wp, wt, NULL);
+	free(wt); free(wp);
+	if (!ok) { errno = GetLastError() == ERROR_ALREADY_EXISTS ? EEXIST : EACCES; return -1; }
+	return 0;
+}
+
+int linkat(int dirfd1, const char *target, int dirfd2, const char *path, int flags)
+{
+	(void)flags;
+	if (dirfd1 != AT_FDCWD || dirfd2 != AT_FDCWD) { errno = ENOSYS; return -1; }
+	return link(target, path);
+}
+
+// ---- glob: the last path component may hold * and ? (FindFirstFileW); directories in the pattern are literal
+
+static int glob_cmp(const void *a, const void *b) { return strcmp(*(char *const *)a, *(char *const *)b); }
+
+int glob(const char *pattern, int flags, int (*errfunc)(const char *epath, int eerrno), glob_t *pglob)
+{
+	(void)errfunc;
+	if (!(flags & GLOB_DOOFFS)) pglob->gl_offs = 0; // the caller's glob_t is not initialised otherwise
+	size_t offs = pglob->gl_offs;
+	if (!(flags & GLOB_APPEND)) { pglob->gl_pathc = 0; pglob->gl_pathv = NULL; }
+	const char *slash = NULL;
+	for (const char *p = pattern; *p; p++) if (*p == '/' || *p == '\\') slash = p;
+	size_t dirlen = slash ? (size_t)(slash - pattern + 1) : 0;
+	wchar_t *w = path_to_w(pattern);
+	if (!w) return GLOB_NOSPACE;
+	size_t cap = pglob->gl_pathc + 16, count = pglob->gl_pathc;
+	char **v = realloc(pglob->gl_pathv, (offs + cap + 1) * sizeof(char *));
+	if (!v) { free(w); return GLOB_NOSPACE; }
+	if (!pglob->gl_pathv) for (size_t i = 0; i < offs; i++) v[i] = NULL;
+	WIN32_FIND_DATAW fd;
+	HANDLE h = FindFirstFileExW(w, FindExInfoBasic, &fd, FindExSearchNameMatch, NULL, 0);
+	free(w);
+	if (h != INVALID_HANDLE_VALUE)
+	{
+		do
+		{
+			if (!wcscmp(fd.cFileName, L".") || !wcscmp(fd.cFileName, L"..")) continue;
+			char *name = w_to_u8(fd.cFileName);
+			if (!name) continue;
+			bool mark = (flags & GLOB_MARK) && (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY);
+			char *full = malloc(dirlen + strlen(name) + 2);
+			if (!full) { free(name); break; }
+			memcpy(full, pattern, dirlen);
+			strcpy(full + dirlen, name);
+			if (mark) strcat(full, "/");
+			free(name);
+			if (count + 1 > cap)
+			{
+				cap *= 2;
+				char **nv = realloc(v, (offs + cap + 1) * sizeof(char *));
+				if (!nv) { free(full); break; }
+				v = nv;
+			}
+			v[offs + count++] = full;
+		} while (FindNextFileW(h, &fd));
+		FindClose(h);
+	}
+	else if ((flags & GLOB_ERR) && GetLastError() != ERROR_FILE_NOT_FOUND && GetLastError() != ERROR_PATH_NOT_FOUND)
+	{
+		pglob->gl_pathv = v; v[offs + count] = NULL;
+		return GLOB_ABORTED;
+	}
+	if (count == pglob->gl_pathc && (flags & GLOB_NOCHECK))
+		v[offs + count++] = strdup(pattern);
+	if (!(flags & GLOB_NOSORT)) qsort(v + offs + pglob->gl_pathc, count - pglob->gl_pathc, sizeof(char *), glob_cmp);
+	v[offs + count] = NULL;
+	pglob->gl_pathv = v;
+	bool none = count == pglob->gl_pathc;
+	pglob->gl_pathc = count;
+	return none ? GLOB_NOMATCH : 0;
+}
+
+void globfree(glob_t *pglob)
+{
+	if (!pglob || !pglob->gl_pathv) return;
+	for (size_t i = 0; i < pglob->gl_pathc; i++) free(pglob->gl_pathv[pglob->gl_offs + i]);
+	free(pglob->gl_pathv);
+	pglob->gl_pathv = NULL;
+	pglob->gl_pathc = 0;
+}
+
+// ---- terminal over the console. raw mode = virtual terminal input (arrows arrive as ESC [ A) and output.
+
+static bool g_console_raw;
+
+static HANDLE console_of(int fd, DWORD *mode)
+{
+	HANDLE h = (HANDLE)_get_osfhandle(fd);
+	if (h == INVALID_HANDLE_VALUE || !GetConsoleMode(h, mode)) return NULL;
+	return h;
+}
+
+int tcgetattr(int fd, struct termios *t)
+{
+	DWORD mode;
+	if (!console_of(fd, &mode)) { errno = ENOTTY; return -1; }
+	memset(t, 0, sizeof(*t));
+	t->c_iflag = BRKINT | ICRNL | IXON;
+	t->c_oflag = OPOST;
+	t->c_cflag = CS8;
+	if (mode & ENABLE_LINE_INPUT) t->c_lflag |= ICANON | IEXTEN;
+	if (mode & ENABLE_ECHO_INPUT) t->c_lflag |= ECHO;
+	if (mode & ENABLE_PROCESSED_INPUT) t->c_lflag |= ISIG;
+	t->c_cc[VMIN] = 1;
+	return 0;
+}
+
+int tcsetattr(int fd, int action, const struct termios *t)
+{
+	(void)action;
+	DWORD mode;
+	HANDLE h = console_of(fd, &mode);
+	if (!h) { errno = ENOTTY; return -1; }
+	DWORD want = mode & ~(ENABLE_LINE_INPUT | ENABLE_ECHO_INPUT | ENABLE_PROCESSED_INPUT | ENABLE_VIRTUAL_TERMINAL_INPUT);
+	if (t->c_lflag & ICANON) want |= ENABLE_LINE_INPUT;
+	if (t->c_lflag & ECHO) want |= ENABLE_ECHO_INPUT;
+	if (t->c_lflag & ISIG) want |= ENABLE_PROCESSED_INPUT;
+	g_console_raw = !(t->c_lflag & ICANON);
+	if (g_console_raw) want |= ENABLE_VIRTUAL_TERMINAL_INPUT;
+	if (!SetConsoleMode(h, want)) { errno = EINVAL; return -1; }
+	DWORD omode;
+	HANDLE out = GetStdHandle(STD_OUTPUT_HANDLE);
+	if (out && out != INVALID_HANDLE_VALUE && GetConsoleMode(out, &omode))
+		SetConsoleMode(out, omode | ENABLE_PROCESSED_OUTPUT | ENABLE_VIRTUAL_TERMINAL_PROCESSING);
+	return 0;
+}
+
+int ioctl(int fd, unsigned long request, ...)
+{
+	(void)fd;
+	if (request != TIOCGWINSZ) { errno = ENOSYS; return -1; }
+	va_list ap;
+	va_start(ap, request);
+	struct winsize *ws = va_arg(ap, struct winsize *);
+	va_end(ap);
+	CONSOLE_SCREEN_BUFFER_INFO info;
+	if (!GetConsoleScreenBufferInfo(GetStdHandle(STD_OUTPUT_HANDLE), &info)) { errno = ENOTTY; return -1; }
+	memset(ws, 0, sizeof(*ws));
+	ws->ws_col = (unsigned short)(info.srWindow.Right - info.srWindow.Left + 1);
+	ws->ws_row = (unsigned short)(info.srWindow.Bottom - info.srWindow.Top + 1);
+	return 0;
+}
+
+// raw console reads: ReadConsoleW, then utf-8 handed out byte by byte (linenoise reads one byte at a time)
+ssize_t wn_read(int fd, void *buf, size_t count)
+{
+	static char pending[64];
+	static size_t pending_len, pending_pos;
+	DWORD mode;
+	HANDLE h;
+	if (!g_console_raw || !count || !(h = console_of(fd, &mode)))
+		return _read(fd, buf, (unsigned int)(count > INT_MAX ? INT_MAX : count));
+	if (pending_pos >= pending_len)
+	{
+		wchar_t w[16];
+		DWORD got = 0;
+		if (!ReadConsoleW(h, w, 15, &got, NULL)) { errno = EIO; return -1; }
+		if (!got) return 0;
+		int n = WideCharToMultiByte(CP_UTF8, 0, w, (int)got, pending, sizeof(pending), NULL, NULL);
+		if (n <= 0) { errno = EIO; return -1; }
+		pending_len = (size_t)n;
+		pending_pos = 0;
+	}
+	size_t take = pending_len - pending_pos;
+	if (take > count) take = count;
+	memcpy(buf, pending + pending_pos, take);
+	pending_pos += take;
+	return (ssize_t)take;
 }
 
 int wn_socket(int domain, int type, int protocol)
