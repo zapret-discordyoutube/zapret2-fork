@@ -2,8 +2,20 @@
 
 #include <signal.h>
 
-#ifdef __linux__
+#if defined(__linux__) && !defined(HAS_FILTER_SSID)
 #define HAS_FILTER_SSID 1
+#endif
+
+#if defined(__CYGWIN__) && !defined(HAS_APPLIST)
+#define HAS_APPLIST 1
+#endif
+
+#ifndef HAS_LUAPOSIX
+#define HAS_LUAPOSIX 1
+#endif
+
+#ifndef HAS_LINENOISE
+#define HAS_LINENOISE 1
 #endif
 
 extern volatile sig_atomic_t bQuit;

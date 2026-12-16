@@ -13,6 +13,7 @@
 #include "pools.h"
 #include "timer.h"
 #include "lua.h"
+#include "applist.h"
 #include "crypto/aes.h"
 
 #include <stdio.h>
@@ -494,7 +495,7 @@ static int nfq_main(void)
 	if (!params.intercept)
 	{
 		NoInterceptLoop();
-		DLOG_CONDUP("no intercept quit\n");
+		if (!params.no_sandbox) DLOG_CONDUP("no intercept quit\n");
 		goto exok;
 	} else if (params.no_sandbox) // safety check
 		goto exok;
@@ -514,7 +515,7 @@ static int nfq_main(void)
 	if (!nfq_init(&h, &qh, &cbdata))
 		goto err;
 
-#ifdef HAS_FILTER_SSID
+#if HAS_FILTER_SSID == 1
 	if (params.filter_ssid_present)
 	{
 		if (!wlan_info_init())
@@ -574,7 +575,7 @@ static int nfq_main(void)
 					DLOG_ERR("recv from nfq returned 0 !\n");
 					goto err;
 				}
-#ifdef HAS_FILTER_SSID
+#if HAS_FILTER_SSID == 1
 				if (params.filter_ssid_present)
 					if (!wlan_info_get_rate_limited())
 						DLOG_ERR("cannot get wlan info\n");
@@ -615,7 +616,7 @@ ex:
 	nfq_deinit(&h, &qh);
 	if (cbdata.sock>=0) close(cbdata.sock);
 	lua_shutdown();
-#ifdef HAS_FILTER_SSID
+#if HAS_FILTER_SSID == 1
 	wlan_info_deinit();
 #endif
 	rawsend_cleanup();
@@ -718,7 +719,7 @@ static int dvt_main(void)
 	if (!params.intercept)
 	{
 		NoInterceptLoop();
-		DLOG("no intercept quit\n");
+		if (!params.no_sandbox) DLOG_CONDUP("no intercept quit\n");
 		goto exitok;
 	} else if (params.no_sandbox) // safety check
 		goto exitok;
@@ -944,7 +945,7 @@ static int win_main(void)
 		if (!params.intercept)
 		{
 			NoInterceptLoop();
-			DLOG("no intercept quit\n");
+			if (!params.no_sandbox) DLOG_CONDUP("no intercept quit\n");
 			goto ex;
 		}
 		else if (params.no_sandbox) // safety check
@@ -1833,6 +1834,7 @@ static void exithelp(void)
 		" --comment=any_text\n"
 		" --intercept=0|1\t\t\t\t\t; enable interception. if disabled - run lua-init and exit\n"
 		" --interpreter\t\t\t\t\t\t; Lua interpreter mode. disable sandbox and uid change. implies --intercept=0\n"
+		" --lua-mods=0|1\t\t\t\t\t\t; 0 disables built-in Lua modules in interpreter mode\n"
 #ifdef __linux__
 		" --qnum=<nfqueue_number>\n"
 #elif defined(BSD)
@@ -1880,6 +1882,7 @@ static void exithelp(void)
 		" --wf-raw=<filter>|@<filename>\t\t\t\t; full raw windivert filter string or filename. replaces --wf-tcp,--wf-udp,--wf-raw-part\n"
 		" --wf-dup-check=0|1\t\t\t\t\t; 1 (default) = do not allow duplicate winws2 instances with the same wf filter\n"
 		" --wf-save=<filename>\t\t\t\t\t; save windivert filter string to a file and exit\n"
+
 		"\nLOGICAL NETWORK FILTER:\n"
 		" --ssid-filter=ssid1[,ssid2,ssid3,...]\t\t\t; enable winws2 only if any of specified wifi SSIDs connected\n"
 		" --ssid-filter-neg=[0|1]\t\t\t\t; invert SSID filter\n"
@@ -1887,6 +1890,11 @@ static void exithelp(void)
 		" --nlm-filter-neg=[0|1]\t\t\t\t\t; invert NLM filter\n"
 		" --nlm-list[=all]\t\t\t\t\t; list Network List Manager (NLM) networks. connected only or all.\n"
 #endif
+#if HAS_APPLIST == 1
+		"\nAPPLICATION LISTS:\n"
+		" --applist=<name>:(@<filename>|process1[,process2])\t; define a named process executable list\n"
+#endif
+
 		"\nDESYNC ENGINE INIT:\n"
 		" --writable[=<dir_name>]\t\t\t\t; create writable dir for LUA scripts and pass it in WRITABLE env variable (only one dir possible)\n"
 		" --blob=<item_name>:[+ofs]@<filename>|0xHEX\t\t; load blob to LUA var <item_name>\n"
@@ -1905,9 +1913,14 @@ static void exithelp(void)
 		" --filter-icmp=type[:code]|*\t\t\t\t; ICMP type+code filter. setting icmp filter and not setting others denies others. comma separated list allowed.\n"
 		" --filter-ipp=proto\t\t\t\t\t; IP protocol filter. setting up ipp filter and not setting others denies others. comma separated list allowed.\n"
 		" --filter-l7=proto[,proto]\t\t\t\t; L6-L7 protocol filter : %s\n"
-#ifdef HAS_FILTER_SSID
+#if HAS_FILTER_SSID == 1
 		" --filter-ssid=ssid1[,ssid2,ssid3,...]\t\t\t; per profile wifi SSID filter\n"
 		" --filter-ssid-neg=[0|1]\t\t\t\t; invert SSID filter\n"
+#endif
+#if HAS_APPLIST == 1
+		" --filter-applist=name[,name,...]\t\t\t; per profile process list filter\n"
+		" --filter-applist-neg=[0|1]\t\t\t\t; invert applist filter\n"
+		" --filter-app-status=known|unknown\t\t\t; is process name known ?\n"
 #endif
 #ifdef __linux__
 		" --filter-mark=mark[/mask]\t\t\t\t; filter by fwmark. mark and mask can be decimal or 0xHEX\n"
@@ -2006,6 +2019,7 @@ enum opt_indices {
 	IDX_DRY_RUN,
 	IDX_INTERCEPT,
 	IDX_INTERPRETER,
+	IDX_LUA_MODS,
 	IDX_FUZZ,
 	IDX_VERSION,
 	IDX_COMMENT,
@@ -2068,9 +2082,14 @@ enum opt_indices {
 	IDX_FILTER_ICMP,
 	IDX_FILTER_IPP,
 	IDX_FILTER_L7,
-#ifdef HAS_FILTER_SSID
+#if HAS_FILTER_SSID == 1
 	IDX_FILTER_SSID,
 	IDX_FILTER_SSID_NEG,
+#endif
+#if HAS_APPLIST == 1
+	IDX_FILTER_APPLIST,
+	IDX_FILTER_APPLIST_NEG,
+	IDX_FILTER_APP_STATUS,
 #endif
 #ifdef __linux__
 	IDX_FILTER_MARK,
@@ -2111,6 +2130,9 @@ enum opt_indices {
 	IDX_NLM_FILTER_NEG,
 	IDX_NLM_LIST,
 #endif
+#if HAS_APPLIST == 1
+	IDX_APPLIST,
+#endif
 	IDX_LAST
 };
 
@@ -2119,6 +2141,7 @@ static const struct option long_options[] = {
 	[IDX_DRY_RUN] = {"dry-run", no_argument, 0, 0},
 	[IDX_INTERCEPT] = {"intercept", optional_argument, 0, 0},
 	[IDX_INTERPRETER] = {"interpreter", no_argument, 0, 0},
+	[IDX_LUA_MODS] = {"lua-mods", required_argument, 0, 0},
 	[IDX_FUZZ] = {"fuzz", required_argument, 0, 0},
 	[IDX_VERSION] = {"version", no_argument, 0, 0},
 	[IDX_COMMENT] = {"comment", optional_argument, 0, 0},
@@ -2178,9 +2201,14 @@ static const struct option long_options[] = {
 	[IDX_FILTER_ICMP] = {"filter-icmp", required_argument, 0, 0},
 	[IDX_FILTER_IPP] = {"filter-ipp", required_argument, 0, 0},
 	[IDX_FILTER_L7] = {"filter-l7", required_argument, 0, 0},
-#ifdef HAS_FILTER_SSID
+#if HAS_FILTER_SSID == 1
 	[IDX_FILTER_SSID] = {"filter-ssid", required_argument, 0, 0},
 	[IDX_FILTER_SSID_NEG] = {"filter-ssid-neg", optional_argument, 0, 0},
+#endif
+#if HAS_APPLIST == 1
+	[IDX_FILTER_APPLIST] = {"filter-applist", required_argument, 0, 0},
+	[IDX_FILTER_APPLIST_NEG] = {"filter-applist-neg", optional_argument, 0, 0},
+	[IDX_FILTER_APP_STATUS] = {"filter-app-status", required_argument, 0, 0},
 #endif
 #ifdef __linux__
 	[IDX_FILTER_MARK] = {"filter-mark", required_argument, 0, 0},
@@ -2221,6 +2249,11 @@ static const struct option long_options[] = {
 	[IDX_NLM_FILTER_NEG] = {"nlm-filter-neg", optional_argument, 0, 0},
 	[IDX_NLM_LIST] = {"nlm-list", optional_argument, 0, 0},
 #endif
+
+#if HAS_APPLIST == 1
+	[IDX_APPLIST] = {"applist", required_argument, 0, 0},
+#endif
+
 	[IDX_LAST] = {NULL, 0, NULL, 0},
 };
 
@@ -2409,6 +2442,9 @@ int main(int argc, char **argv)
 			break;
 		case IDX_INTERPRETER:
 			params.no_sandbox = true;
+			break;
+		case IDX_LUA_MODS:
+			params.no_lua_mods = !atoi(optarg);
 			break;
 		case IDX_FUZZ:
 			params.fuzz = atoi(optarg);
@@ -2885,11 +2921,11 @@ int main(int argc, char **argv)
 			}
 			dp->b_filter_l7 = true;
 			break;
-#ifdef HAS_FILTER_SSID
+#if HAS_FILTER_SSID == 1
 		case IDX_FILTER_SSID:
 			if (!parse_strlist(optarg, &dp->filter_ssid))
 			{
-				DLOG_ERR("strlist_add failed\n");
+				DLOG_ERR("Invalid --filter-ssid value : %s\n",optarg);
 				exit_clean(1);
 			}
 			params.filter_ssid_present = true;
@@ -2897,6 +2933,57 @@ int main(int argc, char **argv)
 		case IDX_FILTER_SSID_NEG:
 			dp->filter_ssid_neg = !optarg || atoi(optarg);
 			dp->b_filter_ssid_neg = true;
+			break;
+#endif
+#if HAS_APPLIST == 1
+		case IDX_FILTER_APPLIST:
+			// app lists in the filter must be already declared
+			// resolve names once and put applist pointers to the filter
+			{
+				struct str_list_head list;
+				struct str_list *entry;
+				struct applist *applist;
+
+				LIST_INIT(&list);
+				if (!parse_strlist(optarg, &list))
+				{
+					strlist_destroy(&list);
+					DLOG_ERR("Invalid --filter-applist value : %s\n",optarg);
+					exit_clean(1);
+				}
+				LIST_FOREACH(entry, &list, next)
+				{
+					applist = applist_search(&params.applists, entry->str);
+					if (!applist)
+					{
+						DLOG_ERR("non-existent app list '%s'\n", entry->str);
+						strlist_destroy(&list);
+						exit_clean(1);
+					}
+					if (!appfilter_add_checked(&dp->filter_applist, applist))
+					{
+						DLOG_ERR("could not add list '%s' to filter\n", entry->str);
+						strlist_destroy(&list);
+						exit_clean(1);
+					}
+				}
+				strlist_destroy(&list);
+			}
+			break;
+		case IDX_FILTER_APPLIST_NEG:
+			dp->filter_applist_neg = !optarg || atoi(optarg);
+			dp->b_filter_applist_neg = true;
+			break;
+		case IDX_FILTER_APP_STATUS:
+			if (!strcmp(optarg,"known"))
+				dp->filter_app_status = APP_KNOWN;
+			else if (!strcmp(optarg,"unknown"))
+				dp->filter_app_status = APP_UNKNOWN;
+			else
+			{
+				DLOG_ERR("invalid app status : %s\n", optarg);
+				exit_clean(1);
+			}
 			break;
 #endif
 #ifdef __linux__
@@ -3188,7 +3275,15 @@ fmark_err:
 				exit_clean(1);
 			}
 			exit_clean(0);
-
+#endif
+#if HAS_APPLIST == 1
+		case IDX_APPLIST:
+			if (!applist_add_spec(&params.applists, optarg))
+			{
+				DLOG_ERR("bad --applist value: %s\n", optarg);
+				exit_clean(1);
+			}
+			break;
 #endif
 		}
 	}
@@ -3226,7 +3321,7 @@ fmark_err:
 		params.droproot=false;
 #endif
 		params.intercept=false;
-		DLOG_CONDUP("Interpreter mode : sandbox and intercept disabled\n\n");
+		DLOG_CONDUP("Interpreter mode : sandbox and intercept disabled\n");
 	}
 	// no intercept in fuzz mode
 	if (params.fuzz) params.intercept=false;
@@ -3248,7 +3343,8 @@ fmark_err:
 #endif
 	}
 
-	DLOG("adding low-priority default empty desync profile\n");
+	if (!params.no_sandbox)
+		DLOG("adding low-priority default empty desync profile\n");
 	// add default empty profile
 	if (!(dpl = dp_list_add(&params.desync_profiles)) || !(dpl->dp.name=strdup("no_action")))
 	{
@@ -3256,8 +3352,11 @@ fmark_err:
 		exit_clean(1);
 	}
 
-	DLOG_CONDUP("we have %u user defined desync profile(s) and default low priority profile 0\n", desync_profile_count);
-	DLOG_CONDUP("we have %u user defined desync template(s)\n", desync_template_count);
+	if (!params.no_sandbox)
+	{
+		DLOG_CONDUP("we have %u user defined desync profile(s) and default low priority profile 0\n", desync_profile_count);
+		DLOG_CONDUP("we have %u user defined desync template(s)\n", desync_template_count);
+	}
 
 	if (params.writable_dir_enable)
 	{
@@ -3295,6 +3394,18 @@ fmark_err:
 			}
 		}
 
+#if HAS_APPLIST == 1
+		if (!LIST_EMPTY(&dp->filter_applist) || dp->filter_app_status!=APP_ANY)
+		{
+			params.applist_present = true;
+			if (params.ctrack_disable)
+			{
+				DLOG_ERR("applist filters not supported without conntrack\n");
+				exit_clean(1);
+			}
+		}
+#endif
+
 #ifndef __CYGWIN__
 		if (params.droproot)
 #endif
@@ -3328,12 +3439,15 @@ fmark_err:
 		exit_clean(1);
 	}
 
-	DLOG("\nlists summary:\n");
-	HostlistsDebug();
-	IpsetsDebug();
-	DLOG("\nblobs summary:\n");
-	BlobDebug();
-	DLOG("\n");
+	if (!params.no_sandbox)
+	{
+		DLOG("\nlists summary:\n");
+		HostlistsDebug();
+		IpsetsDebug();
+		DLOG("\nblobs summary:\n");
+		BlobDebug();
+		DLOG("\n");
+	}
 
 	// not required anymore. free memory
 	dp_list_destroy(&params.desync_templates);
@@ -3385,7 +3499,8 @@ fmark_err:
 		snprintf(params.windivert_filter,WINDIVERT_MAX,"false");
 	}
 
-	DLOG("windivert filter size: %zu\nwindivert filter:\n%s\n", strlen(params.windivert_filter), params.windivert_filter);
+	if (!params.no_sandbox)
+		DLOG("windivert filter size: %zu\nwindivert filter:\n%s\n", strlen(params.windivert_filter), params.windivert_filter);
 	if (*wf_save_file)
 	{
 		if (save_file(wf_save_file, params.windivert_filter, strlen(params.windivert_filter)))
@@ -3448,14 +3563,17 @@ fmark_err:
 		exit_clean(0);
 	}
 
-	if (params.ctrack_disable)
-		DLOG_CONDUP("conntrack disabled ! some functions will not work. make sure it's what you want.\n");
-	else
+	if (!params.no_sandbox)
 	{
-		DLOG("initializing conntrack with timeouts tcp=%u:%u:%u udp=%u\n", params.ctrack_t_syn, params.ctrack_t_est, params.ctrack_t_fin, params.ctrack_t_udp);
-		ConntrackPoolInit(&params.conntrack, 10, params.ctrack_t_syn, params.ctrack_t_est, params.ctrack_t_fin, params.ctrack_t_udp);
+		if (params.ctrack_disable)
+			DLOG_CONDUP("conntrack disabled ! some functions will not work. make sure it's what you want.\n");
+		else
+		{
+			DLOG("initializing conntrack with timeouts tcp=%u:%u:%u udp=%u\n", params.ctrack_t_syn, params.ctrack_t_est, params.ctrack_t_fin, params.ctrack_t_udp);
+			ConntrackPoolInit(&params.conntrack, 10, params.ctrack_t_syn, params.ctrack_t_est, params.ctrack_t_fin, params.ctrack_t_udp);
+		}
+		DLOG("ipcache lifetime %us\n", params.ipcache_lifetime);
 	}
-	DLOG("ipcache lifetime %us\n", params.ipcache_lifetime);
 
 #ifdef __linux__
 	result = nfq_main();

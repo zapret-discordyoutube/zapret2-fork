@@ -24,6 +24,7 @@
     - [Filtering by lists](#filtering-by-lists)
     - [Autohostlist failure detector](#autohostlist-failure-detector)
     - [Network presence filter](#network-presence-filter)
+    - [Process filters](#process-filters)
   - [Server mode](#server-mode)
   - [IP cache](#ip-cache)
   - [Signals](#signals)
@@ -31,6 +32,7 @@
   - [Virtual machines](#virtual-machines)
   - [Sandbox](#sandbox)
   - [Interpreter mode](#interpreter-mode)
+    - [Builtin modules](#builtin-modules)
   - [Calling Lua code](#calling-lua-code)
     - [Passing blobs](#passing-blobs)
     - [In-profile filters](#in-profile-filters)
@@ -534,7 +536,10 @@ ipfw add $RULE divert $PORT_DIVERT tcp from any $PORTS_TCP to any in not diverte
 ipfw add $RULE divert $PORT_DIVERT udp from any $PORTS_UDP to any in not diverted recv $IFACE_WAN
 ```
 
-While traffic interception via `pf divert-to` is theoretically possible, the loop prevention mechanism is broken in practice, making `pf` unusable for this purpose.
+While traffic interception via `pf divert-to` is theoretically possible, the loop prevention mechanism is available only in FreeBSD 15+.
+Even on the recent versions this mechainsm cannot prevent reinjection of the dvtws2-generated packets. Other means also do not work with pf.
+Problem looks unsolvable.
+
 On pfSense and OPNsense, additional steps are required to enable both `pf` and `ipfw` simultaneously. This frequently leads to issues, conflicts, and glitches.
 
 ## Traffic interception in the OpenBSD kernel
@@ -649,6 +654,7 @@ General parameters for all versions - nfqws2, dvtws2, winws2.
  --comment=any_text                                     ; any text. ignored
  --intercept=0|1                                        ; allow interception. 0 - no, 1 - yes. If 0 lua-init scripts are executed then process exits. NFQUEUE is not initialized.
  --interpreter                                          ; Lua interpreter mode. sandbox and interception disabled
+ --lua-mods=0|1                                         ; 0 disables built-in Lua modules
  --daemon                                               ; detach from the console (daemonize)
  --chdir[=path]                                         ; change current directory. if no path specified use the executable file directory - EXEDIR
  --pidfile=<filename>                                   ; write PID to a file
@@ -710,52 +716,58 @@ LUA DESYNC ACTION:
 Specific parameters for nfqws2:
 
 ```
- --qnum=<nfqueue_number>                ; NFQUEUE number in Linux
- --user=<username>                      ; change uid/gid to those associated with the specified username
- --uid=uid[:gid1,gid2,...]              ; change uid/gid to the specified numeric values
- --bind-fix4                            ; fix for the issue where generated packets on Linux exit from the wrong interface when using PBR (IPv4)
- --bind-fix6                            ; same as above for IPv6
- --fwmark=<int|0xHEX>                   ; mark bit to prevent looping. default = 0x40000000
- --filter-mark=mark[/mask]              ; profile filter: filter by packet mark. mark and mask can be decimal or 0xHEX
- --filter-ssid=ssid1[,ssid2,ssid3,...]  ; profile filter: WiFi network name (SSID)
- --filter-ssid-neg=[0|1]                ; profile filter: negate SSID filter
+ --qnum=<nfqueue_number>                     ; NFQUEUE number in Linux
+ --user=<username>                           ; change uid/gid to those associated with the specified username
+ --uid=uid[:gid1,gid2,...]                   ; change uid/gid to the specified numeric values
+ --bind-fix4                                 ; fix for the issue where generated packets on Linux exit from the wrong interface when using PBR (IPv4)
+ --bind-fix6                                 ; same as above for IPv6
+ --fwmark=<int|0xHEX>                        ; mark bit to prevent looping. default = 0x40000000
+ --filter-mark=mark[/mask]                   ; profile filter: filter by packet mark. mark and mask can be decimal or 0xHEX
+ --filter-ssid=ssid1[,ssid2,ssid3,...]       ; profile filter: WiFi network name (SSID)
+ --filter-ssid-neg=[0|1]                     ; profile filter: negate SSID filter
 ```
 
 Specific parameters for dvtws2:
 
 ```
- --port=<port>                          ; divert port number
- --user=<username>                      ; change uid/gid to those associated with the specified username
- --uid=uid[:gid1,gid2,...]              ; change uid/gid to the specified numeric values
+ --port=<port>                               ; divert port number
+ --user=<username>                           ; change uid/gid to those associated with the specified username
+ --uid=uid[:gid1,gid2,...]                   ; change uid/gid to the specified numeric values
 ```
 
 Specific parameters for winws2:
 
 ```
- --wf-iface=<int>[.<int>]               ; WinDivert constructor: network interface number
- --wf-l3=ipv4|ipv6                      ; WinDivert constructor: IP version
- --wf-tcp-in=[~]port1[-port2]           ; WinDivert constructor: TCP ports or port ranges for interception in the incoming direction. Comma-separated list.
- --wf-tcp-out=[~]port1[-port2]          ; WinDivert constructor: TCP ports or port ranges for interception in the outgoing direction. Comma-separated list.
- --wf-udp-in=[~]port1[-port2]           ; WinDivert constructor: UDP ports or port ranges for interception in the incoming direction. Comma-separated list.
- --wf-udp-out=[~]port1[-port2]          ; WinDivert constructor: UDP ports or port ranges for interception in the outgoing direction. Comma-separated list.
- --wf-icmp-in=type[:code]               ; WinDivert constructor: ICMP types and codes for interception in the incoming direction. Comma-separated list.
- --wf-icmp-out=[~]port1[-port2]         ; WinDivert constructor: ICMP types and codes for interception in the outgoing direction. Comma-separated list.
- --wf-ipp-in=type[:code]                ; WinDivert constructor: raw IP protocols for interception in the incoming direction. Comma-separated list.
- --wf-ipp-out=type[:code]               ; WinDivert constructor: raw IP protocols for interception in the outgoing direction. Comma-separated list.
- --wf-tcp-empty=[~]port1[-port2]        ; WinDivert constructor: intercept empty TCP ACK packets. Default is no.
- --wf-raw-part=<filter>|@<filename>     ; WinDivert constructor: partial WinDivert raw filter. Combined using OR principle. Multiple allowed.
- --wf-raw-filter=<filter>|@<filename>   ; WinDivert constructor: partial WinDivert raw filter. Combined using AND principle. Only one is allowed.
- --wf-filter-lan=0|1                    ; WinDivert constructor: filter out non-global IP addresses. Default is yes.
- --wf-raw=<filter>|@<filename>          ; full WinDivert filter. Overrides the constructor.
- --wf-dup-check[=0|1]                   ; 1 (default) = do not allow duplicate winws2 instances with the same wf filter
- --wf-priority=<int>                    ; WinDivert filter priority -30000..30000 ( by default - 0 )
- --wf-save=<filename>                   ; save the final complete WinDivert filter to a file
+APPLIST:
+ --applist=name:(@file|process1[,process2])  ; named process list definition. load from a file (no auto reload) or fixed
+ --filter-applist=name1[,name2]              ; profile filter : comma separated list of applist names
+ --filter-applist-neg=[0|1]                  ; profile filter : invert applist check result
+ --filter-app-status=known|unknown           ; profile filter : is process name known ?
+WINDIVERT:
+ --wf-iface=<int>[.<int>]                    ; WinDivert constructor: network interface number
+ --wf-l3=ipv4|ipv6                           ; WinDivert constructor: IP version
+ --wf-tcp-in=[~]port1[-port2]                ; WinDivert constructor: TCP ports or port ranges for interception in the incoming direction. Comma-separated list.
+ --wf-tcp-out=[~]port1[-port2]               ; WinDivert constructor: TCP ports or port ranges for interception in the outgoing direction. Comma-separated list.
+ --wf-udp-in=[~]port1[-port2]                ; WinDivert constructor: UDP ports or port ranges for interception in the incoming direction. Comma-separated list.
+ --wf-udp-out=[~]port1[-port2]               ; WinDivert constructor: UDP ports or port ranges for interception in the outgoing direction. Comma-separated list.
+ --wf-icmp-in=type[:code]                    ; WinDivert constructor: ICMP types and codes for interception in the incoming direction. Comma-separated list.
+ --wf-icmp-out=[~]port1[-port2]              ; WinDivert constructor: ICMP types and codes for interception in the outgoing direction. Comma-separated list.
+ --wf-ipp-in=type[:code]                     ; WinDivert constructor: raw IP protocols for interception in the incoming direction. Comma-separated list.
+ --wf-ipp-out=type[:code]                    ; WinDivert constructor: raw IP protocols for interception in the outgoing direction. Comma-separated list.
+ --wf-tcp-empty=[~]port1[-port2]             ; WinDivert constructor: intercept empty TCP ACK packets. Default is no.
+ --wf-raw-part=<filter>|@<filename>          ; WinDivert constructor: partial WinDivert raw filter. Combined using OR principle. Multiple allowed.
+ --wf-raw-filter=<filter>|@<filename>        ; WinDivert constructor: partial WinDivert raw filter. Combined using AND principle. Only one is allowed.
+ --wf-filter-lan=0|1                         ; WinDivert constructor: filter out non-global IP addresses. Default is yes.
+ --wf-raw=<filter>|@<filename>               ; full WinDivert filter. Overrides the constructor.
+ --wf-dup-check[=0|1]                        ; 1 (default) = do not allow duplicate winws2 instances with the same wf filter
+ --wf-priority=<int>                         ; WinDivert filter priority -30000..30000 ( by default - 0 )
+ --wf-save=<filename>                        ; save the final complete WinDivert filter to a file
 LOGICAL NETWORK FILTER:
- --ssid-filter=ssid1[,ssid2,ssid3,...]  ; list of WiFi networks; interception is enabled only when connected to these, otherwise it is disabled.
- --ssid-filter-neg=[0|1]                ; negate WiFi network filter
- --nlm-filter=net1[,net2,net3,...]      ; list of Network List Manager networks; interception is enabled only when connected to these, otherwise it is disabled.
- --nlm-filter-neg=[0|1]                 ; negate NLM filter
- --nlm-list[=all]                       ; display a list of connected NLM networks. "all" shows all NLM networks.
+ --ssid-filter=ssid1[,ssid2,ssid3,...]       ; list of WiFi networks; interception is enabled only when connected to these, otherwise it is disabled.
+ --ssid-filter-neg=[0|1]                     ; negate WiFi network filter
+ --nlm-filter=net1[,net2,net3,...]           ; list of Network List Manager networks; interception is enabled only when connected to these, otherwise it is disabled.
+ --nlm-filter-neg=[0|1]                      ; negate NLM filter
+ --nlm-list[=all]                            ; display a list of connected NLM networks. "all" shows all NLM networks.
 ```
 
 ## Protocol detection
@@ -872,7 +884,7 @@ If an autohostlist is present, the profile is always selected as long as a hostn
 
 - If a host is in the exclusion lists, no action is taken, and no attempt is made to determine if the resource is reachable.
 - If a host is not in the exclusion lists but is in the inclusion lists, the strategy is applied without attempting to verify resource reachability.
-- If a host is in neither the exclusion nor the inclusion lists, no strategy is applied, and access failure detection begins. If a failure occurs, the failure counter increments. If a success occurs or the time interval between failures exceeds `--hostlist-auto-fail-time`, the counter resets.
+- If a host is in neither the exclusion nor the inclusion lists, no strategy is applied, and access failure detection begins. If a failure occurs, the failure counter increments. If a success occurs or the time interval since the last failure in the series exceeds `--hostlist-auto-fail-time`, the counter resets.
 When the counter reaches `--hostlist-auto-fail-threshold`, the host is added to the auto-list.
 On the next request, the host will be treated as if it were in the inclusion list.
 - Hostlist and ipset files are reloaded automatically when modified - restarting `nfqws2` is not required.
@@ -929,6 +941,41 @@ Another way to address this-and not just for Wi-Fi-is by using the Network List 
 An NLM network is the result of the system detecting a connection to a specific network. You might connect to a router via Wi-Fi or Ethernet, but it will be recognized as the same network. To distinguish between networks, the system typically looks at the gateway's MAC address. NLM technology is interesting and useful, but unfortunately, adequate management tools were only available in Windows 7. In newer systems, you have to dig into PowerShell or the Registry to manually assign connections to the correct GUIDs if the system categorizes them incorrectly. Alternatively, you can simply use the list of GUIDs automatically assigned by the system.
 
 SSID/NLM filters can be negated in both systems.
+
+### Process filters
+
+winws2 supports process name profile filters.
+
+In the `--applist=name:[@file|process1[,process2]]` argument, you specify the name of a process list, followed by either a file (containing one process name per line)
+or a comma-separated list of processes. Processes are identified by their EXE filenames, including the extension (e.g., `curl.exe,far.exe,firefox.exe`).
+The names are case-insensitive. For WSL1 processes, no extension is used.
+If the list is loaded from a file, it will not be reloaded automatically when the file changes, nor will it respond to POSIX signals. The only way to update the list is to restart `winws2`.
+
+Process filters are profile filters. You use the `--filter-applist=name1[,name2]` option to provide a comma-separated list of process names.
+If a process matches any of the names in the list, the result is positive. You can invert this result using the `--filter-applist-neg` option.
+If the process name is unknown, the `applist` filter will ALWAYS yield a negative result, regardless of the `--filter-applist-neg` setting.
+
+Multiple `--applist` entries with the same name are permitted and will add processes to a single list. The same applies to `--applist-filter` — the applist names are added to the profile filter.
+This technique also works when importing templates.
+
+For situations where a process is either "known" or "unknown" there is a separate, independent filter: `--filter-app-status=known|unknown`.
+
+The process name is determined by scanning the `netstat` table to find a match for the endpoint of an established connection or a listening socket.
+This lookup occurs only once - when a `conntrack` entry is created (i.e., upon the arrival of the first packet of a connection); the table is not scanned for every individual packet.
+For this reason, applist filters will not function if conntrack is unavailable - either because it was explicitly disabled via the `--ctrack-disable` flag,
+or because the packets belong to connections that were established before `winws2` was launched.
+
+If you have multiple profiles and need to completely exclude certain processes from processing, create an empty profile first, using a filter to target those specific processes.
+If you only want to include certain processes, use the same approach with the `--filter-applist-neg` option.
+If a process is unknown, a profile using `--filter-applist` will not be selected, and the search will continue.
+To filter out packets that lack a `conntrack` entry and consequently have an unknown associated process - create a second empty profile with `--filter-app-status=unknown`.
+As a result, only packets belonging to the processes you care about will reach the third profile.
+Everything else - whether it doesn't match your criteria or unknown will be caught by the first or second profiles, which perform no actions.
+
+Scanning the netstat table consumes CPU resources. If connections are established infrequently and the table is small, the overhead is negligible.
+However, if something is scanning network attempting to establish a large number of connections and the netstat table is large,
+while packets are also being processed through a WinDivert filter, then winws2 may impose a noticeable CPU load on less powerful systems.
+If no applist or app status filters are configured, the netstat scan is disabled even if applists are defined to avoid unnecessary resource consumption.
 
 ## Server mode
 
@@ -1010,6 +1057,16 @@ The `--dry-run` parameter allows you to test the validity of command-line option
 
 Most desktop hypervisors break bypass techniques when the network is connected via the hypervisor's built-in NAT. This is the default setting. A bridged connection is required. This issue is confirmed to exist in both VMware and VirtualBox.
 
+
+The reason for this behavior is typically that hypervisors do not implement full NAT at the packet routing level.
+Instead, they function much like certain VPNs on Android: they intercept packets via a `tun` interface, reconstruct the connections from them, and then establish outbound connections using OS-level sockets.
+It’s something like `tun2socks`.
+Clearly, this completely breaks zapret, as the packets it generates do not go directly onto the network but are instead intercepted and processed by the software.
+When you enable a bridge, the hypervisor stops intercepting these packets and sends them out onto the network exactly as they are.
+In desktop hypervisors, a bridge can usually be enabled with a single click effectively extending the host's network environment into the VM.
+Another solution is to use a "host-only" virtual network adapter and configure routing with NAT at the OS level.
+However, in that case, you would need to address DNS, DHCP, and SLAAC (or DHCPv6 for IPv6) or alternatively, configure static network settings on the client.
+
 ## Sandbox
 
 For security purposes, nfqws2 drops its privileges after initialization.
@@ -1061,8 +1118,42 @@ Changing uid is not performed, all privileged initializations are canceled - sen
 
 The interpreter mode is provided to utilize Lua engine to run external scripts without the Lua interpreter external executable.
 It can be useful for any purpose - for example, to implement your own strategy testing scripts.
+For simple scripts shell is enough but shell programming becomes nightmare when scripts become too complex and operate with complex data structures.
+
 You can use 'os.execute' to launch the engine and test tools.
 If nfqws2 is linked dynamically you can load any external Lua modules.
+
+
+### Builtin modules
+
+In interpreter mode even when statically linked the `linenoise` module (designed for interactive user interaction via the terminal) is available, as is a subset of the `luaposix` module.
+`luaposix` provides a wide range of calls for managing files, processes and signals, along with utility functions for handling file paths and more.
+It has been stripped down to reduce the size of the binary. If you prefer, you can disable the loading of built-in modules by using the `--lua-mods=0` flag and instead use full-featured dynamic modules.
+Outside of interpreter mode, these built-in modules are not available.
+
+[luaposix docs](https://luaposix.github.io/luaposix)
+
+[luanoise docs](https://github.com/hoelzro/lua-linenoise)
+
+The following table describes which modules remain in the stripped down version of `luaposix` and which functions have been kept. If a module does not appear in the table, it has been removed entirely.
+
+
+| Module         | Available functions |
+| :------------- | :------------------ |
+| posix.dirent   | all |
+| posix.errno    | all |
+| posix.fcntl    | all |
+| posix.glob     | all |
+| posix.libgen   | all |
+| posix.signal   | all |
+| posix.stdio    | all |
+| posix.stdlib   | getenv, setenv, realpath |
+| posix.termio   | all |
+| posix.time     | nanosleep |
+| posix.unistd   | all |
+| posix.sys.stat | all |
+| posix.sys.wait | all |
+
 
 ### Passing blobs
 
@@ -4530,8 +4621,12 @@ function standard_success_detector(desync, crec)
 - arg: maxseq - the outgoing relative sequence threshold for marking a success. Default is 32768. Purpose: Sufficient data has been sent without the stream stalling due to blocking.
 - arg: inseq - the incoming relative sequence threshold for marking a success. Default is 4096. Purpose: The peer has sent enough data to ensure it is not a DPI-generated response.
 - arg: udp_out, udp_in - more than `udp_in` UDP packets received, provided that `udp_out` > 0. Purpose: The peer has sent enough data to ensure it is not a DPI-generated response.
+- arg: no_http_redirect - do not analyze HTTP replies
 
 Standard success detector.
+
+Valid HTTP reply without redirect code (302,307) or without a DPI redirect location is considered succcess.
+DPI-based HTTP redirects are defined the same way as in [autohostlists](#autohostlist-failure-detector).
 
 ### standard_failure_detector
 

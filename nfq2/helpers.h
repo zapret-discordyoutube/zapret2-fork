@@ -30,7 +30,7 @@ void qsort_size_t(size_t *array, int ct);
 void qsort_ssize_t(ssize_t *array, int ct);
 
 int str_index(const char * const * strs, int count, const char *str);
-void rtrim(char *s);
+void trim(char *s);
 void replace_char(char *s, char from, char to);
 const char *strncasestr(const char *s,const char *find, size_t slen);
 // [a-zA-z][a-zA-Z0-9]*
@@ -57,8 +57,6 @@ uint16_t saport(const struct sockaddr *sa);
 bool sa_has_addr(const struct sockaddr *sa);
 
 bool seq_within(uint32_t s, uint32_t s1, uint32_t s2);
-
-bool ipv6_addr_is_zero(const struct in6_addr *a);
 
 uint16_t pntoh16(const uint8_t *p);
 void phton16(uint8_t *p, uint16_t v);

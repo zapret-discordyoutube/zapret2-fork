@@ -69,7 +69,7 @@ static void lua_check_argc_range(lua_State *L, const char *where, int argc_min, 
 
 
 #if LUA_VERSION_NUM < 502
-int lua_absindex(lua_State *L, int idx)
+int _lua_absindex(lua_State *L, int idx)
 {
 	// convert relative index to absolute
 	return idx<0 ? lua_gettop(L) + idx + 1 : idx;
@@ -1004,7 +1004,6 @@ static int luacall_lua_cutoff(lua_State *L)
 		// lua cutoff is one way transition
 		if (bIn) ctx->ctrack->b_lua_in_cutoff = true;
 		if (bOut) ctx->ctrack->b_lua_out_cutoff = true;
-		ConntrackClearLuaIfCutoff(ctx->ctrack);
 	}
 	else
 		DLOG("lua cutoff requested from '%s' in=%u out=%u but not possible without conntrack\n",ctx->instance,bIn,bOut);
@@ -1743,12 +1742,13 @@ void lua_push_ctrack(lua_State *L, const t_ctrack *ctrack, const t_ctrack_positi
 		lua_pushliteral(L, "pos");
 		lua_createtable(L, 0, 5);
 
-		// orig, reply related to connection logical direction
-		// for tcp orig is client (who connects), reply is server (who listens). 
-		// for orig is the first seen party, reply is another party
 		lua_pushf_number(L, "dt",
 			(lua_Number)tpos->t_last.tv_sec - (lua_Number)ctrack->t_start.tv_sec +
 			(tpos->t_last.tv_nsec - ctrack->t_start.tv_nsec)/1000000000.);
+
+		// orig, reply related to connection logical direction
+		// for tcp orig is client (who connects), reply is server (who listens). 
+		// for orig is the first seen party, reply is another party
 
 		lua_pushliteral(L, "client");
 		lua_newtable(L);
@@ -1801,7 +1801,7 @@ bool lua_pushf_args(lua_State *L, const struct str2_list_head *args, int idx_des
 	struct str2_list *arg;
 	const char *var, *val;
 
-	idx_desync = lua_absindex(L, idx_desync);
+	idx_desync = _lua_absindex(L, idx_desync);
 
 	lua_pushliteral(L,"arg");
 	lua_newtable(L);
@@ -2005,7 +2005,7 @@ bool lua_reconstruct_ip6hdr(lua_State *L, int idx, struct ip6_hdr *ip6, size_t *
 	size_t l;
 	if (*len<sizeof(struct ip6_hdr) || lua_type(L,idx)!=LUA_TTABLE) return false;
 
-	idx = lua_absindex(L, idx);
+	idx = _lua_absindex(L, idx);
 
 	lua_getfield(L,idx,"ip6_flow");
 	ip6->ip6_ctlun.ip6_un1.ip6_un1_flow = htonl(lua_type(L,-1)==LUA_TNUMBER ? (uint32_t)lua_tolint(L,-1) : 0x60000000);
@@ -2040,11 +2040,11 @@ bool lua_reconstruct_ip6hdr(lua_State *L, int idx, struct ip6_hdr *ip6, size_t *
 		case LUA_TNIL:
 			break;
 		case LUA_TNUMBER:
-			ip6->ip6_ctlun.ip6_un1.ip6_un1_plen = htons((uint16_t)luaL_checkinteger(L,-1));
+			ip6->ip6_ctlun.ip6_un1.ip6_un1_plen = htons((uint16_t)lua_tointeger(L,-1));
 			have_plen = true;
 			break;
 		default:
-			luaL_error(L,"reconstruct_ip6hdr: ip6_plen wrong type");
+			goto err;
 	}
 	lua_pop(L, 1);
 
@@ -2255,7 +2255,7 @@ bool lua_reconstruct_tcphdr(lua_State *L, int idx, struct tcphdr *tcp, size_t *l
 
 	LUA_STACK_GUARD_ENTER(L)
 
-	idx = lua_absindex(L, idx);
+	idx = _lua_absindex(L, idx);
 
 	lua_getfield(L,idx,"th_sport");
 	if (lua_type(L,-1)!=LUA_TNUMBER) goto err;
@@ -2461,16 +2461,10 @@ bool lua_reconstruct_dissect(lua_State *L, int idx, uint8_t *buf, size_t *len, b
 
 	LUA_STACK_GUARD_ENTER(L)
 
-	idx = lua_absindex(L, idx);
+	idx = _lua_absindex(L, idx);
 
 	lua_getfield(L,idx,"frag_off");
-	if (lua_type(L,-1)!=LUA_TNIL)
-	{
-		luaL_checkinteger(L,-1); // verify type
-		frag = true;
-	}
-	else
-		frag = false;
+	frag = lua_type(L,-1)==LUA_TNUMBER;
 	lua_pop(L, 1);
 
 	if (!ip6_preserve_next)
@@ -3297,7 +3291,7 @@ static int lua_get_ifaddrs(lua_State *L)
 #endif
 					if (index) lua_pushf_int(L, "index", index);
 					lua_pushf_int(L, "flags", a->ifa_flags);
-#ifdef HAS_FILTER_SSID
+#if HAS_FILTER_SSID == 1
 					lua_pushf_str(L, "ssid", wlan_ssid_search_ifname(ifname));
 #endif
 					memset(ifr.ifr_name,0,sizeof(ifr.ifr_name));
@@ -4697,6 +4691,79 @@ static void lua_init_mt()
 	lua_desync_ctx_create(params.L);
 }
 
+#if HAS_LUAPOSIX == 1
+int luaopen_posix_dirent(lua_State *L);
+int luaopen_posix_errno(lua_State *L);
+int luaopen_posix_fcntl(lua_State *L);
+int luaopen_posix_glob(lua_State *L);
+int luaopen_posix_libgen(lua_State *L);
+int luaopen_posix_signal(lua_State *L);
+int luaopen_posix_stdio(lua_State *L);
+int luaopen_posix_stdlib(lua_State *L);
+int luaopen_posix_termio(lua_State *L);
+int luaopen_posix_time(lua_State *L);
+int luaopen_posix_unistd(lua_State *L);
+int luaopen_posix_sys_wait(lua_State *L);
+int luaopen_posix_sys_stat(lua_State *L);
+
+static void lua_init_static_luaposix(void)
+{
+	static const luaL_Reg static_modules[] = {
+		{ "posix.dirent",	luaopen_posix_dirent },
+		{ "posix.errno",	luaopen_posix_errno },
+		{ "posix.fcntl",	luaopen_posix_fcntl },
+		{ "posix.glob",		luaopen_posix_glob },
+		{ "posix.libgen",	luaopen_posix_libgen },
+		{ "posix.signal",	luaopen_posix_signal },
+		{ "posix.stdlib",	luaopen_posix_stdlib },
+		{ "posix.stdio",	luaopen_posix_stdio },
+		{ "posix.termio",	luaopen_posix_termio },
+		{ "posix.time",		luaopen_posix_time },
+		{ "posix.unistd",	luaopen_posix_unistd },
+		{ "posix.sys.stat",	luaopen_posix_sys_stat },
+		{ "posix.sys.wait",	luaopen_posix_sys_wait },
+		{ NULL, NULL }
+	};
+
+	const luaL_Reg *mod;
+
+	lua_getglobal(params.L, "package");
+	lua_getfield(params.L, -1, "preload");
+	for (mod = static_modules; mod->name != NULL; mod++)
+	{
+		DLOG("LUA MODULE: %s\n", mod->name);
+		lua_pushcfunction(params.L, mod->func);
+		lua_setfield(params.L, -2, mod->name);
+	}
+	lua_pop(params.L, 2);
+}
+#endif
+#if HAS_LINENOISE == 1
+int luaopen_linenoise(lua_State *L);
+static void lua_init_static_linenoise(void)
+{
+	lua_getglobal(params.L, "package");
+	lua_getfield(params.L, -1, "preload");
+	DLOG("LUA MODULE: linenoise\n");
+	lua_pushcfunction(params.L, luaopen_linenoise);
+	lua_setfield(params.L, -2, "linenoise");
+	lua_pop(params.L, 2);
+}
+#endif
+
+static void lua_init_static_modules(void)
+{
+	// no modules without --interpreter mode
+	if (!params.no_sandbox || params.no_lua_mods) return;
+
+#if HAS_LUAPOSIX == 1
+	lua_init_static_luaposix();
+#endif
+#if HAS_LINENOISE == 1
+	lua_init_static_linenoise();
+#endif
+}
+
 static void lua_interrupt_hook(lua_State *L, lua_Debug *ar)
 {
 	// avoid infinite loops
@@ -4720,6 +4787,7 @@ bool lua_init(void)
 	lua_init_blobs();
 	lua_init_const();
 	lua_init_functions();
+	lua_init_static_modules();
 	lua_init_mt();
 	if (!lua_init_scripts()) goto err;
 	if (!lua_desync_functions_exist()) goto err;
