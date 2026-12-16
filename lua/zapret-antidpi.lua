@@ -382,7 +382,10 @@ function wssize_fixer(ctx, desync)
 			desync.track.lua_state.wssize_fixer[desync.func_instance] = st
 		end
 		if not st.scale_delta then
-			if desync.arg.scale then
+			-- the scale factor can be lowered only in SYN. if this instance first sees the connection later
+			-- (profile chosen by hostname at the first data packet, connection started before nfqws2) the server got
+			-- the original scale, and shifting the window up would announce more than the client can take
+			if desync.arg.scale and bitand(desync.dis.tcp.th_flags, TH_SYN)~=0 then
 				local scale = tonumber(desync.arg.scale)
 				st.scale_delta = scale<desync.track.pos.direct.tcp.scale and (desync.track.pos.direct.tcp.scale - scale) or 0
 			else
