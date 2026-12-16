@@ -33,8 +33,10 @@ agent() {
 	printf '%s\n' "You maintain a fork of bol-van/zapret2 in $ROOT. The fork adds nfq2/winnative/ : a native Windows (llvm-mingw) build of winws2 without cygwin, done by a force-included compat.h that emulates cygwin, compat.c that replaces the cygwin runtime, args.c and batch.c. The fork also carries a few small bug fixes in upstream files as separate commits (see git log). When upstream changes the same place, take the upstream version of the code and keep our fix only if it is still needed and still correct; otherwise adapt only files inside nfq2/winnative/. Never run git commit, git push, git merge or git reset. Task: $1 When finished, nfq2/winnative/build.sh must succeed." |
 		case "$(basename "${WN_AGENT%% *}")" in
 		codex)
-			# Codex : the prompt is read from stdin ("-"); it may write in the fork and in the build deps, not elsewhere
-			CODEX_HOME=${CODEX_HOME:-$HOME/.codex-work} $WN_AGENT exec --model gpt-5.6-sol --sandbox workspace-write \
+			# Codex : the prompt is read from stdin ("-"); it may write in the fork and in the build deps, not elsewhere.
+			# no --model : the model is the one of CODEX_HOME/config.toml or the account default (gpt-5.6-sol was refused
+			# for a ChatGPT account on 2026-12-16 and the helper silently did nothing)
+			CODEX_HOME=${CODEX_HOME:-$HOME/.codex-work} $WN_AGENT exec --sandbox workspace-write \
 				--skip-git-repo-check --ephemeral -C "$ROOT" --add-dir "${WN_DEPS:-$HOME/tools/winws2-deps}" -
 			;;
 		*)
