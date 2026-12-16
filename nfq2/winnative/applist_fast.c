@@ -1,0 +1,434 @@
+// winnative: fast process lookup for the program filter (--applist / --filter-applist, upstream applist.c).
+//
+// Upstream answers "which program owns this connection" on the first packet of every new connection by
+// fetching the WHOLE Windows connection table (GetTcpTable2 / GetExtendedUdpTable), scanning it, and then
+// asking the kernel for the process image name. If any profile uses an app filter, this runs for every new
+// connection of every program, and a busy machine (torrents, scanners) pays CPU for it.
+//
+// Here Windows tells us instead: a WinDivert handle on the SOCKET layer (sniff, receive only) reports
+// BIND / CONNECT / LISTEN / ACCEPT / CLOSE of every TCP and UDP socket with its process id, before the first
+// packet of the connection. A background thread keeps "local address:port -> process id" in a hash table, and
+// the lookup is one table probe plus a cached pid -> name. A closed socket stays known for a few seconds, so a
+// UDP socket that sends one datagram and closes at once is still recognised (upstream misses it: the table no
+// longer has the socket when the packet is processed).
+//
+// Anything not in the table (the event has not arrived yet, the SOCKET layer could not be opened, a socket
+// created before winws2 started) goes to the unchanged upstream lookup, so the result is never worse.
+//
+// The SOCKET layer must be opened while winws2 still has its rights: right after its own WinDivert handle
+// (windivert_init) and before win_sandbox() restricts the process token (a later open fails with access denied).
+// So windivert_init is wrapped too, and the handle is opened only if some profile uses an app filter.
+//
+// Linked with -Wl,--wrap=app_process_for_conn,--wrap=app_cleanup,--wrap=windivert_init (build.sh, winws2 only):
+// upstream files are not edited. WN_APPLIST_FAST=0 in the environment turns the fast path off (for comparison and debugging).
+
+#include <windows.h>
+#include <stdint.h>
+#include <stdbool.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include "windivert/windivert.h"
+#include "nthacks.h"
+
+char *__real_app_process_for_conn(uint8_t l3proto, uint8_t l4proto, const void *src_addr, const void *dst_addr, uint16_t src_port, uint16_t dst_port);
+void __real_app_cleanup(void);
+bool __real_windivert_init(const char *filter, INT16 prio);
+bool wn_applist_present(void);   // applist_fast_params.c
+
+#define WN_PROTO_TCP 6
+#define WN_PROTO_UDP 17
+#define WN_IPPROTO_IP 0
+#define WN_IPPROTO_IPV6 41
+
+#define TABLE_BITS 14                       // 16384 slots
+#define TABLE_SIZE (1u << TABLE_BITS)
+#define CLOSED_GRACE_MS 5000                // a closed socket stays known this long
+#define NAME_CACHE_SIZE 128
+#define NAME_CACHE_TTL_MS 2000              // pids are reused by Windows; keep names only briefly
+
+struct sock_entry
+{
+	uint8_t used;                           // 0 empty, 1 used, 2 deleted (tombstone)
+	uint8_t proto;
+	uint16_t port;                          // network byte order
+	uint8_t addr[16];                       // network byte order, IPv4 as ::ffff:a.b.c.d, all zero = any
+	uint32_t pid;
+	uint64_t closed_at;                     // GetTickCount64 of CLOSE, 0 while open
+};
+
+static struct sock_entry *g_table;
+static uint32_t g_used;
+static SRWLOCK g_lock = SRWLOCK_INIT;
+static HANDLE g_handle = INVALID_HANDLE_VALUE;
+static HANDLE g_thread;
+static volatile LONG g_state;               // 0 not started, 1 running, 2 failed/disabled, 3 stopping
+static volatile LONG64 g_hits, g_misses;
+static DWORD g_open_error;
+static volatile LONG64 g_lookups, g_lookup_ticks;   // every lookup, fast or upstream: count and QPC ticks spent                  // GetLastError of a failed SOCKET layer open, for the stats line
+
+struct name_entry { uint32_t pid; uint64_t at; char *name; };
+static struct name_entry g_names[NAME_CACHE_SIZE];
+
+// ---------------------------------------------------------------------------------------------------------
+// addresses
+
+static void addr_from_windivert(uint8_t out[16], const UINT32 in[4])
+{
+	// WinDivert keeps the address as four host-order words, most significant word last.
+	for (int i = 0; i < 4; i++)
+	{
+		UINT32 w = in[3 - i];
+		out[i * 4 + 0] = (uint8_t)(w >> 24);
+		out[i * 4 + 1] = (uint8_t)(w >> 16);
+		out[i * 4 + 2] = (uint8_t)(w >> 8);
+		out[i * 4 + 3] = (uint8_t)w;
+	}
+}
+
+static void addr_from_engine(uint8_t out[16], uint8_t l3proto, const void *addr)
+{
+	memset(out, 0, 16);
+	if (l3proto == WN_IPPROTO_IP)
+	{
+		out[10] = out[11] = 0xFF;
+		memcpy(out + 12, addr, 4);          // already network order
+	}
+	else
+		memcpy(out, addr, 16);
+}
+
+static bool addr_is_any(const uint8_t a[16])
+{
+	static const uint8_t zero[16], v4any[16] = { 0,0,0,0, 0,0,0,0, 0,0,0xFF,0xFF, 0,0,0,0 };
+	return !memcmp(a, zero, 16) || !memcmp(a, v4any, 16);
+}
+
+// ---------------------------------------------------------------------------------------------------------
+// hash table (open addressing, linear probing)
+
+static uint32_t key_hash(uint8_t proto, uint16_t port, const uint8_t addr[16])
+{
+	uint32_t h = 2166136261u;
+	h = (h ^ proto) * 16777619u;
+	h = (h ^ (port & 0xFF)) * 16777619u;
+	h = (h ^ (port >> 8)) * 16777619u;
+	for (int i = 0; i < 16; i++) h = (h ^ addr[i]) * 16777619u;
+	return h & (TABLE_SIZE - 1);
+}
+
+static struct sock_entry *table_find(uint8_t proto, uint16_t port, const uint8_t addr[16])
+{
+	for (uint32_t i = key_hash(proto, port, addr), n = 0; n < TABLE_SIZE; i = (i + 1) & (TABLE_SIZE - 1), n++)
+	{
+		struct sock_entry *e = &g_table[i];
+		if (!e->used) return NULL;
+		if (e->used == 1 && e->proto == proto && e->port == port && !memcmp(e->addr, addr, 16)) return e;
+	}
+	return NULL;
+}
+
+static void table_purge(uint64_t now)
+{
+	// drop sockets closed long ago; if the table is still too full, start over (lookups fall back to upstream)
+	uint32_t live = 0;
+	for (uint32_t i = 0; i < TABLE_SIZE; i++)
+	{
+		struct sock_entry *e = &g_table[i];
+		if (e->used == 1 && e->closed_at && now - e->closed_at > CLOSED_GRACE_MS) e->used = 2;
+		if (e->used == 1) live++;
+	}
+	if (live > TABLE_SIZE / 2)
+	{
+		memset(g_table, 0, sizeof(*g_table) * TABLE_SIZE);
+		live = 0;
+	}
+	else
+	{
+		// rehash in place is not needed for correctness; tombstones are reused by table_put
+	}
+	g_used = live;
+}
+
+static void table_put(uint8_t proto, uint16_t port, const uint8_t addr[16], uint32_t pid, bool closed, uint64_t now)
+{
+	struct sock_entry *e = table_find(proto, port, addr);
+	if (e)
+	{
+		if (closed)
+		{
+			if (e->pid == pid) e->closed_at = now;   // a newer socket on the same port is not closed by an old event
+		}
+		else
+		{
+			e->pid = pid;
+			e->closed_at = 0;
+		}
+		return;
+	}
+	if (closed) return;                     // close of a socket we never saw
+	if (g_used >= TABLE_SIZE * 3 / 4) table_purge(now);
+	for (uint32_t i = key_hash(proto, port, addr), n = 0; n < TABLE_SIZE; i = (i + 1) & (TABLE_SIZE - 1), n++)
+	{
+		e = &g_table[i];
+		if (e->used != 1)
+		{
+			e->used = 1;
+			e->proto = proto;
+			e->port = port;
+			memcpy(e->addr, addr, 16);
+			e->pid = pid;
+			e->closed_at = 0;
+			g_used++;
+			return;
+		}
+	}
+}
+
+static uint32_t table_lookup(uint8_t proto, uint16_t port, const uint8_t addr[16], uint64_t now)
+{
+	static const uint8_t any4[16] = { 0,0,0,0, 0,0,0,0, 0,0,0xFF,0xFF, 0,0,0,0 }, any6[16];
+	const uint8_t *tries[3] = { addr, any4, any6 };
+	for (int t = 0; t < 3; t++)
+	{
+		struct sock_entry *e = table_find(proto, port, tries[t]);
+		if (e && (!e->closed_at || now - e->closed_at <= CLOSED_GRACE_MS)) return e->pid;
+	}
+	return 0;
+}
+
+// ---------------------------------------------------------------------------------------------------------
+// socket events
+
+static DWORD WINAPI socket_events_thread(LPVOID arg)
+{
+	(void)arg;
+	WINDIVERT_ADDRESS addrs[64];
+	for (;;)
+	{
+		UINT addr_len = sizeof(addrs);
+		if (!WinDivertRecvEx(g_handle, NULL, 0, NULL, 0, addrs, &addr_len, NULL))
+		{
+			DWORD err = GetLastError();
+			if (err == ERROR_NO_DATA || err == ERROR_INVALID_HANDLE || err == ERROR_OPERATION_ABORTED || InterlockedCompareExchange(&g_state, 0, 0) == 3)
+				break;
+			continue;
+		}
+		uint64_t now = GetTickCount64();
+		UINT count = addr_len / sizeof(WINDIVERT_ADDRESS);
+		AcquireSRWLockExclusive(&g_lock);
+		for (UINT i = 0; i < count; i++)
+		{
+			const WINDIVERT_ADDRESS *a = &addrs[i];
+			uint8_t proto = a->Socket.Protocol;
+			if (proto != WN_PROTO_TCP && proto != WN_PROTO_UDP) continue;
+			uint8_t local[16];
+			addr_from_windivert(local, a->Socket.LocalAddr);
+			uint16_t port = (uint16_t)((a->Socket.LocalPort >> 8) | (a->Socket.LocalPort << 8));
+			switch (a->Event)
+			{
+			case WINDIVERT_EVENT_SOCKET_BIND:
+			case WINDIVERT_EVENT_SOCKET_CONNECT:
+			case WINDIVERT_EVENT_SOCKET_LISTEN:
+			case WINDIVERT_EVENT_SOCKET_ACCEPT:
+				table_put(proto, port, local, a->Socket.ProcessId, false, now);
+				break;
+			case WINDIVERT_EVENT_SOCKET_CLOSE:
+				table_put(proto, port, local, a->Socket.ProcessId, true, now);
+				break;
+			}
+		}
+		ReleaseSRWLockExclusive(&g_lock);
+	}
+	return 0;
+}
+
+static bool fast_path_wanted(void)
+{
+	char v[8];
+	DWORD n = GetEnvironmentVariableA("WN_APPLIST_FAST", v, sizeof(v));
+	return !(n && n < sizeof(v) && v[0] == '0');
+}
+
+static void ensure_started(void)
+{
+	if (InterlockedCompareExchange(&g_state, 0, 0) != 0) return;
+	if (!fast_path_wanted() || !(g_table = calloc(TABLE_SIZE, sizeof(*g_table))))
+	{
+		InterlockedExchange(&g_state, 2);
+		return;
+	}
+	g_handle = WinDivertOpen("tcp or udp", WINDIVERT_LAYER_SOCKET, 0, WINDIVERT_FLAG_SNIFF | WINDIVERT_FLAG_RECV_ONLY);
+	if (g_handle == INVALID_HANDLE_VALUE) g_open_error = GetLastError();
+	if (g_handle == INVALID_HANDLE_VALUE || !(g_thread = CreateThread(NULL, 0, socket_events_thread, NULL, 0, NULL)))
+	{
+		if (g_handle != INVALID_HANDLE_VALUE) WinDivertClose(g_handle);
+		g_handle = INVALID_HANDLE_VALUE;
+		InterlockedExchange(&g_state, 2);
+		return;
+	}
+	InterlockedExchange(&g_state, 1);
+}
+
+// ---------------------------------------------------------------------------------------------------------
+// pid -> program name (same normalisation as upstream: file name only, lower case, utf-8)
+
+static char *process_name_from_wide(LPCWSTR path)
+{
+	LPCWSTR base = path, p;
+	for (p = path; *p; p++)
+		if (*p == L'\\' || *p == L'/') base = p + 1;
+	if (!*base) return NULL;
+	size_t len = wcslen(base);
+	LPWSTR lower = malloc((len + 1) * sizeof(*lower));
+	if (!lower) return NULL;
+	wcscpy(lower, base);
+	CharLowerBuffW(lower, (DWORD)len);
+	int n = WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, lower, -1, NULL, 0, NULL, NULL);
+	char *utf8 = n ? malloc((size_t)n) : NULL;
+	if (utf8 && !WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, lower, -1, utf8, n, NULL, NULL))
+	{
+		free(utf8);
+		utf8 = NULL;
+	}
+	free(lower);
+	return utf8;
+}
+
+static char *process_name_for_pid(uint32_t pid)
+{
+	SYSTEM_PROCESS_ID_INFORMATION info;
+	WCHAR stack_buf[512];
+	LPWSTR dyn_buf = NULL, buf = stack_buf;
+	char *name = NULL;
+
+	if (!pid) return NULL;
+	memset(&info, 0, sizeof(info));
+	info.ProcessId = (HANDLE)(ULONG_PTR)pid;
+	info.ImageName.MaximumLength = sizeof(stack_buf) - sizeof(WCHAR);
+	info.ImageName.Buffer = stack_buf;
+	NTSTATUS status = NtQuerySystemInformation(SystemProcessIdInformation, &info, sizeof(info), NULL);
+	if (status == STATUS_INFO_LENGTH_MISMATCH && info.ImageName.MaximumLength)
+	{
+		if (!(dyn_buf = malloc((size_t)info.ImageName.MaximumLength + sizeof(WCHAR)))) return NULL;
+		buf = dyn_buf;
+		info.ImageName.Length = 0;
+		info.ImageName.Buffer = dyn_buf;
+		status = NtQuerySystemInformation(SystemProcessIdInformation, &info, sizeof(info), NULL);
+	}
+	if (NT_SUCCESS(status) && info.ImageName.Buffer == buf && info.ImageName.Length > 0 &&
+		info.ImageName.Length <= info.ImageName.MaximumLength && (info.ImageName.Length % sizeof(WCHAR)) == 0)
+	{
+		buf[info.ImageName.Length / sizeof(WCHAR)] = 0;
+		name = process_name_from_wide(buf);
+	}
+	free(dyn_buf);
+	return name;
+}
+
+// result is malloced, as upstream's
+static char *cached_process_name(uint32_t pid, uint64_t now)
+{
+	struct name_entry *slot = &g_names[pid % NAME_CACHE_SIZE];
+	if (slot->name && slot->pid == pid && now - slot->at <= NAME_CACHE_TTL_MS) return _strdup(slot->name);
+	char *name = process_name_for_pid(pid);
+	if (!name) return NULL;
+	free(slot->name);
+	slot->name = _strdup(name);
+	slot->pid = pid;
+	slot->at = now;
+	return name;
+}
+
+// ---------------------------------------------------------------------------------------------------------
+// wrapped upstream entry points
+
+bool __wrap_windivert_init(const char *filter, INT16 prio)
+{
+	bool ok = __real_windivert_init(filter, prio);
+	if (ok && wn_applist_present()) ensure_started();
+	return ok;
+}
+
+static char *lookup(uint8_t l3proto, uint8_t l4proto, const void *src_addr, const void *dst_addr, uint16_t src_port, uint16_t dst_port);
+
+char *__wrap_app_process_for_conn(uint8_t l3proto, uint8_t l4proto, const void *src_addr, const void *dst_addr, uint16_t src_port, uint16_t dst_port)
+{
+	LARGE_INTEGER t0, t1;
+	QueryPerformanceCounter(&t0);
+	char *name = lookup(l3proto, l4proto, src_addr, dst_addr, src_port, dst_port);
+	QueryPerformanceCounter(&t1);
+	InterlockedIncrement64(&g_lookups);
+	InterlockedExchangeAdd64(&g_lookup_ticks, t1.QuadPart - t0.QuadPart);
+	return name;
+}
+
+static char *lookup(uint8_t l3proto, uint8_t l4proto, const void *src_addr, const void *dst_addr, uint16_t src_port, uint16_t dst_port)
+{
+	if (InterlockedCompareExchange(&g_state, 0, 0) == 1 && (l4proto == WN_PROTO_TCP || l4proto == WN_PROTO_UDP) &&
+		(l3proto == WN_IPPROTO_IP || l3proto == WN_IPPROTO_IPV6))
+	{
+		uint8_t src[16], dst[16];
+		addr_from_engine(src, l3proto, src_addr);
+		addr_from_engine(dst, l3proto, dst_addr);
+		uint64_t now = GetTickCount64();
+		AcquireSRWLockShared(&g_lock);
+		// the local end of the connection is the one a socket of this machine is bound to
+		uint32_t pid = table_lookup(l4proto, src_port, src, now);
+		if (!pid) pid = table_lookup(l4proto, dst_port, dst, now);
+		ReleaseSRWLockShared(&g_lock);
+		if (pid)
+		{
+			char *name = cached_process_name(pid, now);
+			if (name)
+			{
+				InterlockedIncrement64(&g_hits);
+				return name;
+			}
+		}
+		InterlockedIncrement64(&g_misses);
+	}
+	return __real_app_process_for_conn(l3proto, l4proto, src_addr, dst_addr, src_port, dst_port);
+}
+
+void __wrap_app_cleanup(void)
+{
+	char v[8];
+	DWORD n = GetEnvironmentVariableA("WN_APPLIST_FAST_STATS", v, sizeof(v));
+	if (n && n < sizeof(v) && v[0] == '1')
+	{
+		HANDLE err = GetStdHandle(STD_ERROR_HANDLE);
+		char line[200];
+		LARGE_INTEGER freq;
+		QueryPerformanceFrequency(&freq);
+		long avg_ns = g_lookups ? (long)(g_lookup_ticks * 1000000000LL / freq.QuadPart / g_lookups) : 0;
+		int len = wsprintfA(line, "applist fast path: state=%ld hits=%ld misses=%ld open_error=%lu lookups=%ld avg_ns=%ld\r\n",
+			(long)g_state, (long)g_hits, (long)g_misses, (unsigned long)g_open_error, (long)g_lookups, avg_ns);
+		DWORD written;
+		if (err && err != INVALID_HANDLE_VALUE) WriteFile(err, line, (DWORD)len, &written, NULL);
+	}
+	if (InterlockedCompareExchange(&g_state, 3, 1) == 1)
+	{
+		WinDivertShutdown(g_handle, WINDIVERT_SHUTDOWN_BOTH);
+		WaitForSingleObject(g_thread, 2000);
+		WinDivertClose(g_handle);
+		CloseHandle(g_thread);
+		g_handle = INVALID_HANDLE_VALUE;
+		g_thread = NULL;
+	}
+	for (int i = 0; i < NAME_CACHE_SIZE; i++)
+	{
+		free(g_names[i].name);
+		g_names[i].name = NULL;
+	}
+	free(g_table);
+	g_table = NULL;
+	__real_app_cleanup();
+}
+
+// counters for tests and the debug log: hits answered here, misses that went to upstream
+void wn_applist_fast_stats(long long *hits, long long *misses)
+{
+	if (hits) *hits = InterlockedCompareExchange64(&g_hits, 0, 0);
+	if (misses) *misses = InterlockedCompareExchange64(&g_misses, 0, 0);
+}

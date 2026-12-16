@@ -97,9 +97,16 @@ done
 $TRIPLE-clang $CFLAGS -c "$W/compat.c" -o "$OBJ/winnative_compat.o"
 $TRIPLE-clang $CFLAGS -c "$W/args.c" -o "$OBJ/winnative_args.o"
 $TRIPLE-clang $CFLAGS -include "$W/compat.h" -I"$W/include" -Iwindows -c "$W/batch.c" -o "$OBJ/winnative_batch.o"
+# program filter (--applist): process lookup from WinDivert SOCKET events, upstream lookup as the fallback
+WRAP=
+if [ "$WN_ENGINE" = winws2 ]; then
+	$TRIPLE-clang $CFLAGS -Iwindows -c "$W/applist_fast.c" -o "$OBJ/winnative_applist_fast.o"
+	$TRIPLE-clang $CFLAGS -include "$W/compat.h" -I"$W/include" -Iwindows -I. -c "$W/applist_fast_params.c" -o "$OBJ/winnative_applist_fast_params.o"
+	WRAP="-Wl,--wrap=app_process_for_conn -Wl,--wrap=app_cleanup -Wl,--wrap=windivert_init"
+fi
 
 [ "$WN_ENGINE" = winws2 ] && LUALIBS="-lluajit-5.1" || LUALIBS=
-$TRIPLE-clang $CFLAGS -static -Wl,--gc-sections -Wl,--nxcompat -Wl,--dynamicbase -s \
+$TRIPLE-clang $CFLAGS -static -Wl,--gc-sections -Wl,--nxcompat -Wl,--dynamicbase -s $WRAP \
 	-o "$OUT/$EXE" "$OBJ"/*.o $RES \
 	-L"$DEPS/lib" $LUALIBS -lz -Lwindows/windivert -lwindivert$BITS \
 	-lole32 -loleaut32 $XLIBS -lws2_32 -ladvapi32 -luuid -lwinpthread
