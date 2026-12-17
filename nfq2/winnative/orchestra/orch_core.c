@@ -281,7 +281,10 @@ int orch_choose(orch_pool *p, const char *name, double now)
 		double a = h->ok[i] + w * m, b = h->fail[i] + w * (1.0 - m);
 		/* greedy on the expected rate; sometimes a Thompson draw lets a less known strategy show itself */
 		double v = explore ? rnd_beta(p, a + 0.01, b + 0.01) : a / (a + b);
-		if (v > best) { best = v; besti = i; }
+		/* failed here and never worked here : behind everything not tried yet for this site,
+		 * however well it does on other sites (a site often needs another trick than its neighbours) */
+		if (h->fail[i] > 0.5f && h->ok[i] < 0.5f) v -= 1.0;
+		if (v > best || besti < 0) { best = v; besti = i; }
 	}
 	if (besti >= 0 && h->lock < 0) emit(p, ORCH_EV_CHOOSE, h, besti, 0);
 	return besti;

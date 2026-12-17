@@ -112,6 +112,22 @@ static void test_lock_unlock(void)
 	orch_pool_destroy(p);
 }
 
+/* a strategy that failed for a site is not picked again for it while others are untried, even if it works elsewhere */
+static void test_failed_here_goes_last(void)
+{
+	orch_pool *p = pool_new(10, 0);
+	int good = orch_strategy_find(p, "s3");
+	for (int h = 0; h < 8; h++)
+	{
+		char name[32]; snprintf(name, sizeof(name), "w%d.com", h);
+		for (int i = 0; i < 3; i++) orch_report(p, name, good, true, i);
+	}
+	CHECK(orch_choose(p, "blocked.org", 10) == good);
+	orch_report(p, "blocked.org", good, false, 11);
+	CHECK(orch_choose(p, "blocked.org", 12) != good);
+	orch_pool_destroy(p);
+}
+
 /* a lock of the user survives failures and a DPI change, wins over a ban, and goes with an unlock */
 static void test_user_lock(void)
 {
@@ -297,6 +313,7 @@ int main(void)
 	test_lock_unlock();
 	test_lock_by_rate();
 	test_user_lock();
+	test_failed_here_goes_last();
 	test_exclude_pass();
 	test_decay();
 	test_dpi_change();

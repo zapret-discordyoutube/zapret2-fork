@@ -16,7 +16,7 @@
  *
  * orchestra args : key (pool name, default tls), events (file or pipe for JSON lines), db (SQLite file), nld (2),
  *   lock_successes (3 successes in a row lock a site), unlock_fails (3 fails in a row of a learned lock unlock it),
- *   success_bytes (0x800 tcp), tcp_out (6 outgoing data packets with no answer = silent drop),
+ *   success_bytes (64 KB: well past the ~16 KB a DPI lets through before cutting a stream), tcp_out (6 outgoing data packets with no answer = silent drop),
  *   retrans (2 retransmissions of the request = drop), udp_out (4), udp_in (1), skip_pass (file of domains
  *   where the 'pass' strategy is never chosen).
  */
@@ -48,6 +48,8 @@ bool __real_lua_init(void);
 void __real_lua_shutdown(void);
 
 #define ORCH_FUNC "orchestra"
+/* seconds of silence before a connection is judged */
+#define QUIET_S 4
 #define MAX_PROFILES 64
 #define MAX_POOLS 16
 
@@ -73,6 +75,12 @@ typedef struct {
 	int out_data, in_data, retrans;
 	uint64_t in_bytes;
 	time_t seen;
+	time_t first_out, last_in;   /* first data sent, last data received */
+	/* TLS records of the answer, in order : a cut stream ends inside a record */
+	uint32_t in_next;            /* next expected seq of the answer */
+	bool in_next_set, tls_off;   /* tls_off : not TLS, no record tracking */
+	uint32_t rec_left;           /* bytes still missing in the current record */
+	uint8_t hdr[5], hdr_have;
 	UT_hash_handle hh;
 } oconn;
 
@@ -85,6 +93,37 @@ static orch_run_counters counters;
 static time_t last_snapshot;
 static oconn *conns;
 static time_t last_purge;
+static time_t last_scan;
+
+/* the answer of the server as TLS records : true while a record is not complete */
+static bool tls_incomplete(const oconn *c)
+{
+	return !c->tls_off && (c->rec_left || c->hdr_have);
+}
+static void tls_feed(oconn *c, uint32_t seq, const uint8_t *p, size_t len)
+{
+	if (c->tls_off || !len) return;
+	if (!c->in_next_set) { c->in_next = seq; c->in_next_set = true; }
+	/* only in-order data is followed; a retransmitted or early segment is skipped */
+	if (seq != c->in_next) return;
+	c->in_next = seq + (uint32_t)len;
+	while (len)
+	{
+		if (c->rec_left)
+		{
+			size_t take = len < c->rec_left ? len : c->rec_left;
+			c->rec_left -= (uint32_t)take; p += take; len -= take;
+			continue;
+		}
+		c->hdr[c->hdr_have++] = *p++; len--;
+		if (c->hdr_have == 1 && (c->hdr[0] < 0x14 || c->hdr[0] > 0x18)) { c->tls_off = true; return; }
+		if (c->hdr_have == 5)
+		{
+			c->rec_left = ((uint32_t)c->hdr[3] << 8) | c->hdr[4];
+			c->hdr_have = 0;
+		}
+	}
+}
 static bool events_started;
 
 static double now_wall(void) { return (double)time(NULL); }
@@ -286,7 +325,7 @@ static oprofile *profile_get(const struct desync_profile *dp)
 			const char *key = arg_get(f, "key");
 			op->pool = pool_get(key && *key ? key : "tls");
 			op->nld = arg_int(f, "nld", 2);
-			op->success_bytes = arg_int(f, "success_bytes", 0x800);
+			op->success_bytes = arg_int(f, "success_bytes", 0x10000);
 			op->tcp_out = arg_int(f, "tcp_out", 6);
 			op->retrans = arg_int(f, "retrans", 2);
 			op->udp_out = arg_int(f, "udp_out", 4);
@@ -423,6 +462,26 @@ static void purge(time_t now)
 		last_snapshot = now;
 		for (int i = 0; i < npools; i++) orch_store_snapshot(pools[i], now_wall());
 	}
+	if (now != last_scan)
+	{
+		last_scan = now;
+		/* decisions that need time : once a second over the open connections */
+		HASH_ITER(hh, conns, c, tmp)
+		{
+			if (c->done || c->strat < 0 || !c->op) continue;
+			if (!c->in_data)
+			{
+				/* the request went out and nothing came back : dropped on the way */
+				if (c->out_data && c->first_out && now - c->first_out >= QUIET_S) conn_finish(c, false);
+			}
+			else if (c->last_in && now - c->last_in >= QUIET_S)
+			{
+				/* the answer stopped. inside a TLS record : the stream was cut (the 16 KB block);
+				 * on a record boundary : the server said what it had to say */
+				if (!c->tls_off) conn_finish(c, !tls_incomplete(c));
+			}
+		}
+	}
 	if (now - last_purge < 30) return;
 	last_purge = now;
 	HASH_ITER(hh, conns, c, tmp)
@@ -512,12 +571,23 @@ static void orch_packet(oprofile *op, const t_lua_desync_context *ctx)
 			{
 				c->in_data++;
 				c->in_bytes += dis->len_payload;
+				c->last_in = time(NULL);
+				tls_feed(c, ntohl(dis->tcp->th_seq), dis->data_payload, dis->len_payload);
 				/* TLS alert record as the first answer : the server or the DPI refused the hello */
 				if (c->in_data == 1 && dis->data_payload[0] == 0x15 && dis->len_payload >= 7)
 					conn_finish(c, false);
+				/* much more than a DPI lets through before it cuts the stream */
 				else if (c->in_bytes >= (uint64_t)op->success_bytes)
 					conn_finish(c, true);
 			}
+			/* the server closed after a complete answer */
+			if ((dis->tcp->th_flags & TH_FIN) && c->in_data && !tls_incomplete(c))
+				conn_finish(c, true);
+		}
+		else if (dis->tcp->th_flags & (TH_RST | TH_FIN))
+		{
+			/* the browser gave up before a complete answer */
+			if (!c->in_data || tls_incomplete(c)) conn_finish(c, false);
 		}
 		else if (dis->len_payload)
 		{
@@ -529,6 +599,7 @@ static void orch_packet(oprofile *op, const t_lua_desync_context *ctx)
 				c->out_end = end;
 				c->out_end_set = true;
 				c->out_data++;
+				if (!c->first_out) c->first_out = time(NULL);
 			}
 			if (!c->in_data && (c->retrans >= op->retrans || c->out_data >= op->tcp_out))
 				conn_finish(c, false);
