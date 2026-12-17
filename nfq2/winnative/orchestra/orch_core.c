@@ -38,6 +38,7 @@ typedef struct host {
 	int nfly;
 	bool pinned;         /* lock set by the user : never dropped by failures or a DPI change */
 	bool dirty;
+	double off_until;    /* until then the pool's "off" strategy is used here (QUIC that gets stuck) */
 	UT_hash_handle hh;
 } host_t;
 
@@ -56,6 +57,7 @@ struct orch_pool {
 	struct { double t; host_t *h; } recent[RECENT_MAX];
 	int nrecent;
 	bool changed;         /* something to save since the last snapshot */
+	int off;              /* strategy that turns the protocol off for a site, -1 none (orch_pool_set_off) */
 };
 
 /* prior success rate of a strategy nobody tried yet, by tier */
@@ -138,6 +140,7 @@ orch_pool *orch_pool_create(const char *key, const orch_config *cfg, uint64_t se
 	strncpy(p->key, key ? key : "", sizeof(p->key) - 1);
 	if (cfg) p->cfg = *cfg; else orch_config_default(&p->cfg);
 	p->rng = seed ? seed : 0x9E3779B97F4A7C15ULL;
+	p->off = -1;
 	return p;
 }
 
@@ -337,6 +340,14 @@ int orch_choose(orch_pool *p, const char *name, double now)
 	if (!p->n) return -1;
 	host_t *h = host_get(p, name, true);
 	if (!h || !host_grow(h, p->n)) return 0;
+	/* the protocol is off for this site for a while: a clean refusal beats a half-working one (QUIC whose
+	 * handshake gets stuck makes the browser wait ~10 s; with no answer at all it goes to TCP at once).
+	 * A lock the user set still wins */
+	if (p->off >= 0 && p->off < p->n && h->off_until > now && !h->pinned)
+	{
+		emit(p, ORCH_EV_CHOOSE, h, p->off, ORCH_WHY_OFF);
+		return p->off;
+	}
 	if (h->lock >= 0 && h->lock < p->n && !h->banned[h->lock]) return h->lock;
 	host_decay(p, h, now);
 	pool_decay(p, now);
@@ -352,7 +363,7 @@ int orch_choose(orch_pool *p, const char *name, double now)
 	int besti = -1;
 	for (int i = 0; i < p->n; i++)
 	{
-		if (h->banned[i]) continue;
+		if (h->banned[i] || i == p->off) continue; /* "off" is not a way to reach the site, only a refusal */
 		double m = pool_mean(p, i);
 		double a = h->ok[i] + w * m, b = h->fail[i] + w * (1.0 - m);
 		/* greedy on the expected rate; sometimes a Thompson draw lets a less known strategy show itself */
@@ -622,4 +633,27 @@ bool orch_quic_short(const uint8_t *data, size_t len)
 {
 	/* header form 0 + fixed bit 1, and room for a connection id and a packet number */
 	return data && len >= 8 && (data[0] & 0xC0) == 0x40;
+}
+
+void orch_pool_set_off(orch_pool *p, int idx)
+{
+	if (p) p->off = idx >= 0 && idx < p->n ? idx : -1;
+}
+
+int orch_pool_off(const orch_pool *p)
+{
+	return p ? p->off : -1;
+}
+
+void orch_host_off(orch_pool *p, const char *host, double until)
+{
+	if (!p || p->off < 0) return;
+	host_t *h = host_get(p, host, true);
+	if (h) h->off_until = until;
+}
+
+bool orch_host_is_off(orch_pool *p, const char *host, double now)
+{
+	host_t *h = p ? host_get(p, host, false) : NULL;
+	return h && p->off >= 0 && h->off_until > now;
 }

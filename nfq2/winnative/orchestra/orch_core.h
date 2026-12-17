@@ -109,7 +109,15 @@ enum {
 	ORCH_WHY_EXPLORE = 4,     /* a random check of a less known strategy */
 	ORCH_WHY_LATE = 5,        /* pass on a site of a known blocked service, after everything else */
 	ORCH_WHY_ALL_FAILED = 6,  /* everything failed here: the least bad one again */
+	ORCH_WHY_OFF = 7,         /* the protocol is off here for a while (stuck QUIC): the browser goes to TCP */
 };
+
+/* a strategy that turns the protocol off for a site (drop of QUIC): never chosen by learning, only for
+ * sites put "off" for a while; its connections get no verdict */
+void orch_pool_set_off(orch_pool *p, int idx);
+int orch_pool_off(const orch_pool *p);
+void orch_host_off(orch_pool *p, const char *host, double until);
+bool orch_host_is_off(orch_pool *p, const char *host, double now);
 void orch_clear_dirty(orch_pool *p);
 
 /* QUIC datagrams (RFC 9000 17.2-17.3): an Initial of a client starts a QUIC connection; a short header

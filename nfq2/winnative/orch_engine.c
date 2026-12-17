@@ -59,6 +59,7 @@ void __real_lua_shutdown(void);
 #define THROTTLE_HEAD 16384
 #define THROTTLE_TAIL_MS 2000
 #define QUIC_HANDSHAKE_MS 3000 /* a QUIC answer with no short header packet after this : the handshake is stuck */
+#define QUIC_OFF_S 3600        /* then QUIC of the site is dropped for this long: the browser goes to TCP at once */
 #define MAX_PROFILES 64
 #define MAX_POOLS 16
 
@@ -406,6 +407,21 @@ static oprofile *profile_get(const struct desync_profile *dp)
 			op->strat_of[n] = idx;
 		}
 	}
+	/* a QUIC pool with a strategy that is only "drop": the way to turn QUIC off for a site whose handshake
+	 * gets stuck (rutracker.org/meduza.io 2026-12-17: the browser waited ~10 s each time) */
+	if (orch && op->pool && !strcmp(orch_pool_key(op->pool), "quic"))
+	{
+		unsigned k = 0;
+		LIST_FOREACH(f, &dp->lua_desync, next)
+		{
+			k++;
+			int idx = op->strat_of[k];
+			if (idx < 0 || strcmp(f->func, "drop")) continue;
+			int uses = 0;
+			for (unsigned j = 1; j <= n; j++) uses += op->strat_of[j] == idx;
+			if (uses == 1) { orch_pool_set_off(op->pool, idx); break; } /* "drop" alone, not "fake + drop" */
+		}
+	}
 	if (orch)
 	{
 		const char *sp = arg_get(orch, "skip_pass");
@@ -549,7 +565,11 @@ static void purge(time_t now)
 			{
 				/* the server answered the Initial, but no 1-RTT packet came : the browser waits for the
 				 * handshake and only then falls back to TCP, the page opens ~10 s late */
-				if (ms - c->t_in_ms >= QUIC_HANDSHAKE_MS) conn_finish(c, false, "quic_stuck");
+				if (ms - c->t_in_ms >= QUIC_HANDSHAKE_MS)
+				{
+					orch_host_off(c->op->pool, c->host, now_wall() + QUIC_OFF_S);
+					conn_finish(c, false, "quic_stuck");
+				}
 			}
 			else if (c->t_last_in_ms && ms - c->t_last_in_ms >= QUIET_MS)
 			{
@@ -648,6 +668,8 @@ static void orch_packet(oprofile *op, const t_lua_desync_context *ctx)
 			snprintf(c->host, sizeof(c->host), "%s", key);
 			c->strat = orch_choose(op->pool, c->host, now_wall());
 			conn_where(c, dis);
+			/* QUIC is off for this site: its packets are dropped, there is nothing to judge */
+			if (c->strat >= 0 && c->strat == orch_pool_off(op->pool)) c->done = true;
 		}
 	}
 	if (c->done || c->strat < 0) { purge(time(NULL)); return; }

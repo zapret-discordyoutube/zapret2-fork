@@ -371,6 +371,37 @@ static void test_smarter_every_run(void)
 	orch_pool_destroy(p);
 }
 
+static void test_quic_off(void)
+{
+	/* a site whose QUIC handshake gets stuck: QUIC is turned off there for a while (the browser then goes
+	 * to TCP at once instead of waiting ~10 s), learning never picks "off" by itself, a user lock wins */
+	orch_pool *p = pool_new(6, 0);
+	int off = 5;
+	orch_pool_set_off(p, off);
+	CHECK(orch_pool_off(p) == off);
+	/* "off" never wins by learning, even when it looks the best on this machine */
+	char h[32];
+	for (int i = 0; i < 10; i++) { snprintf(h, sizeof(h), "q%d.net", i); orch_report(p, h, off, true, i); }
+	CHECK(orch_choose(p, "fresh.net", 20) != off);
+	orch_host_off(p, "meduza.io", 100 + 3600);
+	CHECK(orch_host_is_off(p, "meduza.io", 200));
+	CHECK(orch_choose(p, "meduza.io", 200) == off);
+	CHECK(orch_choose(p, "meduza.io", 300) == off);
+	/* the hour is over: QUIC is tried again */
+	CHECK(!orch_host_is_off(p, "meduza.io", 100 + 3601));
+	CHECK(orch_choose(p, "meduza.io", 100 + 3601) != off);
+	/* the user's lock wins over "off" */
+	CHECK(orch_load_user_lock(p, "pinned.io", 2));
+	orch_host_off(p, "pinned.io", 10000);
+	CHECK(orch_choose(p, "pinned.io", 500) == 2);
+	/* no "off" strategy in the pool: nothing is turned off */
+	orch_pool *q = pool_new(3, 0);
+	orch_host_off(q, "x.io", 10000);
+	CHECK(!orch_host_is_off(q, "x.io", 1));
+	orch_pool_destroy(q);
+	orch_pool_destroy(p);
+}
+
 static void test_quic_packets(void)
 {
 	uint8_t initial[1250] = {0}, small[40] = {0}, shortp[60] = {0};
@@ -393,6 +424,7 @@ static void test_quic_packets(void)
 int main(void)
 {
 	test_quic_packets();
+	test_quic_off();
 	test_basics();
 	test_order_without_knowledge();
 	test_host_learning();
