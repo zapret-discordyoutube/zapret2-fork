@@ -551,6 +551,8 @@ static void conn_drop(oconn *c)
 	c->done = true;
 }
 
+static bool in_cut_zone(const oconn *c);
+
 static void conn_finish(oconn *c, bool success, const char *why)
 {
 	if (c->done || c->strat < 0 || !c->op || !c->op->pool) return;
@@ -564,10 +566,12 @@ static void conn_finish(oconn *c, bool success, const char *why)
 	if (success && c->in_bytes >= THROTTLE_HEAD) proof = ORCH_PROOF_BIG;
 	else if (!success && c->in_bytes >= THROTTLE_HEAD * 3 / 4 && (!strcmp(why, "cut") || !strcmp(why, "throttled")))
 		proof = ORCH_PROOF_CUT;
-	/* a request left with no answer after the server already spoke: the filter let the handshake (or the
-	 * first answer) through and swallows the rest. As final for this strategy as a cut, whatever the size
-	 * (rutracker.org 2026-12-18: 4 KB of handshake, then nothing; a lock needed three such 11 s waits) */
-	else if (!success && !strcmp(why, "stalled"))
+	/* a request left with no answer when nothing came after the handshake: the filter let the handshake
+	 * through and swallows the data. As final for this strategy as a cut (rutracker.org 2026-12-18: 4 KB of
+	 * handshake, then nothing; a lock needed three such 11 s waits). A stall after real answers is only a
+	 * strong proof in the volume cut zone: pages keep long requests open on purpose (long polling), and
+	 * seven Google services "stalled" in one second on the owner's PC (e2e 2026-12-18 01:32:17) */
+	else if (!success && !strcmp(why, "stalled") && (c->in_after_req < ANSWER_MIN || in_cut_zone(c)))
 		proof = ORCH_PROOF_CUT;
 	orch_report_proof(c->op->pool, c->host, c->strat, success, proof, now_wall());
 	/* a small answer passes under the volume cut whatever the strategy, and the browser goes on using the
