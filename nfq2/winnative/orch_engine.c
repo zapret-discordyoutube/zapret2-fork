@@ -359,11 +359,53 @@ static void host_key(char *dst, size_t size, const char *name, int nld)
 	snprintf(dst, size, "%s", start);
 }
 
+/* the key of a site known only by its address : its network, not the single address.
+ * a service answers from many addresses of one network (and IPv6 privacy addresses change every day) :
+ * IPv4 /24, IPv6 /48 */
 static void remote_ip(char *dst, size_t size, const struct dissect *dis, bool incoming)
 {
 	*dst = 0;
-	if (dis->ip) inet_ntop(AF_INET, incoming ? &dis->ip->ip_src : &dis->ip->ip_dst, dst, size);
-	else if (dis->ip6) inet_ntop(AF_INET6, incoming ? &dis->ip6->ip6_src : &dis->ip6->ip6_dst, dst, size);
+	if (dis->ip)
+	{
+		struct in_addr a = incoming ? dis->ip->ip_src : dis->ip->ip_dst;
+		a.s_addr &= htonl(0xFFFFFF00);
+		char buf[INET_ADDRSTRLEN];
+		if (inet_ntop(AF_INET, &a, buf, sizeof(buf))) snprintf(dst, size, "%s/24", buf);
+	}
+	else if (dis->ip6)
+	{
+		struct in6_addr a = incoming ? dis->ip6->ip6_src : dis->ip6->ip6_dst;
+		memset(a.s6_addr + 6, 0, 10);
+		char buf[INET6_ADDRSTRLEN];
+		if (inet_ntop(AF_INET6, &a, buf, sizeof(buf))) snprintf(dst, size, "%s/48", buf);
+	}
+}
+
+/* addresses that are not internet sites : the local network, loopback, link-local, multicast,
+ * broadcast, carrier NAT. nothing to bypass there and nothing to learn : such connections pass as they are */
+static bool remote_is_local(const struct dissect *dis)
+{
+	if (dis->ip)
+	{
+		uint32_t a = ntohl(dis->ip->ip_dst.s_addr);
+		return (a >> 24) == 0 || (a >> 24) == 10 || (a >> 24) == 127 ||
+			(a & 0xFFF00000) == 0xAC100000 ||   /* 172.16/12 */
+			(a & 0xFFFF0000) == 0xC0A80000 ||   /* 192.168/16 */
+			(a & 0xFFFF0000) == 0xA9FE0000 ||   /* 169.254/16 */
+			(a & 0xFFC00000) == 0x64400000 ||   /* 100.64/10 */
+			(a >> 28) == 0xE ||                 /* 224/4 multicast */
+			a == 0xFFFFFFFF;
+	}
+	if (dis->ip6)
+	{
+		const uint8_t *b = dis->ip6->ip6_dst.s6_addr;
+		static const uint8_t loop[16] = { [15] = 1 };
+		return !memcmp(b, loop, 16) ||
+			b[0] == 0xFF ||                     /* multicast */
+			(b[0] == 0xFE && (b[1] & 0xC0) == 0x80) || /* fe80::/10 link-local */
+			(b[0] & 0xFE) == 0xFC;              /* fc00::/7 unique local */
+	}
+	return false;
 }
 
 static void conn_finish(oconn *c, bool success)
@@ -431,6 +473,13 @@ static void orch_packet(oprofile *op, const t_lua_desync_context *ctx)
 	*last = pos->pcounter;
 	c->seen = time(NULL);
 
+	if (c->strat < 0 && !in && remote_is_local(dis))
+	{
+		/* not an internet site : pass it as it is, no strategy, no learning */
+		c->done = true;
+		purge(time(NULL));
+		return;
+	}
 	if (c->strat < 0 && !in)
 	{
 		char key[ORCH_HOST_MAX];
