@@ -33,6 +33,7 @@ typedef struct host {
 	float *ok, *fail;
 	uint8_t *banned;
 	uint8_t *miss;        /* failures in a row of each strategy for this site (this run) */
+	uint8_t *late;        /* tried after everything else here (pass on a site of a known blocked service) */
 	struct { int idx; double t; } fly[FLY_MAX]; /* strategies handed to connections still without a verdict */
 	int nfly;
 	bool pinned;         /* lock set by the user : never dropped by failures or a DPI change */
@@ -142,7 +143,7 @@ orch_pool *orch_pool_create(const char *key, const orch_config *cfg, uint64_t se
 
 static void host_free(host_t *h)
 {
-	free(h->ok); free(h->fail); free(h->banned); free(h->miss); free(h);
+	free(h->ok); free(h->fail); free(h->banned); free(h->miss); free(h->late); free(h);
 }
 
 void orch_pool_destroy(orch_pool *p)
@@ -237,7 +238,10 @@ static bool host_grow(host_t *h, int n)
 	uint8_t *miss = realloc(h->miss, n);
 	if (!miss) return false;
 	h->miss = miss;
-	for (int i = h->cap; i < n; i++) { h->ok[i] = h->fail[i] = 0; h->banned[i] = 0; h->miss[i] = 0; }
+	uint8_t *late = realloc(h->late, n);
+	if (!late) return false;
+	h->late = late;
+	for (int i = h->cap; i < n; i++) { h->ok[i] = h->fail[i] = 0; h->banned[i] = 0; h->miss[i] = 0; h->late[i] = 0; }
 	h->cap = n;
 	return true;
 }
@@ -254,7 +258,9 @@ static host_t *host_get(orch_pool *p, const char *name, bool create)
 	h->t = -1;
 	if (!host_grow(h, p->n ? p->n : 1)) { host_free(h); return NULL; }
 	for (excl_t *e = p->ex; e; e = e->next)
-		if (host_matches_suffix(name, e->suffix)) h->banned[e->idx] = 1;
+		/* a site of a known blocked service : this strategy (pass) is tried last, not forbidden: the site may
+		 * be open on this network after all, and the learning finds it out (owner 2026-12-17) */
+		if (host_matches_suffix(name, e->suffix)) h->late[e->idx] = 1;
 	HASH_ADD_STR(p->hosts, name, h);
 	return h;
 }
@@ -336,6 +342,8 @@ int orch_choose(orch_pool *p, const char *name, double now)
 	pool_decay(p, now);
 
 	bool explore = p->cfg.explore > 0 && rnd01(p) < p->cfg.explore;
+	double best_nofly = -1e9;
+	int besti_nofly = -1;
 	/* has anything worked here ? then every connection takes the best one, else spread the burst */
 	bool known = false;
 	for (int i = 0; i < p->n && !known; i++) known = h->ok[i] >= 0.5f && !h->banned[i];
@@ -355,12 +363,22 @@ int orch_choose(orch_pool *p, const char *name, double now)
 		 * the provider changed something, its old successes say nothing (meduza.io 2026-12-17 got
 		 * its former lock five times in a row after the unlock) */
 		if ((h->fail[i] > 0.5f && h->ok[i] < 0.5f) || h->miss[i] >= 2) v -= 1.0;
+		else if (h->late[i] && h->ok[i] < 0.5f) v -= 0.9;
+		if (v > best_nofly || besti_nofly < 0) { best_nofly = v; besti_nofly = i; }
 		/* already being tried by a parallel connection : the next one tries the next candidate */
 		if (!known) { int f = 0; for (int k = 0; k < h->nfly; k++) f += h->fly[k].idx == i; v -= 0.5 * f; }
 		if (v > best || besti < 0) { best = v; besti = i; }
 	}
 	if (besti >= 0) fly_add(h, besti, now);
-	if (besti >= 0 && h->lock < 0) emit(p, ORCH_EV_CHOOSE, h, besti, 0);
+	/* why this one, for the log (owner 2026-12-17: the log must show the logic of the orchestrator) */
+	int why = ORCH_WHY_NEW;
+	if (besti < 0) why = 0;
+	else if (explore) why = ORCH_WHY_EXPLORE;
+	else if (besti != besti_nofly) why = ORCH_WHY_SPREAD;
+	else if (h->ok[besti] >= 0.5f && h->miss[besti] < 2) why = ORCH_WHY_WORKED_HERE;
+	else if (h->late[besti]) why = ORCH_WHY_LATE;
+	else if (h->fail[besti] > 0.5f || h->miss[besti] >= 2) why = ORCH_WHY_ALL_FAILED;
+	if (besti >= 0 && h->lock < 0) emit(p, ORCH_EV_CHOOSE, h, besti, why);
 	return besti;
 }
 

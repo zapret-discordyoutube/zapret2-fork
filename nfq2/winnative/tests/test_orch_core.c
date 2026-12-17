@@ -252,9 +252,16 @@ static void test_exclude_pass(void)
 	CHECK(orch_choose(p, "youtube.com", 20) != pass);
 	CHECK(orch_choose(p, "www.youtube.com", 20) != pass);
 	CHECK(orch_choose(p, "notyoutube.com", 20) == pass);
-	/* a success of pass on an excluded host never locks it */
+	/* the site may be open on this network after all: pass that works there is learned and locked */
 	for (int i = 0; i < 5; i++) orch_report(p, "youtube.com", pass, true, 30 + i);
-	CHECK(orch_host_lock(p, "youtube.com") != pass);
+	CHECK(orch_host_lock(p, "youtube.com") == pass);
+	/* when every other strategy already failed there, pass is still tried (it is late, not forbidden) */
+	orch_pool *q = pool_new(3, 0);
+	int qp = orch_strategy_find(q, "pass");
+	CHECK(orch_exclude_add(q, "discord.com", "pass"));
+	for (int i = 0; i < 3; i++) if (i != qp) { orch_report(q, "discord.com", i, false, 1); orch_report(q, "discord.com", i, false, 2); }
+	CHECK(orch_choose(q, "discord.com", 3) == qp);
+	orch_pool_destroy(q);
 	orch_pool_destroy(p);
 }
 

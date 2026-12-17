@@ -89,6 +89,7 @@ typedef struct oconn_s {
 	uint16_t port;
 	uint64_t t_out_ms, t_in_ms, t_last_in_ms; /* monotonic ms : first data sent, first and last data received */
 	uint64_t t_16k_ms;           /* when the answer passed 16 KB : the speed after the first burst tells throttling */
+	uint64_t t_last_out_ms;      /* last new data sent : a request after the last answer that gets nothing is a stall */
 	uint64_t out_bytes;
 	int in_retrans, records;
 	/* TLS records of the answer, in order : a cut stream ends inside a record */
@@ -287,8 +288,8 @@ static void on_event(void *ud, const orch_event *ev)
 	}
 	if (len > 0 && (size_t)len < sizeof(line) - 1) { line[len] = '}'; line[len + 1] = 0; }
 	if (ev->kind != ORCH_EV_CHOOSE) DLOG("orchestra: %s\n", line);
-	/* a choice per connection is not shown anywhere : counted, not written (a third of all lines) */
-	if (ev->kind != ORCH_EV_CHOOSE) orch_events_put(line);
+	/* a choice is written only while a site is being learned (a locked site emits none), with its reason */
+	orch_events_put(line);
 	switch (ev->kind)
 	{
 		case ORCH_EV_CHOOSE: counters.chooses++; break;
@@ -546,7 +547,13 @@ static void purge(time_t now)
 			{
 				/* the answer stopped. inside a TLS record : the stream was cut (the 16 KB block);
 				 * on a record boundary : the server said what it had to say */
-				if (!c->tls_off) conn_finish(c, !tls_incomplete(c), tls_incomplete(c) ? "cut" : "complete");
+				if (c->tls_off) continue;
+				if (tls_incomplete(c)) conn_finish(c, false, "cut");
+				/* the answer ended on a record boundary, then the browser asked for more and got nothing for
+				 * QUIET_S: the stream froze (the TSPU volume block can stop right after a whole record;
+				 * store.steampowered.com 2026-12-17 showed "complete" at 7-17 KB while the page never loaded) */
+				else if (c->t_last_out_ms > c->t_last_in_ms + 50 && ms - c->t_last_out_ms >= QUIET_MS) conn_finish(c, false, "stalled");
+				else if (c->t_last_out_ms <= c->t_last_in_ms + 50) conn_finish(c, true, "complete");
 			}
 		}
 	}
@@ -689,6 +696,7 @@ static void orch_packet(oprofile *op, const t_lua_desync_context *ctx)
 				c->out_bytes += dis->len_payload;
 				if (!c->first_out) c->first_out = time(NULL);
 				if (!c->t_out_ms) c->t_out_ms = now_ms();
+				c->t_last_out_ms = now_ms();
 			}
 			if (!c->in_data && (c->retrans >= op->retrans || c->out_data >= op->tcp_out))
 				conn_finish(c, false, c->retrans >= op->retrans ? "retrans" : "no_answer");

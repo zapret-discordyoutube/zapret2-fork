@@ -100,4 +100,14 @@ void orch_load_pool_stat(orch_pool *p, int idx, double ok, double fail, double t
 typedef void (*orch_host_visitor)(void *ud, const char *host, int lock, const float *ok, const float *fail, int n, double t, const uint8_t *banned);
 void orch_visit_dirty(orch_pool *p, orch_host_visitor v, void *ud);
 bool orch_pool_take_changed(orch_pool *p);
+
+/* why a strategy was chosen (the n of a CHOOSE event) */
+enum {
+	ORCH_WHY_WORKED_HERE = 1, /* it worked on this site */
+	ORCH_WHY_NEW = 2,         /* not tried here yet: the best by what this computer learned and its tier */
+	ORCH_WHY_SPREAD = 3,      /* a parallel connection: the better ones are being tried by others */
+	ORCH_WHY_EXPLORE = 4,     /* a random check of a less known strategy */
+	ORCH_WHY_LATE = 5,        /* pass on a site of a known blocked service, after everything else */
+	ORCH_WHY_ALL_FAILED = 6,  /* everything failed here: the least bad one again */
+};
 void orch_clear_dirty(orch_pool *p);
