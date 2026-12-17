@@ -24,6 +24,7 @@ typedef struct host {
 	int cap;              /* size of the arrays */
 	float *ok, *fail;
 	uint8_t *banned;
+	uint8_t *miss;        /* failures in a row of each strategy for this site (this run) */
 	bool pinned;         /* lock set by the user : never dropped by failures or a DPI change */
 	bool dirty;
 	UT_hash_handle hh;
@@ -118,7 +119,7 @@ orch_pool *orch_pool_create(const char *key, const orch_config *cfg, uint64_t se
 
 static void host_free(host_t *h)
 {
-	free(h->ok); free(h->fail); free(h->banned); free(h);
+	free(h->ok); free(h->fail); free(h->banned); free(h->miss); free(h);
 }
 
 void orch_pool_destroy(orch_pool *p)
@@ -210,7 +211,10 @@ static bool host_grow(host_t *h, int n)
 	uint8_t *banned = realloc(h->banned, n);
 	if (!banned) return false;
 	h->banned = banned;
-	for (int i = h->cap; i < n; i++) { h->ok[i] = h->fail[i] = 0; h->banned[i] = 0; }
+	uint8_t *miss = realloc(h->miss, n);
+	if (!miss) return false;
+	h->miss = miss;
+	for (int i = h->cap; i < n; i++) { h->ok[i] = h->fail[i] = 0; h->banned[i] = 0; h->miss[i] = 0; }
 	h->cap = n;
 	return true;
 }
@@ -282,8 +286,11 @@ int orch_choose(orch_pool *p, const char *name, double now)
 		/* greedy on the expected rate; sometimes a Thompson draw lets a less known strategy show itself */
 		double v = explore ? rnd_beta(p, a + 0.01, b + 0.01) : a / (a + b);
 		/* failed here and never worked here : behind everything not tried yet for this site,
-		 * however well it does on other sites (a site often needs another trick than its neighbours) */
-		if (h->fail[i] > 0.5f && h->ok[i] < 0.5f) v -= 1.0;
+		 * however well it does on other sites (a site often needs another trick than its neighbours).
+		 * The same for a strategy that failed here twice in a row now, whatever it did before:
+		 * the provider changed something, its old successes say nothing (meduza.io 2026-12-17 got
+		 * its former lock five times in a row after the unlock) */
+		if ((h->fail[i] > 0.5f && h->ok[i] < 0.5f) || h->miss[i] >= 2) v -= 1.0;
 		if (v > best || besti < 0) { best = v; besti = i; }
 	}
 	if (besti >= 0 && h->lock < 0) emit(p, ORCH_EV_CHOOSE, h, besti, 0);
@@ -335,6 +342,7 @@ void orch_report(orch_pool *p, const char *name, int idx, bool success, double n
 	if (success)
 	{
 		h->ok[idx] += 1; p->gok[idx] += 1;
+		h->miss[idx] = 0;
 		if (h->streak_idx == idx) h->streak++; else { h->streak_idx = idx; h->streak = 1; }
 		emit(p, ORCH_EV_SUCCESS, h, idx, 0);
 		if (h->lock == idx)
@@ -353,6 +361,7 @@ void orch_report(orch_pool *p, const char *name, int idx, bool success, double n
 	else
 	{
 		h->fail[idx] += 1; p->gfail[idx] += 1;
+		if (h->miss[idx] < 255) h->miss[idx]++;
 		if (h->streak_idx == idx) { h->streak_idx = -1; h->streak = 0; }
 		emit(p, ORCH_EV_FAIL, h, idx, 0);
 		if (h->lock == idx && !h->pinned)
@@ -362,6 +371,9 @@ void orch_report(orch_pool *p, const char *name, int idx, bool success, double n
 			{
 				int n = h->lock_fails;
 				h->lock = -1; h->lock_fails = 0;
+				/* the successes that made the lock are stale now : keep at most as many as the
+				 * failures, so after a restart too it does not win over strategies not tried yet */
+				if (h->ok[idx] > h->fail[idx]) h->ok[idx] = h->fail[idx];
 				emit(p, ORCH_EV_UNLOCK, h, idx, n);
 			}
 			dpi_change_check(p, h, now);

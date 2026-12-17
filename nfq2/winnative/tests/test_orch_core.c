@@ -128,6 +128,28 @@ static void test_failed_here_goes_last(void)
 	orch_pool_destroy(p);
 }
 
+/* a lock that stopped working is not chosen again right after the unlock (meduza.io 2026-12-17) */
+static void test_stale_lock_goes_last(void)
+{
+	orch_pool *p = pool_new(10, 0);
+	int s = orch_strategy_find(p, "s3");
+	for (int i = 0; i < 10; i++) orch_report(p, "m.io", s, true, i);
+	CHECK(orch_host_lock(p, "m.io") == s);
+	for (int i = 0; i < 3; i++) orch_report(p, "m.io", s, false, 20 + i);
+	CHECK(orch_host_lock(p, "m.io") < 0);
+	CHECK(orch_choose(p, "m.io", 30) != s);
+	/* the old successes were trimmed: it is no better than a coin now */
+	double ok, fail;
+	CHECK(orch_host_stat(p, "m.io", s, 30, &ok, &fail) && ok <= fail + 0.001);
+	/* two failures in a row of a strategy that worked here before also send it back */
+	int t = orch_strategy_find(p, "s4");
+	for (int i = 0; i < 2; i++) orch_report(p, "n.io", t, true, 40 + i);
+	orch_report(p, "n.io", t, false, 50);
+	orch_report(p, "n.io", t, false, 51);
+	CHECK(orch_choose(p, "n.io", 52) != t);
+	orch_pool_destroy(p);
+}
+
 /* a lock of the user survives failures and a DPI change, wins over a ban, and goes with an unlock */
 static void test_user_lock(void)
 {
@@ -314,6 +336,7 @@ int main(void)
 	test_lock_by_rate();
 	test_user_lock();
 	test_failed_here_goes_last();
+	test_stale_lock_goes_last();
 	test_exclude_pass();
 	test_decay();
 	test_dpi_change();
