@@ -535,7 +535,14 @@ static void conn_finish(oconn *c, bool success, const char *why)
 	report_why = why;
 	report_in = c->in_bytes;
 	report_conn = c;
-	orch_report(c->op->pool, c->host, c->strat, success, now_wall());
+	/* an answer past the volume cut proves the strategy carries big answers; a stream cut by volume
+	 * proves it does not (the TSPU cuts foreign hosts after ~16 KB) */
+	int proof = ORCH_PROOF_NONE;
+	if (success && c->in_bytes >= THROTTLE_HEAD) proof = ORCH_PROOF_BIG;
+	else if (!success && c->in_bytes >= THROTTLE_HEAD * 3 / 4 &&
+	         (!strcmp(why, "cut") || !strcmp(why, "throttled") || !strcmp(why, "stalled")))
+		proof = ORCH_PROOF_CUT;
+	orch_report_proof(c->op->pool, c->host, c->strat, success, proof, now_wall());
 	report_why = NULL;
 	report_conn = NULL;
 }

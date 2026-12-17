@@ -8,6 +8,7 @@
 typedef struct {
 	char id[ORCH_ID_MAX];
 	uint8_t tier;
+	float gbig;           /* answers it carried past the volume cut on this machine (ORCH_PROOF_BIG) */
 } strat_t;
 
 typedef struct excl {
@@ -34,6 +35,8 @@ typedef struct host {
 	uint8_t *banned;
 	uint8_t *miss;        /* failures in a row of each strategy for this site (this run) */
 	uint8_t *late;        /* tried after everything else here (pass on a site of a known blocked service) */
+	uint8_t *big;         /* carried an answer past the volume cut here (this run) */
+	bool cut_seen;        /* a stream to this site was cut by volume (this run): small answers prove nothing */
 	struct { int idx; double t; } fly[FLY_MAX]; /* strategies handed to connections still without a verdict */
 	int nfly;
 	bool pinned;         /* lock set by the user : never dropped by failures or a DPI change */
@@ -146,7 +149,7 @@ orch_pool *orch_pool_create(const char *key, const orch_config *cfg, uint64_t se
 
 static void host_free(host_t *h)
 {
-	free(h->ok); free(h->fail); free(h->banned); free(h->miss); free(h->late); free(h);
+	free(h->ok); free(h->fail); free(h->banned); free(h->miss); free(h->late); free(h->big); free(h);
 }
 
 void orch_pool_destroy(orch_pool *p)
@@ -244,7 +247,10 @@ static bool host_grow(host_t *h, int n)
 	uint8_t *late = realloc(h->late, n);
 	if (!late) return false;
 	h->late = late;
-	for (int i = h->cap; i < n; i++) { h->ok[i] = h->fail[i] = 0; h->banned[i] = 0; h->miss[i] = 0; h->late[i] = 0; }
+	uint8_t *big = realloc(h->big, n);
+	if (!big) return false;
+	h->big = big;
+	for (int i = h->cap; i < n; i++) { h->ok[i] = h->fail[i] = 0; h->banned[i] = 0; h->miss[i] = 0; h->late[i] = 0; h->big[i] = 0; }
 	h->cap = n;
 	return true;
 }
@@ -373,6 +379,12 @@ int orch_choose(orch_pool *p, const char *name, double now)
 		 * The same for a strategy that failed here twice in a row now, whatever it did before:
 		 * the provider changed something, its old successes say nothing (meduza.io 2026-12-17 got
 		 * its former lock five times in a row after the unlock) */
+		/* on a site cut by volume, small answers prove nothing: what carried big answers on this machine goes first */
+		if (h->cut_seen)
+		{
+			if (h->ok[i] >= 0.5f && !h->big[i]) v -= 0.3;
+			v += 0.25 * fmin(1.0, p->s[i].gbig / 5.0);
+		}
 		if ((h->fail[i] > 0.5f && h->ok[i] < 0.5f) || h->miss[i] >= 2) v -= 1.0;
 		else if (h->late[i] && h->ok[i] < 0.5f) v -= 0.9;
 		if (v > best_nofly || besti_nofly < 0) { best_nofly = v; besti_nofly = i; }
@@ -429,6 +441,11 @@ static void dpi_change_check(orch_pool *p, host_t *h, double now)
 
 void orch_report(orch_pool *p, const char *name, int idx, bool success, double now)
 {
+	orch_report_proof(p, name, idx, success, ORCH_PROOF_NONE, now);
+}
+
+void orch_report_proof(orch_pool *p, const char *name, int idx, bool success, int proof, double now)
+{
 	if (idx < 0 || idx >= p->n) return;
 	host_t *h = host_get(p, name, true);
 	if (!h || !host_grow(h, p->n)) return;
@@ -441,6 +458,7 @@ void orch_report(orch_pool *p, const char *name, int idx, bool success, double n
 	{
 		h->ok[idx] += 1; p->gok[idx] += 1;
 		h->miss[idx] = 0;
+		if (proof == ORCH_PROOF_BIG) { h->big[idx] = 1; p->s[idx].gbig += 1; }
 		if (h->streak_idx == idx) h->streak++; else { h->streak_idx = idx; h->streak = 1; }
 		emit(p, ORCH_EV_SUCCESS, h, idx, 0);
 		if (h->lock == idx)
@@ -448,7 +466,10 @@ void orch_report(orch_pool *p, const char *name, int idx, bool success, double n
 			h->lock_fails = 0;
 			lock_hist_push(h, false);
 		}
-		else if (h->lock < 0 && !h->banned[idx])
+		/* a site whose streams were cut by volume is locked only by a strategy that carried a big answer:
+		 * small answers pass under the cut whatever the strategy (challenges.cloudflare.com 2026-12-18:
+		 * a lock made of 2-6 KB answers, then the 50 KB script was cut at 18 KB again and again) */
+		else if (h->lock < 0 && !h->banned[idx] && (!h->cut_seen || h->big[idx]))
 		{
 			double tests = h->ok[idx] + h->fail[idx];
 			if (h->streak >= p->cfg.lock_successes ||
@@ -463,6 +484,15 @@ void orch_report(orch_pool *p, const char *name, int idx, bool success, double n
 	{
 		h->fail[idx] += 1; p->gfail[idx] += 1;
 		if (h->miss[idx] < 255) h->miss[idx]++;
+		if (proof == ORCH_PROOF_CUT)
+		{
+			/* a cut by volume is a proof, not bad luck: the strategy does not pass the block here.
+			 * It goes behind the others at once, and a lock made of it goes now */
+			h->cut_seen = true;
+			h->big[idx] = 0;
+			if (h->miss[idx] < 2) h->miss[idx] = 2;
+			if (h->lock == idx && !h->pinned && h->lock_fails < p->cfg.unlock_fails - 1) h->lock_fails = p->cfg.unlock_fails - 1;
+		}
 		if (h->streak_idx == idx) { h->streak_idx = -1; h->streak = 0; }
 		emit(p, ORCH_EV_FAIL, h, idx, 0);
 		if (h->lock == idx && !h->pinned)

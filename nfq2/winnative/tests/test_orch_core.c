@@ -371,6 +371,31 @@ static void test_smarter_every_run(void)
 	orch_pool_destroy(p);
 }
 
+static void test_cut_is_a_proof(void)
+{
+	/* challenges.cloudflare.com 2026-12-18: a lock built of small answers, then the big script cut at 18 KB */
+	orch_pool *p = pool_new(4, 0);
+	for (int i = 0; i < 3; i++) orch_report(p, "cf.com", 0, true, 1 + i);
+	CHECK(orch_host_lock(p, "cf.com") == 0);
+	/* one cut by volume: the lock goes at once and the strategy goes behind the others */
+	orch_report_proof(p, "cf.com", 0, false, ORCH_PROOF_CUT, 10);
+	CHECK(orch_host_lock(p, "cf.com") < 0);
+	CHECK(orch_choose(p, "cf.com", 11) != 0);
+	/* what carried big answers on this machine goes first there */
+	for (int i = 0; i < 5; i++) orch_report_proof(p, "big.net", 3, true, ORCH_PROOF_BIG, 12 + i);
+	for (int i = 0; i < 5; i++) orch_report(p, "small.net", 1, true, 12 + i);
+	CHECK(orch_choose(p, "cf.com", 20) == 3);
+	/* small answers do not lock a site that was cut; a big one does */
+	for (int i = 0; i < 4; i++) orch_report(p, "cf.com", 1, true, 21 + i);
+	CHECK(orch_host_lock(p, "cf.com") < 0);
+	for (int i = 0; i < 3; i++) orch_report_proof(p, "cf.com", 2, true, ORCH_PROOF_BIG, 30 + i);
+	CHECK(orch_host_lock(p, "cf.com") == 2);
+	/* a plain failure (not a cut) still needs several in a row to unlock */
+	orch_report(p, "cf.com", 2, false, 40);
+	CHECK(orch_host_lock(p, "cf.com") == 2);
+	orch_pool_destroy(p);
+}
+
 static void test_quic_off(void)
 {
 	/* a site whose QUIC handshake gets stuck: QUIC is turned off there for a while (the browser then goes
@@ -425,6 +450,7 @@ int main(void)
 {
 	test_quic_packets();
 	test_quic_off();
+	test_cut_is_a_proof();
 	test_basics();
 	test_order_without_knowledge();
 	test_host_learning();

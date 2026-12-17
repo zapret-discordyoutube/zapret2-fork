@@ -76,6 +76,10 @@ bool orch_exclude_add(orch_pool *p, const char *host_suffix, const char *strateg
 int orch_choose(orch_pool *p, const char *host, double now);
 /* outcome of a connection that used strategy idx */
 void orch_report(orch_pool *p, const char *host, int idx, bool success, double now);
+/* how strong an outcome is (the TSPU volume block cuts foreign hosts after ~16 KB of an answer):
+ * BIG - the answer went past the cut, CUT - the stream was cut by volume */
+enum { ORCH_PROOF_NONE = 0, ORCH_PROOF_BIG = 1, ORCH_PROOF_CUT = 2 };
+void orch_report_proof(orch_pool *p, const char *host, int idx, bool success, int proof, double now);
 
 /* state, for the store and the gui */
 int orch_host_lock(orch_pool *p, const char *host);  /* -1 : not locked */
