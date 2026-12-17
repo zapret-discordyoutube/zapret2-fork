@@ -16,6 +16,12 @@ typedef struct excl {
 	struct excl *next;
 } excl_t;
 
+/* a browser opens several connections to a site at once : while nothing has worked there yet they get
+ * different strategies, so one burst checks several of them instead of failing six times with one
+ * (ovh.net 2026-12-17: six cuts in a row with the same strategy before the seventh connection) */
+#define FLY_MAX 16
+#define FLY_S 6.0
+
 typedef struct host {
 	char name[ORCH_HOST_MAX];
 	int lock, lock_fails;
@@ -27,6 +33,8 @@ typedef struct host {
 	float *ok, *fail;
 	uint8_t *banned;
 	uint8_t *miss;        /* failures in a row of each strategy for this site (this run) */
+	struct { int idx; double t; } fly[FLY_MAX]; /* strategies handed to connections still without a verdict */
+	int nfly;
 	bool pinned;         /* lock set by the user : never dropped by failures or a DPI change */
 	bool dirty;
 	UT_hash_handle hh;
@@ -280,6 +288,43 @@ static double pool_mean(const orch_pool *p, int i)
 	return (p->gok[i] + TIER_WEIGHT * tier_mean[p->s[i].tier]) / (p->gok[i] + p->gfail[i] + TIER_WEIGHT);
 }
 
+/* connections of this host that got strategy i and are still waiting for a verdict */
+static int fly_count(host_t *h, int i, double now)
+{
+	int n = 0, j = 0;
+	for (int k = 0; k < h->nfly; k++)
+	{
+		if (now - h->fly[k].t > FLY_S) continue; /* no verdict came (the browser dropped it) */
+		h->fly[j++] = h->fly[k];
+		if (h->fly[j - 1].idx == i) n++;
+	}
+	h->nfly = j;
+	return n;
+}
+
+static void fly_add(host_t *h, int i, double now)
+{
+	if (h->nfly == FLY_MAX)
+	{
+		memmove(h->fly, h->fly + 1, (FLY_MAX - 1) * sizeof(h->fly[0]));
+		h->nfly--;
+	}
+	h->fly[h->nfly].idx = i;
+	h->fly[h->nfly].t = now;
+	h->nfly++;
+}
+
+static void fly_done(host_t *h, int i)
+{
+	for (int k = 0; k < h->nfly; k++)
+		if (h->fly[k].idx == i)
+		{
+			memmove(h->fly + k, h->fly + k + 1, (h->nfly - k - 1) * sizeof(h->fly[0]));
+			h->nfly--;
+			return;
+		}
+}
+
 int orch_choose(orch_pool *p, const char *name, double now)
 {
 	if (!p->n) return -1;
@@ -290,6 +335,10 @@ int orch_choose(orch_pool *p, const char *name, double now)
 	pool_decay(p, now);
 
 	bool explore = p->cfg.explore > 0 && rnd01(p) < p->cfg.explore;
+	/* has anything worked here ? then every connection takes the best one, else spread the burst */
+	bool known = false;
+	for (int i = 0; i < p->n && !known; i++) known = h->ok[i] >= 0.5f && !h->banned[i];
+	fly_count(h, -1, now); /* drop the expired ones */
 	double w = p->cfg.prior_weight, best = -1;
 	int besti = -1;
 	for (int i = 0; i < p->n; i++)
@@ -305,8 +354,11 @@ int orch_choose(orch_pool *p, const char *name, double now)
 		 * the provider changed something, its old successes say nothing (meduza.io 2026-12-17 got
 		 * its former lock five times in a row after the unlock) */
 		if ((h->fail[i] > 0.5f && h->ok[i] < 0.5f) || h->miss[i] >= 2) v -= 1.0;
+		/* already being tried by a parallel connection : the next one tries the next candidate */
+		if (!known) { int f = 0; for (int k = 0; k < h->nfly; k++) f += h->fly[k].idx == i; v -= 0.5 * f; }
 		if (v > best || besti < 0) { best = v; besti = i; }
 	}
+	if (besti >= 0) fly_add(h, besti, now);
 	if (besti >= 0 && h->lock < 0) emit(p, ORCH_EV_CHOOSE, h, besti, 0);
 	return besti;
 }
@@ -353,6 +405,7 @@ void orch_report(orch_pool *p, const char *name, int idx, bool success, double n
 	host_decay(p, h, now);
 	pool_decay(p, now);
 	h->dirty = true;
+	fly_done(h, idx);
 	if (success)
 	{
 		h->ok[idx] += 1; p->gok[idx] += 1;

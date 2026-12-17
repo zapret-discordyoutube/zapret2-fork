@@ -150,6 +150,21 @@ static void test_stale_lock_goes_last(void)
 	orch_pool_destroy(p);
 }
 
+/* parallel connections to a new site try different strategies; once one works, all take it */
+static void test_burst_spreads(void)
+{
+	orch_pool *p = pool_new(20, 0);
+	int got[6];
+	for (int i = 0; i < 6; i++) got[i] = orch_choose(p, "burst.net", 1.0);
+	int distinct = 0;
+	for (int i = 0; i < 6; i++) { bool seen = false; for (int j = 0; j < i; j++) seen |= got[j] == got[i]; distinct += !seen; }
+	CHECK(distinct >= 5);
+	/* one of them works : the next connections take it */
+	orch_report(p, "burst.net", got[3], true, 2.0);
+	for (int i = 0; i < 4; i++) CHECK(orch_choose(p, "burst.net", 3.0) == got[3]);
+	orch_pool_destroy(p);
+}
+
 /* a lock that fails every third time goes, though failures never come three in a row (chatgpt.com 2026-12-17) */
 static void test_flaky_lock_goes(void)
 {
@@ -361,6 +376,7 @@ int main(void)
 	test_failed_here_goes_last();
 	test_stale_lock_goes_last();
 	test_flaky_lock_goes();
+	test_burst_spreads();
 	test_exclude_pass();
 	test_decay();
 	test_dpi_change();
