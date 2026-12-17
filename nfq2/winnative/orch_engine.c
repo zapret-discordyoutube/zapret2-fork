@@ -101,6 +101,13 @@ typedef struct oconn_s {
 	uint8_t hdr[5], hdr_have;
 	bool quic;                   /* began with a QUIC Initial : success only when the handshake ends */
 	bool watch;                  /* judged a success on a small answer : still watched until it passes the cut */
+	/* the browser's requests: a request is new client data after server data (after the handshake, every
+	 * page request); t_wait_ms is when the oldest request still without an answer was sent. A stall is
+	 * timed from it, not from the last client packet (keep-alive pings reset that one: rutracker.org
+	 * 2026-12-18 waited 11.2 s for a verdict instead of 4) */
+	int reqs;
+	bool spoke_last;             /* the server sent the last data: the next client data is a new request */
+	uint64_t t_wait_ms;
 	UT_hash_handle hh;
 } oconn;
 
@@ -287,8 +294,12 @@ static void on_event(void *ud, const orch_event *ev)
 		/* after the first burst the speed is what a policer leaves */
 		if (c->t_16k_ms && c->t_last_in_ms > c->t_16k_ms + 200 && c->in_bytes > THROTTLE_HEAD)
 			kbs = (long)((c->in_bytes - THROTTLE_HEAD) * 1000 / 1024 / (c->t_last_in_ms - c->t_16k_ms));
-		len += snprintf(line + len, sizeof(line) - len, ",\"ip\":\"%s\",\"port\":%u,\"ttfb\":%ld,\"dur\":%ld,\"out\":%llu,\"inr\":%d,\"rec\":%d,\"kbs\":%ld",
-			c->ip, (unsigned)c->port, ttfb, dur, (unsigned long long)c->out_bytes, c->in_retrans, c->records, kbs);
+		/* req: requests the browser sent after the server spoke (1 = only the handshake finish + first request);
+		 * wait: how long the oldest unanswered request waits, ms (-1 none): "the handshake passed, the data
+		 * was swallowed" reads as req 1, wait 4000 */
+		long wait = c->t_wait_ms ? (long)(now - c->t_wait_ms) : -1;
+		len += snprintf(line + len, sizeof(line) - len, ",\"ip\":\"%s\",\"port\":%u,\"ttfb\":%ld,\"dur\":%ld,\"out\":%llu,\"inr\":%d,\"rec\":%d,\"kbs\":%ld,\"req\":%d,\"wait\":%ld",
+			c->ip, (unsigned)c->port, ttfb, dur, (unsigned long long)c->out_bytes, c->in_retrans, c->records, kbs, c->reqs, wait);
 	}
 	if (len > 0 && (size_t)len < sizeof(line) - 1) { line[len] = '}'; line[len + 1] = 0; }
 	if (ev->kind != ORCH_EV_CHOOSE) DLOG("orchestra: %s\n", line);
@@ -540,8 +551,12 @@ static void conn_finish(oconn *c, bool success, const char *why)
 	 * proves it does not (the TSPU cuts foreign hosts after ~16 KB) */
 	int proof = ORCH_PROOF_NONE;
 	if (success && c->in_bytes >= THROTTLE_HEAD) proof = ORCH_PROOF_BIG;
-	else if (!success && c->in_bytes >= THROTTLE_HEAD * 3 / 4 &&
-	         (!strcmp(why, "cut") || !strcmp(why, "throttled") || !strcmp(why, "stalled")))
+	else if (!success && c->in_bytes >= THROTTLE_HEAD * 3 / 4 && (!strcmp(why, "cut") || !strcmp(why, "throttled")))
+		proof = ORCH_PROOF_CUT;
+	/* a request left with no answer after the server already spoke: the filter let the handshake (or the
+	 * first answer) through and swallows the rest. As final for this strategy as a cut, whatever the size
+	 * (rutracker.org 2026-12-18: 4 KB of handshake, then nothing; a lock needed three such 11 s waits) */
+	else if (!success && !strcmp(why, "stalled"))
 		proof = ORCH_PROOF_CUT;
 	orch_report_proof(c->op->pool, c->host, c->strat, success, proof, now_wall());
 	/* a small answer passes under the volume cut whatever the strategy, and the browser goes on using the
@@ -584,6 +599,8 @@ static void watch_packet(oconn *c, const struct dissect *dis, bool in)
 	{
 		c->in_bytes += dis->len_payload;
 		c->t_last_in_ms = ms;
+		c->t_wait_ms = 0;
+		c->spoke_last = true;
 		tls_feed(c, ntohl(dis->tcp->th_seq), dis->data_payload, dis->len_payload);
 		/* it carried the page past the cut: the strategy passes the volume block here */
 		if (c->in_bytes >= THROTTLE_HEAD + 4096)
@@ -600,6 +617,8 @@ static void watch_packet(oconn *c, const struct dissect *dis, bool in)
 			c->out_end = end;
 			c->out_end_set = true;
 			c->t_last_out_ms = ms;
+			if (c->spoke_last) { c->reqs++; c->spoke_last = false; }
+			if (!c->t_wait_ms) c->t_wait_ms = ms;
 		}
 	}
 }
@@ -626,7 +645,7 @@ static void purge(time_t now)
 				/* the answer stopped inside a TLS record, or the browser asked and got nothing, with the
 				 * total in the cut zone: frozen by volume after the "success" */
 				if (in_cut_zone(c) && tls_incomplete(c)) conn_late_fail(c, "cut_late");
-				else if (in_cut_zone(c) && c->t_last_out_ms > c->t_last_in_ms + 50 && ms - c->t_last_out_ms >= QUIET_MS)
+				else if (in_cut_zone(c) && c->t_wait_ms && ms - c->t_wait_ms >= QUIET_MS)
 					conn_late_fail(c, "stalled_late");
 				else if (ms - c->t_last_in_ms >= 60000) c->watch = false; /* an idle keep-alive: nothing to judge */
 				continue;
@@ -655,8 +674,8 @@ static void purge(time_t now)
 				/* the answer ended on a record boundary, then the browser asked for more and got nothing for
 				 * QUIET_S: the stream froze (the TSPU volume block can stop right after a whole record;
 				 * store.steampowered.com 2026-12-17 showed "complete" at 7-17 KB while the page never loaded) */
-				else if (c->t_last_out_ms > c->t_last_in_ms + 50 && ms - c->t_last_out_ms >= QUIET_MS) conn_finish(c, false, "stalled");
-				else if (c->t_last_out_ms <= c->t_last_in_ms + 50) conn_finish(c, true, "complete");
+				else if (c->t_wait_ms && ms - c->t_wait_ms >= QUIET_MS) conn_finish(c, false, "stalled");
+				else if (!c->t_wait_ms) conn_finish(c, true, "complete");
 			}
 		}
 	}
@@ -768,6 +787,8 @@ static void orch_packet(oprofile *op, const t_lua_desync_context *ctx)
 				if (!c->t_in_ms) c->t_in_ms = ms;
 				c->t_last_in_ms = ms;
 				if (!c->t_16k_ms && c->in_bytes >= THROTTLE_HEAD) c->t_16k_ms = ms;
+				c->t_wait_ms = 0;
+				c->spoke_last = true;
 				tls_feed(c, ntohl(dis->tcp->th_seq), dis->data_payload, dis->len_payload);
 				/* TLS alert record as the first answer : the server or the DPI refused the hello */
 				if (c->in_data == 1 && dis->data_payload[0] == 0x15 && dis->len_payload >= 7)
@@ -803,6 +824,8 @@ static void orch_packet(oprofile *op, const t_lua_desync_context *ctx)
 				if (!c->first_out) c->first_out = time(NULL);
 				if (!c->t_out_ms) c->t_out_ms = now_ms();
 				c->t_last_out_ms = now_ms();
+				if (c->spoke_last) { c->reqs++; c->spoke_last = false; }
+				if (!c->t_wait_ms) c->t_wait_ms = c->t_last_out_ms;
 			}
 			if (!c->in_data && (c->retrans >= op->retrans || c->out_data >= op->tcp_out))
 				conn_finish(c, false, c->retrans >= op->retrans ? "retrans" : "no_answer");
