@@ -111,3 +111,10 @@ enum {
 	ORCH_WHY_ALL_FAILED = 6,  /* everything failed here: the least bad one again */
 };
 void orch_clear_dirty(orch_pool *p);
+
+/* QUIC datagrams (RFC 9000 17.2-17.3): an Initial of a client starts a QUIC connection; a short header
+ * packet from the server means the handshake is over and the page data flows. Until then a QUIC
+ * answer proves nothing : the server can answer the Initial and the handshake still never finishes
+ * (rutracker.org/meduza.io 2026-12-17: "answer" in 0.2 s, the browser waited ~10 s, then went to TCP) */
+bool orch_quic_initial(const uint8_t *data, size_t len); /* a client Initial of QUIC v1 or v2 */
+bool orch_quic_short(const uint8_t *data, size_t len);   /* a 1-RTT (short header) packet */

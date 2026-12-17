@@ -58,6 +58,7 @@ void __real_lua_shutdown(void);
  * slower than THROTTLE_TAIL_MS (= under 24 KB/s) is throttling too */
 #define THROTTLE_HEAD 16384
 #define THROTTLE_TAIL_MS 2000
+#define QUIC_HANDSHAKE_MS 3000 /* a QUIC answer with no short header packet after this : the handshake is stuck */
 #define MAX_PROFILES 64
 #define MAX_POOLS 16
 
@@ -97,6 +98,7 @@ typedef struct oconn_s {
 	bool in_next_set, tls_off;   /* tls_off : not TLS, no record tracking */
 	uint32_t rec_left;           /* bytes still missing in the current record */
 	uint8_t hdr[5], hdr_have;
+	bool quic;                   /* began with a QUIC Initial : success only when the handshake ends */
 	UT_hash_handle hh;
 } oconn;
 
@@ -543,6 +545,12 @@ static void purge(time_t now)
 				/* the request went out and nothing came back : dropped on the way */
 				if (c->out_data && c->t_out_ms && ms - c->t_out_ms >= QUIET_MS) conn_finish(c, false, "silent");
 			}
+			else if (c->quic)
+			{
+				/* the server answered the Initial, but no 1-RTT packet came : the browser waits for the
+				 * handshake and only then falls back to TCP, the page opens ~10 s late */
+				if (ms - c->t_in_ms >= QUIC_HANDSHAKE_MS) conn_finish(c, false, "quic_stuck");
+			}
 			else if (c->t_last_in_ms && ms - c->t_last_in_ms >= QUIET_MS)
 			{
 				/* the answer stopped. inside a TLS record : the stream was cut (the 16 KB block);
@@ -705,9 +713,16 @@ static void orch_packet(oprofile *op, const t_lua_desync_context *ctx)
 	else
 	{
 		uint64_t ms = now_ms();
+		if (!in && !c->out_data && orch_quic_initial(dis->data_payload, dis->len_payload)) c->quic = true;
 		if (in) { c->in_data++; c->in_bytes += dis->len_payload; if (!c->t_in_ms) c->t_in_ms = ms; c->t_last_in_ms = ms; }
 		else { c->out_data++; c->out_bytes += dis->len_payload; if (!c->t_out_ms) c->t_out_ms = ms; }
-		if (c->in_data >= op->udp_in) conn_finish(c, true, "udp_answer");
+		if (c->quic)
+		{
+			/* QUIC works when the server sends 1-RTT data; the first answer alone is only the handshake */
+			if (in && orch_quic_short(dis->data_payload, dis->len_payload)) conn_finish(c, true, "quic_ok");
+			else if (!c->in_data && c->out_data >= op->udp_out) conn_finish(c, false, "udp_no_answer");
+		}
+		else if (c->in_data >= op->udp_in) conn_finish(c, true, "udp_answer");
 		else if (c->out_data >= op->udp_out) conn_finish(c, false, "udp_no_answer");
 	}
 	purge(time(NULL));

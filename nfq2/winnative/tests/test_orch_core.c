@@ -371,8 +371,28 @@ static void test_smarter_every_run(void)
 	orch_pool_destroy(p);
 }
 
+static void test_quic_packets(void)
+{
+	uint8_t initial[1250] = {0}, small[40] = {0}, shortp[60] = {0};
+	initial[0] = 0xC3; initial[4] = 1;                       /* long header, Initial, v1 */
+	CHECK(orch_quic_initial(initial, sizeof(initial)));
+	CHECK(!orch_quic_initial(initial, 1100));                /* a client Initial is padded to 1200 */
+	initial[0] = 0xE3;                                       /* v1 Handshake, not Initial */
+	CHECK(!orch_quic_initial(initial, sizeof(initial)));
+	initial[0] = 0xD3; initial[1] = 0x6b; initial[2] = 0x33; initial[3] = 0x43; initial[4] = 0xcf; /* v2 Initial */
+	CHECK(orch_quic_initial(initial, sizeof(initial)));
+	small[0] = 0xC0;                                         /* the server's Initial is a long header */
+	CHECK(!orch_quic_short(small, sizeof(small)));
+	shortp[0] = 0x41;                                        /* 1-RTT data : the handshake is over */
+	CHECK(orch_quic_short(shortp, sizeof(shortp)));
+	CHECK(!orch_quic_short(shortp, 4));
+	shortp[0] = 0x01;                                        /* no fixed bit : not QUIC */
+	CHECK(!orch_quic_short(shortp, sizeof(shortp)));
+}
+
 int main(void)
 {
+	test_quic_packets();
 	test_basics();
 	test_order_without_knowledge();
 	test_host_learning();

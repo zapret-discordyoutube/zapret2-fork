@@ -608,3 +608,18 @@ void orch_visit_dirty(orch_pool *p, orch_host_visitor v, void *ud)
 		v(ud, h->name, h->lock, h->ok, h->fail, h->cap < p->n ? h->cap : p->n, h->t, h->banned);
 	}
 }
+
+bool orch_quic_initial(const uint8_t *data, size_t len)
+{
+	/* long header + fixed bit; v1 Initial is type 0, v2 (0x6b3343cf) Initial is type 1 */
+	if (!data || len < 1200 || (data[0] & 0xC0) != 0xC0) return false;
+	uint32_t version = (uint32_t)data[1] << 24 | (uint32_t)data[2] << 16 | (uint32_t)data[3] << 8 | data[4];
+	unsigned type = (data[0] >> 4) & 3;
+	return (version == 1 && type == 0) || (version == 0x6b3343cfu && type == 1);
+}
+
+bool orch_quic_short(const uint8_t *data, size_t len)
+{
+	/* header form 0 + fixed bit 1, and room for a connection id and a packet number */
+	return data && len >= 8 && (data[0] & 0xC0) == 0x40;
+}
