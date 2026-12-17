@@ -50,6 +50,10 @@ void __real_lua_shutdown(void);
 #define ORCH_FUNC "orchestra"
 /* seconds of silence before a connection is judged */
 #define QUIET_S 4
+#define QUIET_MS (QUIET_S * 1000)
+/* the "big" answer took longer than this from its first byte : the speed is capped (TSPU throttling:
+ * YouTube 2024 ~128 kbit/s = 16 KB/s, Twitter 2021 ~130-150 kbit/s), not a working strategy */
+#define THROTTLE_MS 4000
 #define MAX_PROFILES 64
 #define MAX_POOLS 16
 
@@ -62,7 +66,7 @@ typedef struct {
 	int nld, success_bytes, tcp_out, retrans, udp_out, udp_in;
 } oprofile;
 
-typedef struct {
+typedef struct oconn_s {
 	const t_ctrack *ct;        /* key */
 	struct timespec t_start;   /* a ctrack freed and allocated again at the same address is another connection */
 	oprofile *op;
@@ -76,6 +80,12 @@ typedef struct {
 	uint64_t in_bytes;
 	time_t seen;
 	time_t first_out, last_in;   /* first data sent, last data received */
+	/* details for the log : where, how fast, how it ended (owner 2026-12-17: logs that show how a site is blocked) */
+	char ip[48];
+	uint16_t port;
+	uint64_t t_out_ms, t_in_ms, t_last_in_ms; /* monotonic ms : first data sent, first and last data received */
+	uint64_t out_bytes;
+	int in_retrans, records;
 	/* TLS records of the answer, in order : a cut stream ends inside a record */
 	uint32_t in_next;            /* next expected seq of the answer */
 	bool in_next_set, tls_off;   /* tls_off : not TLS, no record tracking */
@@ -105,7 +115,12 @@ static void tls_feed(oconn *c, uint32_t seq, const uint8_t *p, size_t len)
 	if (c->tls_off || !len) return;
 	if (!c->in_next_set) { c->in_next = seq; c->in_next_set = true; }
 	/* only in-order data is followed; a retransmitted or early segment is skipped */
-	if (seq != c->in_next) return;
+	if (seq != c->in_next)
+	{
+		/* the server sent this again : a packet of its answer was lost on the way (a policer drops) */
+		if ((int32_t)(seq - c->in_next) < 0) c->in_retrans++;
+		return;
+	}
 	c->in_next = seq + (uint32_t)len;
 	while (len)
 	{
@@ -121,6 +136,7 @@ static void tls_feed(oconn *c, uint32_t seq, const uint8_t *p, size_t len)
 		{
 			c->rec_left = ((uint32_t)c->hdr[3] << 8) | c->hdr[4];
 			c->hdr_have = 0;
+			c->records++;
 		}
 	}
 }
@@ -128,9 +144,17 @@ static bool events_started;
 
 static double now_wall(void) { return (double)time(NULL); }
 
+static uint64_t now_ms(void)
+{
+	struct timespec ts;
+	clock_gettime(CLOCK_MONOTONIC, &ts);
+	return (uint64_t)ts.tv_sec * 1000u + (uint64_t)ts.tv_nsec / 1000000u;
+}
+
 /* why the last outcome was decided : goes into the event, the program shows it in its log */
 static const char *report_why;
 static uint64_t report_in;
+static const struct oconn_s *report_conn;
 
 static const char *arg_get(const struct func_list *f, const char *name)
 {
@@ -241,6 +265,18 @@ static void on_event(void *ud, const orch_event *ev)
 		now_wall(), names[ev->kind], ev->pool, host, strat, ev->ok, ev->fail, ev->n);
 	if (report_why && (ev->kind == ORCH_EV_SUCCESS || ev->kind == ORCH_EV_FAIL) && len > 0 && (size_t)len < sizeof(line))
 		len += snprintf(line + len, sizeof(line) - len, ",\"why\":\"%s\",\"in\":%llu", report_why, (unsigned long long)report_in);
+	if (report_conn && (ev->kind == ORCH_EV_SUCCESS || ev->kind == ORCH_EV_FAIL) && len > 0 && (size_t)len < sizeof(line))
+	{
+		const oconn *c = report_conn;
+		uint64_t now = now_ms();
+		long ttfb = c->t_in_ms && c->t_out_ms ? (long)(c->t_in_ms - c->t_out_ms) : -1;
+		long dur = c->t_out_ms ? (long)(now - c->t_out_ms) : -1;
+		/* answer speed after its first byte, KB/s : a flat low value is throttling */
+		long span = c->t_in_ms && c->t_last_in_ms > c->t_in_ms ? (long)(c->t_last_in_ms - c->t_in_ms) : 0;
+		long kbs = span >= 500 ? (long)(c->in_bytes * 1000 / 1024 / (uint64_t)span) : -1;
+		len += snprintf(line + len, sizeof(line) - len, ",\"ip\":\"%s\",\"port\":%u,\"ttfb\":%ld,\"dur\":%ld,\"out\":%llu,\"inr\":%d,\"rec\":%d,\"kbs\":%ld",
+			c->ip, (unsigned)c->port, ttfb, dur, (unsigned long long)c->out_bytes, c->in_retrans, c->records, kbs);
+	}
 	if (len > 0 && (size_t)len < sizeof(line) - 1) { line[len] = '}'; line[len + 1] = 0; }
 	if (ev->kind != ORCH_EV_CHOOSE) DLOG("orchestra: %s\n", line);
 	orch_events_put(line);
@@ -470,8 +506,10 @@ static void conn_finish(oconn *c, bool success, const char *why)
 	c->done = true;
 	report_why = why;
 	report_in = c->in_bytes;
+	report_conn = c;
 	orch_report(c->op->pool, c->host, c->strat, success, now_wall());
 	report_why = NULL;
+	report_conn = NULL;
 }
 
 static void purge(time_t now)
@@ -489,12 +527,13 @@ static void purge(time_t now)
 		HASH_ITER(hh, conns, c, tmp)
 		{
 			if (c->done || c->strat < 0 || !c->op) continue;
+			uint64_t ms = now_ms();
 			if (!c->in_data)
 			{
 				/* the request went out and nothing came back : dropped on the way */
-				if (c->out_data && c->first_out && now - c->first_out >= QUIET_S) conn_finish(c, false, "silent");
+				if (c->out_data && c->t_out_ms && ms - c->t_out_ms >= QUIET_MS) conn_finish(c, false, "silent");
 			}
-			else if (c->last_in && now - c->last_in >= QUIET_S)
+			else if (c->t_last_in_ms && ms - c->t_last_in_ms >= QUIET_MS)
 			{
 				/* the answer stopped. inside a TLS record : the stream was cut (the 16 KB block);
 				 * on a record boundary : the server said what it had to say */
@@ -512,6 +551,16 @@ static void purge(time_t now)
 			HASH_DEL(conns, c);
 			free(c);
 		}
+}
+
+/* the server's address and port, for the log */
+static void conn_where(oconn *c, const struct dissect *dis)
+{
+	c->ip[0] = 0;
+	if (dis->ip) inet_ntop(AF_INET, &dis->ip->ip_dst, c->ip, sizeof(c->ip));
+	else if (dis->ip6) inet_ntop(AF_INET6, &dis->ip6->ip6_dst, c->ip, sizeof(c->ip));
+	if (dis->tcp) c->port = ntohs(dis->tcp->th_dport);
+	else if (dis->udp) c->port = ntohs(dis->udp->uh_dport);
 }
 
 static oconn *conn_get(const t_ctrack *ct, oprofile *op)
@@ -574,6 +623,7 @@ static void orch_packet(oprofile *op, const t_lua_desync_context *ctx)
 		{
 			snprintf(c->host, sizeof(c->host), "%s", key);
 			c->strat = orch_choose(op->pool, c->host, now_wall());
+			conn_where(c, dis);
 		}
 	}
 	if (c->done || c->strat < 0) { purge(time(NULL)); return; }
@@ -589,16 +639,19 @@ static void orch_packet(oprofile *op, const t_lua_desync_context *ctx)
 			}
 			if (dis->len_payload)
 			{
+				uint64_t ms = now_ms();
 				c->in_data++;
 				c->in_bytes += dis->len_payload;
 				c->last_in = time(NULL);
+				if (!c->t_in_ms) c->t_in_ms = ms;
+				c->t_last_in_ms = ms;
 				tls_feed(c, ntohl(dis->tcp->th_seq), dis->data_payload, dis->len_payload);
 				/* TLS alert record as the first answer : the server or the DPI refused the hello */
 				if (c->in_data == 1 && dis->data_payload[0] == 0x15 && dis->len_payload >= 7)
 					conn_finish(c, false, "alert");
-				/* much more than a DPI lets through before it cuts the stream */
+				/* much more than a DPI lets through before it cuts the stream; unless it came at a crawl */
 				else if (c->in_bytes >= (uint64_t)op->success_bytes)
-					conn_finish(c, true, "big");
+					conn_finish(c, c->t_last_in_ms - c->t_in_ms < THROTTLE_MS, c->t_last_in_ms - c->t_in_ms < THROTTLE_MS ? "big" : "throttled");
 			}
 			/* the server closed after a complete answer */
 			if ((dis->tcp->th_flags & TH_FIN) && c->in_data && !tls_incomplete(c))
@@ -619,7 +672,9 @@ static void orch_packet(oprofile *op, const t_lua_desync_context *ctx)
 				c->out_end = end;
 				c->out_end_set = true;
 				c->out_data++;
+				c->out_bytes += dis->len_payload;
 				if (!c->first_out) c->first_out = time(NULL);
+				if (!c->t_out_ms) c->t_out_ms = now_ms();
 			}
 			if (!c->in_data && (c->retrans >= op->retrans || c->out_data >= op->tcp_out))
 				conn_finish(c, false, c->retrans >= op->retrans ? "retrans" : "no_answer");
@@ -627,7 +682,9 @@ static void orch_packet(oprofile *op, const t_lua_desync_context *ctx)
 	}
 	else
 	{
-		if (in) c->in_data++; else c->out_data++;
+		uint64_t ms = now_ms();
+		if (in) { c->in_data++; c->in_bytes += dis->len_payload; if (!c->t_in_ms) c->t_in_ms = ms; c->t_last_in_ms = ms; }
+		else { c->out_data++; c->out_bytes += dis->len_payload; if (!c->t_out_ms) c->t_out_ms = ms; }
 		if (c->in_data >= op->udp_in) conn_finish(c, true, "udp_answer");
 		else if (c->out_data >= op->udp_out) conn_finish(c, false, "udp_no_answer");
 	}
