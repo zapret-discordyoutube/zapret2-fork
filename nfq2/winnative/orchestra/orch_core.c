@@ -1,0 +1,475 @@
+/* Native orchestrator of winws2 : choice, learning and locks. See orch_core.h */
+#include "orch_core.h"
+#include "../../uthash.h"
+#include <math.h>
+#include <stdlib.h>
+#include <string.h>
+
+typedef struct {
+	char id[ORCH_ID_MAX];
+	uint8_t tier;
+} strat_t;
+
+typedef struct excl {
+	char *suffix;
+	int idx;
+	struct excl *next;
+} excl_t;
+
+typedef struct host {
+	char name[ORCH_HOST_MAX];
+	int lock, lock_fails;
+	int streak_idx, streak;
+	double t;             /* time of the counts */
+	int cap;              /* size of the arrays */
+	float *ok, *fail;
+	uint8_t *banned;
+	bool dirty;
+	UT_hash_handle hh;
+} host_t;
+
+#define RECENT_MAX 64
+struct orch_pool {
+	char key[32];
+	orch_config cfg;
+	uint64_t rng;
+	strat_t *s;
+	int n, cap;
+	double *gok, *gfail, gt;
+	host_t *hosts;
+	excl_t *ex;
+	orch_event_cb cb;
+	void *ud;
+	struct { double t; host_t *h; } recent[RECENT_MAX];
+	int nrecent;
+};
+
+/* prior success rate of a strategy nobody tried yet, by tier */
+static const double tier_mean[ORCH_TIER_COUNT] = { 0.5, 0.45, 0.4, 0.15 };
+#define TIER_WEIGHT 2.0
+
+void orch_config_default(orch_config *c)
+{
+	c->half_life_s = 7 * 24 * 3600.0;
+	c->lock_successes = 3;
+	c->lock_tests = 5;
+	c->lock_rate = 0.6;
+	c->unlock_fails = 3;
+	c->prior_weight = 3.0;
+	c->explore = 0.05;
+	c->dpi_change_locks = 5;
+	c->dpi_change_window_s = 60;
+	c->dpi_change_keep = 0.25;
+}
+
+static uint64_t rnd64(orch_pool *p)
+{
+	/* xorshift64* */
+	uint64_t x = p->rng;
+	x ^= x >> 12; x ^= x << 25; x ^= x >> 27;
+	p->rng = x;
+	return x * 0x2545F4914F6CDD1DULL;
+}
+static double rnd01(orch_pool *p)
+{
+	return ((rnd64(p) >> 11) + 0.5) * (1.0 / 9007199254740992.0);
+}
+static double rnd_normal(orch_pool *p)
+{
+	return sqrt(-2.0 * log(rnd01(p))) * cos(6.283185307179586 * rnd01(p));
+}
+/* Marsaglia-Tsang */
+static double rnd_gamma(orch_pool *p, double a)
+{
+	if (a < 1.0)
+		return rnd_gamma(p, a + 1.0) * pow(rnd01(p), 1.0 / a);
+	double d = a - 1.0 / 3.0, c = 1.0 / sqrt(9.0 * d);
+	for (;;)
+	{
+		double x = rnd_normal(p), v = 1.0 + c * x;
+		if (v <= 0) continue;
+		v = v * v * v;
+		double u = rnd01(p);
+		if (log(u) < 0.5 * x * x + d - d * v + d * log(v)) return d * v;
+	}
+}
+static double rnd_beta(orch_pool *p, double a, double b)
+{
+	double x = rnd_gamma(p, a), y = rnd_gamma(p, b);
+	return x / (x + y);
+}
+
+static double decay_factor(const orch_pool *p, double from, double to)
+{
+	if (to <= from || p->cfg.half_life_s <= 0) return 1.0;
+	return exp2(-(to - from) / p->cfg.half_life_s);
+}
+
+orch_pool *orch_pool_create(const char *key, const orch_config *cfg, uint64_t seed)
+{
+	orch_pool *p = calloc(1, sizeof(*p));
+	if (!p) return NULL;
+	strncpy(p->key, key ? key : "", sizeof(p->key) - 1);
+	if (cfg) p->cfg = *cfg; else orch_config_default(&p->cfg);
+	p->rng = seed ? seed : 0x9E3779B97F4A7C15ULL;
+	return p;
+}
+
+static void host_free(host_t *h)
+{
+	free(h->ok); free(h->fail); free(h->banned); free(h);
+}
+
+void orch_pool_destroy(orch_pool *p)
+{
+	host_t *h, *tmp;
+	excl_t *e;
+	if (!p) return;
+	HASH_ITER(hh, p->hosts, h, tmp)
+	{
+		HASH_DEL(p->hosts, h);
+		host_free(h);
+	}
+	while ((e = p->ex))
+	{
+		p->ex = e->next;
+		free(e->suffix); free(e);
+	}
+	free(p->s); free(p->gok); free(p->gfail); free(p);
+}
+
+void orch_pool_set_event_cb(orch_pool *p, orch_event_cb cb, void *ud)
+{
+	p->cb = cb; p->ud = ud;
+}
+const char *orch_pool_key(const orch_pool *p) { return p->key; }
+int orch_strategy_count(const orch_pool *p) { return p->n; }
+const char *orch_strategy_id(const orch_pool *p, int idx) { return (idx >= 0 && idx < p->n) ? p->s[idx].id : NULL; }
+
+int orch_strategy_find(const orch_pool *p, const char *id)
+{
+	for (int i = 0; i < p->n; i++)
+		if (!strcmp(p->s[i].id, id)) return i;
+	return -1;
+}
+
+int orch_strategy_add(orch_pool *p, const char *id, enum orch_tier tier)
+{
+	if (!id || !*id || strlen(id) >= ORCH_ID_MAX || orch_strategy_find(p, id) >= 0) return -1;
+	if (p->n == p->cap)
+	{
+		int cap = p->cap ? p->cap * 2 : 64;
+		strat_t *s = realloc(p->s, cap * sizeof(*s));
+		if (!s) return -1;
+		p->s = s;
+		double *gok = realloc(p->gok, cap * sizeof(double));
+		if (!gok) return -1;
+		p->gok = gok;
+		double *gfail = realloc(p->gfail, cap * sizeof(double));
+		if (!gfail) return -1;
+		p->gfail = gfail;
+		p->cap = cap;
+	}
+	memset(&p->s[p->n], 0, sizeof(strat_t));
+	strcpy(p->s[p->n].id, id);
+	p->s[p->n].tier = (tier >= 0 && tier < ORCH_TIER_COUNT) ? tier : ORCH_TIER_STOCK;
+	p->gok[p->n] = p->gfail[p->n] = 0;
+	return p->n++;
+}
+
+bool orch_exclude_add(orch_pool *p, const char *host_suffix, const char *strategy_id)
+{
+	int idx = orch_strategy_find(p, strategy_id);
+	if (idx < 0 || !host_suffix || !*host_suffix) return false;
+	excl_t *e = calloc(1, sizeof(*e));
+	if (!e || !(e->suffix = strdup(host_suffix))) { free(e); return false; }
+	e->idx = idx;
+	e->next = p->ex;
+	p->ex = e;
+	return true;
+}
+
+static bool host_matches_suffix(const char *host, const char *suffix)
+{
+	size_t lh = strlen(host), ls = strlen(suffix);
+	if (lh < ls) return false;
+	if (strcmp(host + lh - ls, suffix)) return false;
+	return lh == ls || host[lh - ls - 1] == '.';
+}
+
+static bool host_grow(host_t *h, int n)
+{
+	if (h->cap >= n) return true;
+	float *ok = realloc(h->ok, n * sizeof(float));
+	if (!ok) return false;
+	h->ok = ok;
+	float *fail = realloc(h->fail, n * sizeof(float));
+	if (!fail) return false;
+	h->fail = fail;
+	uint8_t *banned = realloc(h->banned, n);
+	if (!banned) return false;
+	h->banned = banned;
+	for (int i = h->cap; i < n; i++) { h->ok[i] = h->fail[i] = 0; h->banned[i] = 0; }
+	h->cap = n;
+	return true;
+}
+
+static host_t *host_get(orch_pool *p, const char *name, bool create)
+{
+	host_t *h;
+	if (!name || !*name) return NULL;
+	HASH_FIND_STR(p->hosts, name, h);
+	if (h || !create || strlen(name) >= ORCH_HOST_MAX) return h;
+	if (!(h = calloc(1, sizeof(*h)))) return NULL;
+	strcpy(h->name, name);
+	h->lock = h->streak_idx = -1;
+	h->t = -1;
+	if (!host_grow(h, p->n ? p->n : 1)) { host_free(h); return NULL; }
+	for (excl_t *e = p->ex; e; e = e->next)
+		if (host_matches_suffix(name, e->suffix)) h->banned[e->idx] = 1;
+	HASH_ADD_STR(p->hosts, name, h);
+	return h;
+}
+
+static void host_decay(orch_pool *p, host_t *h, double now)
+{
+	if (h->t < 0) { h->t = now; return; }
+	double f = decay_factor(p, h->t, now);
+	if (f < 1.0)
+		for (int i = 0; i < h->cap; i++) { h->ok[i] *= (float)f; h->fail[i] *= (float)f; }
+	if (now > h->t) h->t = now;
+}
+static void pool_decay(orch_pool *p, double now)
+{
+	double f = decay_factor(p, p->gt, now);
+	if (f < 1.0)
+		for (int i = 0; i < p->n; i++) { p->gok[i] *= f; p->gfail[i] *= f; }
+	if (now > p->gt) p->gt = now;
+}
+
+static void emit(orch_pool *p, enum orch_event_kind kind, const host_t *h, int idx, int n)
+{
+	if (!p->cb) return;
+	orch_event ev = { kind, p->key, h ? h->name : NULL, orch_strategy_id(p, idx), 0, 0, n };
+	if (h && idx >= 0 && idx < h->cap) { ev.ok = h->ok[idx]; ev.fail = h->fail[idx]; }
+	p->cb(p->ud, &ev);
+}
+
+/* what the whole network says about strategy i, as a success rate */
+static double pool_mean(const orch_pool *p, int i)
+{
+	return (p->gok[i] + TIER_WEIGHT * tier_mean[p->s[i].tier]) / (p->gok[i] + p->gfail[i] + TIER_WEIGHT);
+}
+
+int orch_choose(orch_pool *p, const char *name, double now)
+{
+	if (!p->n) return -1;
+	host_t *h = host_get(p, name, true);
+	if (!h || !host_grow(h, p->n)) return 0;
+	if (h->lock >= 0 && h->lock < p->n && !h->banned[h->lock]) return h->lock;
+	host_decay(p, h, now);
+	pool_decay(p, now);
+
+	bool explore = p->cfg.explore > 0 && rnd01(p) < p->cfg.explore;
+	double w = p->cfg.prior_weight, best = -1;
+	int besti = -1;
+	for (int i = 0; i < p->n; i++)
+	{
+		if (h->banned[i]) continue;
+		double m = pool_mean(p, i);
+		double a = h->ok[i] + w * m, b = h->fail[i] + w * (1.0 - m);
+		/* greedy on the expected rate; sometimes a Thompson draw lets a less known strategy show itself */
+		double v = explore ? rnd_beta(p, a + 0.01, b + 0.01) : a / (a + b);
+		if (v > best) { best = v; besti = i; }
+	}
+	if (besti >= 0 && h->lock < 0) emit(p, ORCH_EV_CHOOSE, h, besti, 0);
+	return besti;
+}
+
+static void dpi_change_check(orch_pool *p, host_t *h, double now)
+{
+	int i, j, distinct = 0;
+	/* drop old entries and the previous entry of the same host */
+	for (i = j = 0; i < p->nrecent; i++)
+		if (now - p->recent[i].t <= p->cfg.dpi_change_window_s && p->recent[i].h != h)
+			p->recent[j++] = p->recent[i];
+	p->nrecent = j;
+	if (p->nrecent == RECENT_MAX)
+	{
+		memmove(p->recent, p->recent + 1, (RECENT_MAX - 1) * sizeof(p->recent[0]));
+		p->nrecent--;
+	}
+	p->recent[p->nrecent].t = now;
+	p->recent[p->nrecent].h = h;
+	p->nrecent++;
+	distinct = p->nrecent;
+	if (p->cfg.dpi_change_locks <= 0 || distinct < p->cfg.dpi_change_locks) return;
+
+	int dropped = 0;
+	for (i = 0; i < p->nrecent; i++)
+	{
+		host_t *x = p->recent[i].h;
+		if (x->lock >= 0)
+		{
+			x->lock = -1; x->lock_fails = 0; x->dirty = true;
+			dropped++;
+		}
+	}
+	p->nrecent = 0;
+	for (i = 0; i < p->n; i++) { p->gok[i] *= p->cfg.dpi_change_keep; p->gfail[i] *= p->cfg.dpi_change_keep; }
+	emit(p, ORCH_EV_DPI_CHANGED, NULL, -1, dropped);
+}
+
+void orch_report(orch_pool *p, const char *name, int idx, bool success, double now)
+{
+	if (idx < 0 || idx >= p->n) return;
+	host_t *h = host_get(p, name, true);
+	if (!h || !host_grow(h, p->n)) return;
+	host_decay(p, h, now);
+	pool_decay(p, now);
+	h->dirty = true;
+	if (success)
+	{
+		h->ok[idx] += 1; p->gok[idx] += 1;
+		if (h->streak_idx == idx) h->streak++; else { h->streak_idx = idx; h->streak = 1; }
+		emit(p, ORCH_EV_SUCCESS, h, idx, 0);
+		if (h->lock == idx)
+			h->lock_fails = 0;
+		else if (h->lock < 0 && !h->banned[idx])
+		{
+			double tests = h->ok[idx] + h->fail[idx];
+			if (h->streak >= p->cfg.lock_successes ||
+			    (tests >= p->cfg.lock_tests - 0.001 && h->ok[idx] / tests >= p->cfg.lock_rate))
+			{
+				h->lock = idx; h->lock_fails = 0;
+				emit(p, ORCH_EV_LOCK, h, idx, (int)(tests + 0.5));
+			}
+		}
+	}
+	else
+	{
+		h->fail[idx] += 1; p->gfail[idx] += 1;
+		if (h->streak_idx == idx) { h->streak_idx = -1; h->streak = 0; }
+		emit(p, ORCH_EV_FAIL, h, idx, 0);
+		if (h->lock == idx)
+		{
+			h->lock_fails++;
+			if (h->lock_fails >= p->cfg.unlock_fails)
+			{
+				int n = h->lock_fails;
+				h->lock = -1; h->lock_fails = 0;
+				emit(p, ORCH_EV_UNLOCK, h, idx, n);
+			}
+			dpi_change_check(p, h, now);
+		}
+	}
+}
+
+int orch_host_lock(orch_pool *p, const char *name)
+{
+	host_t *h = host_get(p, name, false);
+	return h ? h->lock : -1;
+}
+
+bool orch_host_stat(orch_pool *p, const char *name, int idx, double now, double *ok, double *fail)
+{
+	host_t *h = host_get(p, name, false);
+	if (!h || idx < 0 || idx >= h->cap) return false;
+	double f = h->t < 0 ? 1.0 : decay_factor(p, h->t, now);
+	*ok = h->ok[idx] * f; *fail = h->fail[idx] * f;
+	return true;
+}
+
+void orch_pool_stat(orch_pool *p, int idx, double now, double *ok, double *fail)
+{
+	double f = decay_factor(p, p->gt, now);
+	*ok = (idx >= 0 && idx < p->n) ? p->gok[idx] * f : 0;
+	*fail = (idx >= 0 && idx < p->n) ? p->gfail[idx] * f : 0;
+}
+
+static void recent_forget(orch_pool *p, host_t *h)
+{
+	int i, j;
+	for (i = j = 0; i < p->nrecent; i++)
+		if (p->recent[i].h != h) p->recent[j++] = p->recent[i];
+	p->nrecent = j;
+}
+
+bool orch_host_reset(orch_pool *p, const char *name)
+{
+	host_t *h = host_get(p, name, false);
+	if (!h) return false;
+	recent_forget(p, h);
+	HASH_DEL(p->hosts, h);
+	emit(p, ORCH_EV_RESET, h, -1, 0);
+	host_free(h);
+	return true;
+}
+
+bool orch_host_unlock(orch_pool *p, const char *name)
+{
+	host_t *h = host_get(p, name, false);
+	if (!h || h->lock < 0) return false;
+	int idx = h->lock;
+	h->lock = -1; h->lock_fails = 0; h->dirty = true;
+	emit(p, ORCH_EV_UNLOCK, h, idx, 0);
+	return true;
+}
+
+bool orch_host_ban(orch_pool *p, const char *name, int idx)
+{
+	if (idx < 0 || idx >= p->n) return false;
+	host_t *h = host_get(p, name, true);
+	if (!h || !host_grow(h, p->n)) return false;
+	h->banned[idx] = 1; h->dirty = true;
+	if (h->lock == idx) orch_host_unlock(p, name);
+	return true;
+}
+
+bool orch_load_host_stat(orch_pool *p, const char *name, int idx, double ok, double fail, double t)
+{
+	if (idx < 0 || idx >= p->n) return false;
+	host_t *h = host_get(p, name, true);
+	if (!h || !host_grow(h, p->n)) return false;
+	if (h->t < 0) h->t = t;
+	/* bring the saved counts to the time of the host */
+	double f = t < h->t ? decay_factor(p, t, h->t) : 1.0;
+	if (t > h->t) { host_decay(p, h, t); }
+	h->ok[idx] = (float)(ok * f); h->fail[idx] = (float)(fail * f);
+	return true;
+}
+
+bool orch_load_lock(orch_pool *p, const char *name, int idx)
+{
+	if (idx < 0 || idx >= p->n) return false;
+	host_t *h = host_get(p, name, true);
+	if (!h || !host_grow(h, p->n) || h->banned[idx]) return false;
+	h->lock = idx; h->lock_fails = 0;
+	return true;
+}
+
+void orch_load_pool_stat(orch_pool *p, int idx, double ok, double fail, double t)
+{
+	if (idx < 0 || idx >= p->n) return;
+	if (p->gt <= 0) p->gt = t;
+	double f = t < p->gt ? decay_factor(p, t, p->gt) : 1.0;
+	if (t > p->gt) pool_decay(p, t);
+	p->gok[idx] = ok * f; p->gfail[idx] = fail * f;
+}
+
+void orch_clear_dirty(orch_pool *p)
+{
+	host_t *h, *tmp;
+	HASH_ITER(hh, p->hosts, h, tmp) h->dirty = false;
+}
+
+void orch_visit_dirty(orch_pool *p, orch_host_visitor v, void *ud)
+{
+	host_t *h, *tmp;
+	HASH_ITER(hh, p->hosts, h, tmp)
+	{
+		if (!h->dirty) continue;
+		h->dirty = false;
+		v(ud, h->name, h->lock, h->ok, h->fail, h->cap < p->n ? h->cap : p->n, h->t, h->banned);
+	}
+}

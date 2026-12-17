@@ -1,0 +1,97 @@
+/* Native orchestrator of winws2 : choice, learning and locks. Pure logic, no Lua, no Windows.
+ *
+ * A pool is the list of strategies of one orchestra profile (key tls, http, quic ...).
+ * Every host (site name cut to its registrable part, or an ip subnet for udp) keeps decayed
+ * success/failure counts per strategy; the pool keeps the same counts over all hosts
+ * ("how this strategy does against the DPI of this network"). A new connection gets a
+ * strategy by Thompson sampling: each candidate draws a number from
+ * Beta(host_ok + prior_ok, host_fail + prior_fail), the prior coming from the pool counts or,
+ * without them, from the tier of the strategy (recommended > stable > stock > experimental).
+ * A host that keeps succeeding with one strategy is locked to it; a lock that keeps failing
+ * is dropped. Many locks failing at once means the DPI changed: they are all dropped and the
+ * pool counts are mostly forgotten.
+ */
+#pragma once
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+#define ORCH_ID_MAX 96
+#define ORCH_HOST_MAX 256
+
+enum orch_tier { ORCH_TIER_RECOMMENDED = 0, ORCH_TIER_STABLE, ORCH_TIER_STOCK, ORCH_TIER_EXPERIMENTAL, ORCH_TIER_COUNT };
+
+enum orch_event_kind {
+	ORCH_EV_CHOOSE,        /* strategy picked for a new connection (not locked) */
+	ORCH_EV_SUCCESS,
+	ORCH_EV_FAIL,
+	ORCH_EV_LOCK,
+	ORCH_EV_UNLOCK,        /* lock dropped after consecutive fails */
+	ORCH_EV_DPI_CHANGED,   /* many locks failed at once */
+	ORCH_EV_RESET          /* host forgotten by a command */
+};
+
+typedef struct {
+	enum orch_event_kind kind;
+	const char *pool;      /* pool key */
+	const char *host;      /* NULL for pool wide events */
+	const char *strategy;  /* strategy id or NULL */
+	double ok, fail;       /* host counts of that strategy after the event (decayed) */
+	int n;                 /* LOCK: tests, UNLOCK: fails in a row, DPI_CHANGED: locks dropped */
+} orch_event;
+
+typedef void (*orch_event_cb)(void *ud, const orch_event *ev);
+
+typedef struct {
+	double half_life_s;        /* counts lose half of their weight in this time. default 7 days */
+	int lock_successes;        /* successes in a row with one strategy -> lock. default 3 */
+	int lock_tests;            /* or at least this many tests ... default 5 */
+	double lock_rate;          /* ... with this success rate. default 0.6 */
+	int unlock_fails;          /* fails in a row of the locked strategy -> unlock. default 3 */
+	double prior_weight;       /* how many tests the pool knowledge is worth for a host. default 3 */
+	double explore;            /* share of choices made by a Thompson draw instead of the best expected rate. default 0.05 */
+	int dpi_change_locks;      /* this many different locks failing ... default 5 */
+	double dpi_change_window_s;/* ... within this time -> DPI changed. default 60 */
+	double dpi_change_keep;    /* pool counts are multiplied by this on DPI change. default 0.25 */
+} orch_config;
+
+typedef struct orch_pool orch_pool;
+
+void orch_config_default(orch_config *cfg);
+
+orch_pool *orch_pool_create(const char *key, const orch_config *cfg, uint64_t seed);
+void orch_pool_destroy(orch_pool *p);
+void orch_pool_set_event_cb(orch_pool *p, orch_event_cb cb, void *ud);
+const char *orch_pool_key(const orch_pool *p);
+
+/* strategies are added once, in catalog order. returns the index or -1 (duplicate id, no memory) */
+int orch_strategy_add(orch_pool *p, const char *id, enum orch_tier tier);
+int orch_strategy_count(const orch_pool *p);
+int orch_strategy_find(const orch_pool *p, const char *id);
+const char *orch_strategy_id(const orch_pool *p, int idx);
+/* this strategy is never chosen for this host or its subdomains (the "pass" strategy for sites that are surely blocked) */
+bool orch_exclude_add(orch_pool *p, const char *host_suffix, const char *strategy_id);
+
+/* strategy for a new connection of the host. -1 only if the pool is empty or everything is excluded */
+int orch_choose(orch_pool *p, const char *host, double now);
+/* outcome of a connection that used strategy idx */
+void orch_report(orch_pool *p, const char *host, int idx, bool success, double now);
+
+/* state, for the store and the gui */
+int orch_host_lock(orch_pool *p, const char *host);  /* -1 : not locked */
+bool orch_host_stat(orch_pool *p, const char *host, int idx, double now, double *ok, double *fail);
+void orch_pool_stat(orch_pool *p, int idx, double now, double *ok, double *fail);
+bool orch_host_reset(orch_pool *p, const char *host);
+/* user commands */
+bool orch_host_unlock(orch_pool *p, const char *host);
+bool orch_host_ban(orch_pool *p, const char *host, int idx); /* never choose idx for host again */
+
+/* loading saved knowledge. counts are given as of time t */
+bool orch_load_host_stat(orch_pool *p, const char *host, int idx, double ok, double fail, double t);
+bool orch_load_lock(orch_pool *p, const char *host, int idx);
+void orch_load_pool_stat(orch_pool *p, int idx, double ok, double fail, double t);
+
+/* iteration for the store : hosts touched since the last call (dirty) */
+typedef void (*orch_host_visitor)(void *ud, const char *host, int lock, const float *ok, const float *fail, int n, double t, const uint8_t *banned);
+void orch_visit_dirty(orch_pool *p, orch_host_visitor v, void *ud);
+void orch_clear_dirty(orch_pool *p);

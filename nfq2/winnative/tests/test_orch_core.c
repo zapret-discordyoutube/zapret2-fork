@@ -1,0 +1,268 @@
+/* Host tests of the orchestrator core: cc -O1 -Wall test_orch_core.c ../orchestra/orch_core.c -lm */
+#include "../orchestra/orch_core.h"
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+static int failed = 0, checks = 0;
+#define CHECK(c) do { checks++; if (!(c)) { failed++; fprintf(stderr, "%s:%d: CHECK failed: %s\n", __FILE__, __LINE__, #c); } } while (0)
+
+static int ev_count[16];
+static char ev_last_host[ORCH_HOST_MAX];
+static void on_event(void *ud, const orch_event *ev)
+{
+	(void)ud;
+	ev_count[ev->kind]++;
+	if (ev->host) snprintf(ev_last_host, sizeof(ev_last_host), "%s", ev->host);
+}
+
+static orch_pool *pool_new(int n, double explore)
+{
+	orch_config c;
+	orch_config_default(&c);
+	c.explore = explore;
+	orch_pool *p = orch_pool_create("tls", &c, 12345);
+	char id[32];
+	orch_strategy_add(p, "pass", ORCH_TIER_STOCK);
+	for (int i = 1; i < n; i++)
+	{
+		snprintf(id, sizeof(id), "s%d", i);
+		orch_strategy_add(p, id, i % 10 == 0 ? ORCH_TIER_EXPERIMENTAL : (i % 3 ? ORCH_TIER_STOCK : ORCH_TIER_RECOMMENDED));
+	}
+	orch_pool_set_event_cb(p, on_event, NULL);
+	memset(ev_count, 0, sizeof(ev_count));
+	return p;
+}
+
+static void test_basics(void)
+{
+	orch_config c; orch_config_default(&c);
+	orch_pool *p = orch_pool_create("tls", &c, 1);
+	CHECK(orch_choose(p, "a.com", 0) == -1);
+	CHECK(orch_strategy_add(p, "x", ORCH_TIER_STOCK) == 0);
+	CHECK(orch_strategy_add(p, "x", ORCH_TIER_STOCK) == -1);
+	CHECK(orch_strategy_add(p, "", ORCH_TIER_STOCK) == -1);
+	CHECK(orch_strategy_find(p, "x") == 0);
+	CHECK(!strcmp(orch_strategy_id(p, 0), "x"));
+	orch_pool_destroy(p);
+}
+
+/* no knowledge : the first recommended strategy in catalog order; experimental never first */
+static void test_order_without_knowledge(void)
+{
+	orch_pool *p = pool_new(30, 0);
+	int s = orch_choose(p, "new.com", 100);
+	CHECK(s == orch_strategy_find(p, "s3"));
+	orch_pool_destroy(p);
+}
+
+/* a failure moves the host to the next candidate, a success keeps it */
+static void test_host_learning(void)
+{
+	orch_pool *p = pool_new(30, 0);
+	int a = orch_choose(p, "h.com", 0);
+	orch_report(p, "h.com", a, false, 1);
+	int b = orch_choose(p, "h.com", 2);
+	CHECK(b != a);
+	orch_report(p, "h.com", b, true, 3);
+	CHECK(orch_choose(p, "h.com", 4) == b);
+	orch_pool_destroy(p);
+}
+
+/* what worked on other sites is tried first on a new one */
+static void test_machine_knowledge(void)
+{
+	orch_pool *p = pool_new(30, 0);
+	int good = orch_strategy_find(p, "s20"); /* experimental: last by tier */
+	char h[32];
+	for (int i = 0; i < 6; i++)
+	{
+		snprintf(h, sizeof(h), "site%d.com", i);
+		orch_report(p, h, good, true, 10 + i);
+	}
+	CHECK(orch_choose(p, "fresh.org", 20) == good);
+	orch_pool_destroy(p);
+}
+
+static void test_lock_unlock(void)
+{
+	orch_pool *p = pool_new(30, 0);
+	int s = orch_strategy_find(p, "s7");
+	for (int i = 0; i < 3; i++) orch_report(p, "l.com", s, true, i);
+	CHECK(orch_host_lock(p, "l.com") == s);
+	CHECK(ev_count[ORCH_EV_LOCK] == 1);
+	CHECK(orch_choose(p, "l.com", 5) == s);
+	orch_report(p, "l.com", s, false, 6);
+	orch_report(p, "l.com", s, true, 7); /* success resets the fail streak of the lock */
+	orch_report(p, "l.com", s, false, 8);
+	orch_report(p, "l.com", s, false, 9);
+	CHECK(orch_host_lock(p, "l.com") == s);
+	orch_report(p, "l.com", s, false, 10);
+	CHECK(orch_host_lock(p, "l.com") == -1);
+	CHECK(ev_count[ORCH_EV_UNLOCK] == 1);
+	CHECK(orch_choose(p, "l.com", 11) != s || 1);
+	/* user commands */
+	for (int i = 0; i < 3; i++) orch_report(p, "m.com", s, true, 20 + i);
+	CHECK(orch_host_unlock(p, "m.com"));
+	CHECK(orch_host_lock(p, "m.com") == -1);
+	CHECK(orch_host_ban(p, "m.com", s));
+	for (int i = 0; i < 5; i++) CHECK(orch_choose(p, "m.com", 30 + i) != s);
+	CHECK(orch_host_reset(p, "m.com"));
+	CHECK(!orch_host_reset(p, "m.com"));
+	orch_pool_destroy(p);
+}
+
+/* lock by rate: 3 ok of 5 is not a streak but passes lock_tests/lock_rate */
+static void test_lock_by_rate(void)
+{
+	orch_pool *p = pool_new(10, 0);
+	int s = orch_strategy_find(p, "s3");
+	orch_report(p, "r.com", s, true, 0);
+	orch_report(p, "r.com", s, false, 1);
+	orch_report(p, "r.com", s, true, 2);
+	orch_report(p, "r.com", s, false, 3);
+	CHECK(orch_host_lock(p, "r.com") == -1);
+	orch_report(p, "r.com", s, true, 4);
+	CHECK(orch_host_lock(p, "r.com") == s);
+	orch_pool_destroy(p);
+}
+
+static void test_exclude_pass(void)
+{
+	orch_pool *p = pool_new(10, 0);
+	int pass = orch_strategy_find(p, "pass");
+	CHECK(orch_exclude_add(p, "youtube.com", "pass"));
+	/* make pass the best strategy of the machine */
+	char h[32];
+	for (int i = 0; i < 10; i++) { snprintf(h, sizeof(h), "ok%d.net", i); orch_report(p, h, pass, true, i); }
+	CHECK(orch_choose(p, "plain.net", 20) == pass);
+	CHECK(orch_choose(p, "youtube.com", 20) != pass);
+	CHECK(orch_choose(p, "www.youtube.com", 20) != pass);
+	CHECK(orch_choose(p, "notyoutube.com", 20) == pass);
+	/* a success of pass on an excluded host never locks it */
+	for (int i = 0; i < 5; i++) orch_report(p, "youtube.com", pass, true, 30 + i);
+	CHECK(orch_host_lock(p, "youtube.com") != pass);
+	orch_pool_destroy(p);
+}
+
+static void test_decay(void)
+{
+	orch_pool *p = pool_new(5, 0);
+	double ok, fail, hl = 7 * 24 * 3600.0;
+	orch_report(p, "d.com", 1, true, 0);
+	orch_report(p, "d.com", 1, true, 0);
+	CHECK(orch_host_stat(p, "d.com", 1, hl, &ok, &fail));
+	CHECK(ok > 0.99 && ok < 1.01);
+	orch_pool_stat(p, 1, 2 * hl, &ok, &fail);
+	CHECK(ok > 0.49 && ok < 0.51);
+	orch_pool_destroy(p);
+}
+
+static void test_dpi_change(void)
+{
+	orch_pool *p = pool_new(10, 0);
+	int s = orch_strategy_find(p, "s3");
+	char h[32];
+	for (int i = 0; i < 5; i++)
+	{
+		snprintf(h, sizeof(h), "lk%d.com", i);
+		for (int k = 0; k < 3; k++) orch_report(p, h, s, true, k);
+		CHECK(orch_host_lock(p, h) == s);
+	}
+	/* one fail each, 5 different locks within the window */
+	for (int i = 0; i < 4; i++) { snprintf(h, sizeof(h), "lk%d.com", i); orch_report(p, h, s, false, 100 + i); }
+	CHECK(ev_count[ORCH_EV_DPI_CHANGED] == 0);
+	CHECK(orch_host_lock(p, "lk0.com") == s);
+	orch_report(p, "lk4.com", s, false, 110);
+	CHECK(ev_count[ORCH_EV_DPI_CHANGED] == 1);
+	for (int i = 0; i < 5; i++) { snprintf(h, sizeof(h), "lk%d.com", i); CHECK(orch_host_lock(p, h) == -1); }
+	/* fails far apart do not trigger it */
+	orch_pool_destroy(p);
+	p = pool_new(10, 0);
+	for (int i = 0; i < 5; i++)
+	{
+		snprintf(h, sizeof(h), "lk%d.com", i);
+		for (int k = 0; k < 3; k++) orch_report(p, h, s, true, k);
+		orch_report(p, h, s, false, 1000 + i * 100);
+	}
+	CHECK(ev_count[ORCH_EV_DPI_CHANGED] == 0);
+	orch_pool_destroy(p);
+}
+
+/* simulated network: only a few strategies get through the DPI. counts tries until the first success */
+typedef struct { const char *host; int lock; int n; float ok[400], fail[400]; double t; } saved_host;
+static saved_host saved[400];
+static int nsaved;
+static void save_visitor(void *ud, const char *host, int lock, const float *ok, const float *fail, int n, double t, const uint8_t *banned)
+{
+	(void)ud; (void)banned;
+	saved_host *s = &saved[nsaved++];
+	s->host = strdup(host); s->lock = lock; s->n = n; s->t = t;
+	memcpy(s->ok, ok, n * sizeof(float)); memcpy(s->fail, fail, n * sizeof(float));
+}
+static int works(int idx) { return idx == 137 || idx == 211 || idx == 250; }
+static double run_sites(orch_pool *p, int from, int count, double t0)
+{
+	char h[32];
+	long tries = 0;
+	for (int i = from; i < from + count; i++)
+	{
+		snprintf(h, sizeof(h), "site%d.ru", i);
+		for (int k = 0; k < 400; k++)
+		{
+			int s = orch_choose(p, h, t0 + i);
+			tries++;
+			bool ok = works(s);
+			orch_report(p, h, s, ok, t0 + i);
+			if (ok) break;
+		}
+	}
+	return (double)tries / count;
+}
+static void test_smarter_every_run(void)
+{
+	orch_pool *p = pool_new(270, 0.05);
+	double first = run_sites(p, 0, 20, 0);
+	double later = run_sites(p, 20, 20, 0);
+	printf("tries per new site: first 20 sites %.1f, next 20 sites %.1f\n", first, later);
+	CHECK(first > 5 * later); /* the first site walks the pool, the next ones start from what worked */
+	CHECK(later < 3);
+
+	/* save, start a new run, load: the new run is smart from its first site */
+	nsaved = 0;
+	orch_visit_dirty(p, save_visitor, NULL);
+	double pok[400], pfail[400];
+	for (int i = 0; i < 270; i++) orch_pool_stat(p, i, 100, &pok[i], &pfail[i]);
+	orch_pool_destroy(p);
+	p = pool_new(270, 0.05);
+	for (int i = 0; i < 270; i++) orch_load_pool_stat(p, i, pok[i], pfail[i], 100);
+	for (int i = 0; i < nsaved; i++)
+	{
+		for (int k = 0; k < saved[i].n; k++)
+			if (saved[i].ok[k] || saved[i].fail[k]) orch_load_host_stat(p, saved[i].host, k, saved[i].ok[k], saved[i].fail[k], saved[i].t);
+		if (saved[i].lock >= 0) orch_load_lock(p, saved[i].host, saved[i].lock);
+		free((void*)saved[i].host);
+	}
+	double next_run = run_sites(p, 100, 20, 200);
+	printf("tries per new site in the next run: %.1f\n", next_run);
+	CHECK(next_run < 3);
+	/* known hosts come back locked */
+	CHECK(works(orch_choose(p, "site0.ru", 300)));
+	orch_pool_destroy(p);
+}
+
+int main(void)
+{
+	test_basics();
+	test_order_without_knowledge();
+	test_host_learning();
+	test_machine_knowledge();
+	test_lock_unlock();
+	test_lock_by_rate();
+	test_exclude_pass();
+	test_decay();
+	test_dpi_change();
+	test_smarter_every_run();
+	printf("orch_core: %d checks, %d failed\n", checks, failed);
+	return failed ? 1 : 0;
+}

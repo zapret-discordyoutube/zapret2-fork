@@ -1,0 +1,529 @@
+/* Native orchestrator inside winws2 : glue between the engine and orch_core.
+ *
+ * A profile is orchestrated when one of its desync instances is 'orchestra' (an empty Lua function from
+ * lua/orchestra.lua, it only has to exist). The instances after it carry strategy=<catalog id> and optional
+ * stier=<r|s|k|e> (recommended, stable, stock, experimental). Example :
+ *   --filter-tcp=443 --in-range=-d1000 --out-range=-d10
+ *   --lua-desync=orchestra:key=tls:events=\\.\pipe\winws2_orchestra
+ *   --lua-desync=fake:blob=tls_google:repeats=6:strategy=fake_google:stier=r
+ *   --lua-desync=multisplit:pos=1:strategy=multisplit_1:stier=k
+ *
+ * The engine asks lua_instance_cutoff_check() about every instance on every packet (desync.c). It is wrapped
+ * (-Wl,--wrap) : for the orchestra instance it feeds the packet to the success/failure detector and picks the
+ * strategy of a new connection; for a strategy instance it answers "cut off" unless that strategy is the one
+ * picked for the connection. Instances of other strategies are never called, the choice costs no Lua at all.
+ * No upstream file is changed.
+ *
+ * orchestra args : key (pool name, default tls), events (file or pipe for JSON lines), nld (2),
+ *   success_bytes (0x800 tcp), tcp_out (6 outgoing data packets with no answer = silent drop),
+ *   retrans (2 retransmissions of the request = drop), udp_out (4), udp_in (1), skip_pass (file of domains
+ *   where the 'pass' strategy is never chosen).
+ */
+/* paths relative to this file : a bare "lua.h" would find the header of luajit first */
+#include "../params.h"
+#include "../lua.h"
+#include "../conntrack.h"
+#include "../darkmagic.h"
+#include "../uthash.h"
+#include "orchestra/orch_core.h"
+#include "orchestra/orch_events.h"
+#include "orchestra/orch_store.h"
+#include <arpa/inet.h>
+#include <ctype.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <time.h>
+#include <errno.h>
+#include <limits.h>
+#include <sys/stat.h>
+#include <unistd.h>
+#include <dirent.h>
+#include <strings.h>
+
+bool __real_lua_instance_cutoff_check(lua_State *L, const t_lua_desync_context *ctx, bool bIn);
+bool __real_win_sandbox(void);
+bool __real_lua_init(void);
+void __real_lua_shutdown(void);
+
+#define ORCH_FUNC "orchestra"
+#define MAX_PROFILES 64
+#define MAX_POOLS 16
+
+typedef struct {
+	const struct desync_profile *dp;
+	unsigned orch_n;           /* func_n of the orchestra instance, 0 : profile not orchestrated */
+	int *strat_of;             /* by func_n : strategy index, -1 no strategy tag */
+	unsigned nfunc;
+	orch_pool *pool;
+	int nld, success_bytes, tcp_out, retrans, udp_out, udp_in;
+} oprofile;
+
+typedef struct {
+	const t_ctrack *ct;        /* key */
+	struct timespec t_start;   /* a ctrack freed and allocated again at the same address is another connection */
+	oprofile *op;
+	char host[ORCH_HOST_MAX];
+	int strat;                 /* -1 not chosen yet */
+	bool done;                 /* outcome reported */
+	uint64_t last_pc_in, last_pc_out;
+	uint32_t out_end;          /* highest seq+len sent */
+	bool out_end_set;
+	int out_data, in_data, retrans;
+	uint64_t in_bytes;
+	time_t seen;
+	UT_hash_handle hh;
+} oconn;
+
+static oprofile profiles[MAX_PROFILES];
+static int nprofiles;
+static orch_pool *pools[MAX_POOLS];
+static bool pool_loaded[MAX_POOLS];
+static int npools;
+static orch_run_counters counters;
+static time_t last_snapshot;
+static oconn *conns;
+static time_t last_purge;
+static bool events_started;
+
+static double now_wall(void) { return (double)time(NULL); }
+
+static const char *arg_get(const struct func_list *f, const char *name)
+{
+	const struct str2_list *a;
+	LIST_FOREACH(a, &f->args, next)
+		if (a->str1 && !strcmp(a->str1, name)) return a->str2 ? a->str2 : "";
+	return NULL;
+}
+static int arg_int(const struct func_list *f, const char *name, int def)
+{
+	const char *v = arg_get(f, name);
+	return (v && *v) ? (int)strtol(v, NULL, 0) : def;
+}
+
+/* After windivert is up the engine drops to low integrity (win_sandbox, darkmagic.c) and only then starts Lua.
+ * A low integrity process cannot create or write files in a normal folder, so the database (with its -wal and
+ * -shm companions) and the events file would fail to open. Like upstream does for its log file and autohostlist,
+ * the folders of db= and events= get the low label (inherited by the files created there) while the engine
+ * still has its privileges. Give the orchestrator a folder of its own : everything in it becomes writable for
+ * low integrity processes, and a folder with programs in it is refused. A pipe (\\.\pipe\...) is the business of the program that creates it. */
+static bool is_pipe(const char *p)
+{
+	return (p[0] == '\\' || p[0] == '/') && (p[1] == '\\' || p[1] == '/') && p[2] == '.' && (p[3] == '\\' || p[3] == '/');
+}
+/* labelling a folder relabels what is already in it : a program there would then start at low integrity
+ * (that is how a winws2.exe next to the database lost its access to windivert) */
+static bool dir_has_programs(const char *dir)
+{
+	DIR *d = opendir(dir);
+	struct dirent *e;
+	bool found = false;
+	if (!d) return false;
+	while (!found && (e = readdir(d)))
+	{
+		size_t l = strlen(e->d_name);
+		found = l > 4 && (!strcasecmp(e->d_name + l - 4, ".exe") || !strcasecmp(e->d_name + l - 4, ".dll") ||
+			!strcasecmp(e->d_name + l - 4, ".sys") || !strcasecmp(e->d_name + l - 4, ".bat") || !strcasecmp(e->d_name + l - 4, ".cmd"));
+	}
+	closedir(d);
+	return found;
+}
+static void prepare_file(const char *path, bool db)
+{
+	char dir[PATH_MAX], side[PATH_MAX + 8];
+	if (!path || !*path || is_pipe(path)) return;
+	snprintf(dir, sizeof(dir), "%s", path);
+	char *slash = NULL;
+	for (char *c = dir; *c; c++) if (*c == '/' || *c == '\\') slash = c;
+	if (slash) *slash = 0; else snprintf(dir, sizeof(dir), ".");
+	if (mkdir(dir, 0755) && errno != EEXIST)
+		DLOG_ERR("orchestra: cannot create the folder '%s'\n", dir);
+	if (dir_has_programs(dir))
+	{
+		DLOG_ERR("orchestra: '%s' has programs in it, it is not made writable for the sandbox. Put db= and events= into a folder of their own\n", dir);
+		return;
+	}
+	if (!ensure_dir_access(dir))
+		DLOG_ERR("orchestra: cannot make the folder '%s' writable after the privilege drop\n", dir);
+	/* files that already exist keep the label they were created with */
+	static const char *const sfx[] = { "", "-wal", "-shm", "-journal" };
+	for (int i = 0; i < (db ? 4 : 1); i++)
+	{
+		snprintf(side, sizeof(side), "%s%s", path, sfx[i]);
+		if (!access(side, F_OK) && !ensure_file_access(side))
+			DLOG_ERR("orchestra: cannot make '%s' writable after the privilege drop\n", side);
+	}
+}
+bool __wrap_win_sandbox(void)
+{
+	static bool prepared;
+	if (!prepared)
+	{
+		prepared = true;
+		const struct desync_profile_list *dpl;
+		const struct func_list *f;
+		LIST_FOREACH(dpl, &params.desync_profiles, next)
+			LIST_FOREACH(f, &dpl->dp.lua_desync, next)
+				if (!strcmp(f->func, ORCH_FUNC))
+				{
+					prepare_file(arg_get(f, "db"), true);
+					prepare_file(arg_get(f, "events"), false);
+				}
+	}
+	return __real_win_sandbox();
+}
+
+static void json_str(char *dst, size_t size, const char *s)
+{
+	size_t j = 0;
+	for (; s && *s && j + 7 < size; s++)
+	{
+		unsigned char c = (unsigned char)*s;
+		if (c == '"' || c == '\\') { dst[j++] = '\\'; dst[j++] = c; }
+		else if (c < 0x20) j += snprintf(dst + j, size - j, "\\u%04x", c);
+		else dst[j++] = c;
+	}
+	dst[j] = 0;
+}
+
+static void on_event(void *ud, const orch_event *ev)
+{
+	static const char *names[] = { "choose", "success", "fail", "lock", "unlock", "dpi_changed", "reset" };
+	char host[ORCH_HOST_MAX * 2], strat[ORCH_ID_MAX * 2], line[600];
+	(void)ud;
+	json_str(host, sizeof(host), ev->host ? ev->host : "");
+	json_str(strat, sizeof(strat), ev->strategy ? ev->strategy : "");
+	snprintf(line, sizeof(line), "{\"t\":%.0f,\"ev\":\"%s\",\"pool\":\"%s\",\"host\":\"%s\",\"strategy\":\"%s\",\"ok\":%.2f,\"fail\":%.2f,\"n\":%d}",
+		now_wall(), names[ev->kind], ev->pool, host, strat, ev->ok, ev->fail, ev->n);
+	if (ev->kind != ORCH_EV_CHOOSE) DLOG("orchestra: %s\n", line);
+	orch_events_put(line);
+	switch (ev->kind)
+	{
+		case ORCH_EV_CHOOSE: counters.chooses++; break;
+		case ORCH_EV_SUCCESS: counters.successes++; break;
+		case ORCH_EV_FAIL: counters.fails++; break;
+		case ORCH_EV_LOCK: counters.locks++; break;
+		case ORCH_EV_UNLOCK: counters.unlocks++; break;
+		case ORCH_EV_DPI_CHANGED: counters.dpi_changes++; break;
+		case ORCH_EV_RESET:
+			for (int i = 0; i < npools; i++)
+				if (!strcmp(orch_pool_key(pools[i]), ev->pool)) orch_store_forget(pools[i], ev->host);
+			break;
+	}
+}
+
+static orch_pool *pool_get(const char *key)
+{
+	for (int i = 0; i < npools; i++)
+		if (!strcmp(orch_pool_key(pools[i]), key)) return pools[i];
+	if (npools == MAX_POOLS) return NULL;
+	orch_config cfg;
+	orch_config_default(&cfg);
+	orch_pool *p = orch_pool_create(key, &cfg, (uint64_t)time(NULL) * 2654435761ULL ^ (uint64_t)(uintptr_t)&cfg);
+	if (!p) return NULL;
+	orch_pool_set_event_cb(p, on_event, NULL);
+	pools[npools++] = p;
+	return p;
+}
+
+static enum orch_tier tier_of(const char *s)
+{
+	if (!s || !*s) return ORCH_TIER_STOCK;
+	switch (tolower((unsigned char)*s))
+	{
+		case 'r': case '0': return ORCH_TIER_RECOMMENDED;
+		case 's': case '1': return ORCH_TIER_STABLE;
+		case 'e': case '3': return ORCH_TIER_EXPERIMENTAL;
+		default: return ORCH_TIER_STOCK;
+	}
+}
+
+static void load_skip_pass(orch_pool *p, const char *file)
+{
+	char line[ORCH_HOST_MAX], *s, *e;
+	if (*file == '@') file++;
+	FILE *F = fopen(file, "rt");
+	if (!F) { DLOG_ERR("orchestra: cannot open skip_pass file '%s'\n", file); return; }
+	while (fgets(line, sizeof(line), F))
+	{
+		for (s = line; isspace((unsigned char)*s); s++);
+		for (e = s + strlen(s); e > s && isspace((unsigned char)e[-1]); e--);
+		*e = 0;
+		if (!*s || *s == '#') continue;
+		for (char *c = s; *c; c++) *c = tolower((unsigned char)*c);
+		orch_exclude_add(p, s, "pass");
+	}
+	fclose(F);
+}
+
+/* profile description, built on the first packet of the profile */
+static oprofile *profile_get(const struct desync_profile *dp)
+{
+	int i;
+	for (i = 0; i < nprofiles; i++)
+		if (profiles[i].dp == dp) return &profiles[i];
+	if (nprofiles == MAX_PROFILES) return NULL;
+	oprofile *op = &profiles[nprofiles++];
+	memset(op, 0, sizeof(*op));
+	op->dp = dp;
+
+	const struct func_list *f, *orch = NULL;
+	unsigned n = 0;
+	LIST_FOREACH(f, &dp->lua_desync, next) n++;
+	op->nfunc = n;
+	op->strat_of = calloc(n + 1, sizeof(int));
+	if (!op->strat_of) { op->nfunc = 0; return op; }
+	n = 0;
+	LIST_FOREACH(f, &dp->lua_desync, next)
+	{
+		n++;
+		op->strat_of[n] = -1;
+		if (!orch && !strcmp(f->func, ORCH_FUNC))
+		{
+			orch = f;
+			op->orch_n = n;
+			const char *key = arg_get(f, "key");
+			op->pool = pool_get(key && *key ? key : "tls");
+			op->nld = arg_int(f, "nld", 2);
+			op->success_bytes = arg_int(f, "success_bytes", 0x800);
+			op->tcp_out = arg_int(f, "tcp_out", 6);
+			op->retrans = arg_int(f, "retrans", 2);
+			op->udp_out = arg_int(f, "udp_out", 4);
+			op->udp_in = arg_int(f, "udp_in", 1);
+			const char *ev = arg_get(f, "events");
+			if (!events_started) events_started = orch_events_start(ev);
+			if (!op->pool) { DLOG_ERR("orchestra: too many pools\n"); op->orch_n = 0; return op; }
+			continue;
+		}
+		if (orch && op->pool)
+		{
+			const char *id = arg_get(f, "strategy");
+			if (!id) { DLOG_ERR("orchestra: profile %u instance %u '%s' has no strategy tag, it is never called\n", dp->n, n, f->func); continue; }
+			int idx = orch_strategy_find(op->pool, id);
+			if (idx < 0) idx = orch_strategy_add(op->pool, id, tier_of(arg_get(f, "stier")));
+			op->strat_of[n] = idx;
+		}
+	}
+	if (orch)
+	{
+		const char *sp = arg_get(orch, "skip_pass");
+		if (sp && *sp) load_skip_pass(op->pool, sp);
+		/* what earlier runs learned. db= of the first orchestra instance opens the database */
+		const char *dbp = arg_get(orch, "db");
+		if (dbp && *dbp && !orch_store_is_open() && !orch_store_open(dbp, now_wall()))
+			DLOG_ERR("orchestra: cannot open the database '%s', learning is not saved\n", dbp);
+		for (int k = 0; k < npools; k++)
+			if (pools[k] == op->pool && !pool_loaded[k] && orch_store_is_open())
+				pool_loaded[k] = orch_store_load(op->pool);
+		DLOG("orchestra: profile %u pool '%s' has %d strategies\n", dp->n, orch_pool_key(op->pool), orch_strategy_count(op->pool));
+	}
+	return op;
+}
+
+/* the registrable part of a name : nld labels, one more for a.co.uk style suffixes */
+static void host_key(char *dst, size_t size, const char *name, int nld)
+{
+	char low[ORCH_HOST_MAX];
+	size_t l = 0;
+	for (; name[l] && l < sizeof(low) - 1; l++) low[l] = tolower((unsigned char)name[l]);
+	while (l && low[l - 1] == '.') l--;
+	low[l] = 0;
+	if (nld <= 0) { snprintf(dst, size, "%s", low); return; }
+	int labels = 0;
+	const char *p = low + l, *start = low;
+	const char *dots[8];
+	for (const char *c = low + l - 1; c >= low; c--)
+		if (*c == '.' && labels < 8) dots[labels++] = c;
+	(void)p;
+	int keep = nld;
+	if (labels >= 2 && nld == 2)
+	{
+		/* second label from the end : co, com, net, org, gov, edu, ac before a 2 letter tld */
+		const char *tld = dots[0] + 1;
+		size_t sl = dots[0] - dots[1] - 1;
+		const char *sld = dots[1] + 1;
+		if (strlen(tld) == 2 && sl <= 3 &&
+		    (!strncmp(sld, "co", sl) || !strncmp(sld, "com", sl) || !strncmp(sld, "net", sl) || !strncmp(sld, "org", sl) ||
+		     !strncmp(sld, "gov", sl) || !strncmp(sld, "edu", sl) || !strncmp(sld, "ac", sl)))
+			keep = 3;
+	}
+	if (labels >= keep) start = dots[keep - 1] + 1;
+	snprintf(dst, size, "%s", start);
+}
+
+static void remote_ip(char *dst, size_t size, const struct dissect *dis, bool incoming)
+{
+	*dst = 0;
+	if (dis->ip) inet_ntop(AF_INET, incoming ? &dis->ip->ip_src : &dis->ip->ip_dst, dst, size);
+	else if (dis->ip6) inet_ntop(AF_INET6, incoming ? &dis->ip6->ip6_src : &dis->ip6->ip6_dst, dst, size);
+}
+
+static void conn_finish(oconn *c, bool success)
+{
+	if (c->done || c->strat < 0 || !c->op || !c->op->pool) return;
+	c->done = true;
+	orch_report(c->op->pool, c->host, c->strat, success, now_wall());
+}
+
+static void purge(time_t now)
+{
+	oconn *c, *tmp;
+	if (now - last_snapshot >= 10)
+	{
+		last_snapshot = now;
+		for (int i = 0; i < npools; i++) orch_store_snapshot(pools[i], now_wall());
+	}
+	if (now - last_purge < 30) return;
+	last_purge = now;
+	HASH_ITER(hh, conns, c, tmp)
+		if (now - c->seen > 300)
+		{
+			/* data went out and nothing came back : the request was silently dropped */
+			if (!c->done && c->out_data && !c->in_data) conn_finish(c, false);
+			HASH_DEL(conns, c);
+			free(c);
+		}
+}
+
+static oconn *conn_get(const t_ctrack *ct, oprofile *op)
+{
+	oconn *c;
+	HASH_FIND_PTR(conns, &ct, c);
+	if (c && (c->t_start.tv_sec != ct->t_start.tv_sec || c->t_start.tv_nsec != ct->t_start.tv_nsec || c->op != op))
+	{
+		HASH_DEL(conns, c);
+		free(c);
+		c = NULL;
+	}
+	if (!c && (c = calloc(1, sizeof(*c))))
+	{
+		c->ct = ct;
+		c->t_start = ct->t_start;
+		c->op = op;
+		c->strat = -1;
+		HASH_ADD_PTR(conns, ct, c);
+	}
+	return c;
+}
+
+/* one packet of an orchestrated connection */
+static void orch_packet(oprofile *op, const t_lua_desync_context *ctx)
+{
+	const t_ctrack *ct = ctx->ctrack;
+	const struct dissect *dis = ctx->dis;
+	bool in = ctx->incoming;
+	if (!ct || !dis) return;
+	oconn *c = conn_get(ct, op);
+	if (!c) return;
+
+	/* the engine asks twice per packet (search pass and call pass) : count each packet once */
+	const t_ctrack_position *pos = (in ^ params.server) ? &ct->pos.server : &ct->pos.client;
+	uint64_t *last = in ? &c->last_pc_in : &c->last_pc_out;
+	if (*last == pos->pcounter) return;
+	*last = pos->pcounter;
+	c->seen = time(NULL);
+
+	if (c->strat < 0 && !in)
+	{
+		char key[ORCH_HOST_MAX];
+		bool syn_only = dis->tcp && (dis->tcp->th_flags & TH_SYN) && !dis->len_payload;
+		if (ct->hostname && *ct->hostname && !ct->hostname_is_ip)
+			host_key(key, sizeof(key), ct->hostname, op->nld);
+		else if (!dis->tcp || dis->len_payload)
+			remote_ip(key, sizeof(key), dis, false);
+		else
+			*key = 0;
+		/* a bare SYN without a known name waits for the first data packet */
+		if (*key && !(syn_only && !(ct->hostname && *ct->hostname)))
+		{
+			snprintf(c->host, sizeof(c->host), "%s", key);
+			c->strat = orch_choose(op->pool, c->host, now_wall());
+		}
+	}
+	if (c->done || c->strat < 0) { purge(time(NULL)); return; }
+
+	if (dis->tcp)
+	{
+		if (in)
+		{
+			if (dis->tcp->th_flags & TH_RST)
+			{
+				conn_finish(c, false);
+				return;
+			}
+			if (dis->len_payload)
+			{
+				c->in_data++;
+				c->in_bytes += dis->len_payload;
+				/* TLS alert record as the first answer : the server or the DPI refused the hello */
+				if (c->in_data == 1 && dis->data_payload[0] == 0x15 && dis->len_payload >= 7)
+					conn_finish(c, false);
+				else if (c->in_bytes >= (uint64_t)op->success_bytes)
+					conn_finish(c, true);
+			}
+		}
+		else if (dis->len_payload)
+		{
+			uint32_t seq = ntohl(dis->tcp->th_seq), end = seq + (uint32_t)dis->len_payload;
+			if (c->out_end_set && (int32_t)(end - c->out_end) <= 0)
+				c->retrans++;
+			else
+			{
+				c->out_end = end;
+				c->out_end_set = true;
+				c->out_data++;
+			}
+			if (!c->in_data && (c->retrans >= op->retrans || c->out_data >= op->tcp_out))
+				conn_finish(c, false);
+		}
+	}
+	else
+	{
+		if (in) c->in_data++; else c->out_data++;
+		if (c->in_data >= op->udp_in) conn_finish(c, true);
+		else if (c->out_data >= op->udp_out) conn_finish(c, false);
+	}
+	purge(time(NULL));
+}
+
+bool __wrap_lua_instance_cutoff_check(lua_State *L, const t_lua_desync_context *ctx, bool bIn)
+{
+	oprofile *op = ctx->dp ? profile_get(ctx->dp) : NULL;
+	if (!op || !op->orch_n || ctx->func_n < op->orch_n || ctx->func_n > op->nfunc)
+		return __real_lua_instance_cutoff_check(L, ctx, bIn);
+	if (ctx->func_n == op->orch_n)
+	{
+		orch_packet(op, ctx);
+		return __real_lua_instance_cutoff_check(L, ctx, bIn);
+	}
+	int idx = op->strat_of[ctx->func_n];
+	oconn *c = NULL;
+	if (ctx->ctrack) HASH_FIND_PTR(conns, &ctx->ctrack, c);
+	if (idx < 0 || !c || c->strat != idx) return true;
+	return __real_lua_instance_cutoff_check(L, ctx, bIn);
+}
+
+/* profiles and saved knowledge are loaded at start, not on the first packet of a profile */
+bool __wrap_lua_init(void)
+{
+	if (!__real_lua_init()) return false;
+	struct desync_profile_list *dpl;
+	LIST_FOREACH(dpl, &params.desync_profiles, next) profile_get(&dpl->dp);
+	return true;
+}
+
+void __wrap_lua_shutdown(void)
+{
+	oconn *c, *tmp;
+	for (int i = 0; i < npools; i++) orch_store_snapshot(pools[i], now_wall());
+	orch_store_close(&counters, now_wall());
+	memset(&counters, 0, sizeof(counters));
+	memset(pool_loaded, 0, sizeof(pool_loaded));
+	HASH_ITER(hh, conns, c, tmp) { HASH_DEL(conns, c); free(c); }
+	for (int i = 0; i < nprofiles; i++) free(profiles[i].strat_of);
+	nprofiles = 0;
+	for (int i = 0; i < npools; i++) orch_pool_destroy(pools[i]);
+	npools = 0;
+	if (events_started) { orch_events_stop(); events_started = false; }
+	__real_lua_shutdown();
+}

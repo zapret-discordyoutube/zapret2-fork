@@ -69,6 +69,17 @@ if [ ! -f "$DEPS/lib/libluajit-5.1.a" ] || [ "$(cat "$LJ_STAMP" 2>/dev/null)" !=
 	echo "$LJ_KEY" > "$LJ_STAMP"
 fi
 
+# sqlite : the store of the native orchestrator. amalgamation, sha3-256 checked against sqlite.org
+SQLITE_RELEASE=3550000
+SQLITE_YEAR=2026
+SQLITE_SHA3=d1ae05ff834bde94ce8d795034d3727ea12fae09711b96703539ba580b824214
+if [ ! -f "$DEPS/src/sqlite-amalgamation-$SQLITE_RELEASE/sqlite3.c" ]; then
+	curl -fsSL -o "$DEPS/src/sqlite-$SQLITE_RELEASE.zip" https://www.sqlite.org/$SQLITE_YEAR/sqlite-amalgamation-$SQLITE_RELEASE.zip
+	[ "$(python3 -c "import hashlib,sys;print(hashlib.sha3_256(open(sys.argv[1],'rb').read()).hexdigest())" "$DEPS/src/sqlite-$SQLITE_RELEASE.zip")" = "$SQLITE_SHA3" ] || { echo "sqlite checksum mismatch" >&2; exit 1; }
+	(cd "$DEPS/src" && unzip -o -q "sqlite-$SQLITE_RELEASE.zip")
+fi
+SQLITE_DIR=$DEPS/src/sqlite-amalgamation-$SQLITE_RELEASE
+
 if [ ! -f "$DEPS/lib/libz.a" ]; then
 	Z=$DEPS/src/zlib-$ZLIB_RELEASE
 	[ -d "$Z" ] || curl -fsSL https://github.com/madler/zlib/archive/refs/tags/v$ZLIB_RELEASE.tar.gz | tar -xz -C "$DEPS/src"
@@ -112,6 +123,14 @@ if [ "$WN_ENGINE" = winws2 ]; then
 	$TRIPLE-clang $CFLAGS -Iwindows -c "$W/applist_fast.c" -o "$OBJ/winnative_applist_fast.o"
 	$TRIPLE-clang $CFLAGS -include "$W/compat.h" -I"$W/include" -Iwindows -I. -c "$W/applist_fast_params.c" -o "$OBJ/winnative_applist_fast_params.o"
 	WRAP="-Wl,--wrap=app_process_for_conn -Wl,--wrap=app_cleanup -Wl,--wrap=windivert_init"
+	# native orchestrator : choice of the strategy per connection, learning, locks (orchestra/, orch_engine.c)
+	$TRIPLE-clang $CFLAGS -c "$W/orchestra/orch_core.c" -o "$OBJ/winnative_orch_core.o"
+	$TRIPLE-clang $CFLAGS -c "$W/orchestra/orch_events.c" -o "$OBJ/winnative_orch_events.o"
+	$TRIPLE-clang $CFLAGS -I"$SQLITE_DIR" -c "$W/orchestra/orch_store.c" -o "$OBJ/winnative_orch_store.o"
+	$TRIPLE-clang $(echo "$CFLAGS" | sed 's/-flto//') -DSQLITE_THREADSAFE=1 -DSQLITE_OMIT_LOAD_EXTENSION -DSQLITE_DQS=0 -DSQLITE_DEFAULT_MEMSTATUS=0 \
+		-w -c "$SQLITE_DIR/sqlite3.c" -o "$OBJ/winnative_sqlite3.o"
+	$TRIPLE-clang $CFLAGS -include "$W/compat.h" -I"$W/include" -Iwindows -I. -I"$W" -c "$W/orch_engine.c" -o "$OBJ/winnative_orch_engine.o"
+	WRAP="$WRAP -Wl,--wrap=lua_instance_cutoff_check -Wl,--wrap=lua_shutdown -Wl,--wrap=lua_init -Wl,--wrap=win_sandbox"
 fi
 
 [ "$WN_ENGINE" = winws2 ] && LUALIBS="-lluajit-5.1" || LUALIBS=

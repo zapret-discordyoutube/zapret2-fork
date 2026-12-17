@@ -6,4 +6,16 @@ TMP=$(mktemp -d)
 trap 'rm -rf "$TMP"' EXIT
 ${HOSTCC:-cc} -O1 -Wall -o "$TMP/test_args" "$HERE/test_args.c" "$HERE/../args.c"
 python3 "$HERE/test_args.py" "$TMP/test_args"
+${HOSTCC:-cc} -std=gnu99 -O1 -Wall -Wextra -o "$TMP/test_orch_core" "$HERE/test_orch_core.c" "$HERE/../orchestra/orch_core.c" -lm
+"$TMP/test_orch_core"
+# the store needs the sqlite amalgamation that build.sh downloads
+SQ=$(ls -d ${WN_DEPS:-$HOME/tools/winws2-deps}/*/src/sqlite-amalgamation-* 2>/dev/null | head -1)
+if [ -n "$SQ" ]; then
+	${HOSTCC:-cc} -std=gnu99 -O1 -w -DSQLITE_THREADSAFE=1 -DSQLITE_OMIT_LOAD_EXTENSION -c "$SQ/sqlite3.c" -o "$TMP/sqlite3.o"
+	${HOSTCC:-cc} -std=gnu99 -O1 -Wall -Wextra -pthread -I"$SQ" -o "$TMP/test_orch_store" "$HERE/test_orch_store.c" \
+		"$HERE/../orchestra/orch_store.c" "$HERE/../orchestra/orch_core.c" "$TMP/sqlite3.o" -lm -ldl
+	"$TMP/test_orch_store"
+else
+	echo "orch_store: skipped, run build.sh once to download sqlite"
+fi
 python3 "$HERE/check_upstream.py" "$HERE/../.."
