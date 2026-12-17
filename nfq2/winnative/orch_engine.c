@@ -54,6 +54,10 @@ void __real_lua_shutdown(void);
 /* the "big" answer took longer than this from its first byte : the speed is capped (TSPU throttling:
  * YouTube 2024 ~128 kbit/s = 16 KB/s, Twitter 2021 ~130-150 kbit/s), not a working strategy */
 #define THROTTLE_MS 4000
+/* a policer often lets the first ~16 KB go at full speed and caps the rest: from 16 KB to 64 KB (48 KB)
+ * slower than THROTTLE_TAIL_MS (= under 24 KB/s) is throttling too */
+#define THROTTLE_HEAD 16384
+#define THROTTLE_TAIL_MS 2000
 #define MAX_PROFILES 64
 #define MAX_POOLS 16
 
@@ -84,6 +88,7 @@ typedef struct oconn_s {
 	char ip[48];
 	uint16_t port;
 	uint64_t t_out_ms, t_in_ms, t_last_in_ms; /* monotonic ms : first data sent, first and last data received */
+	uint64_t t_16k_ms;           /* when the answer passed 16 KB : the speed after the first burst tells throttling */
 	uint64_t out_bytes;
 	int in_retrans, records;
 	/* TLS records of the answer, in order : a cut stream ends inside a record */
@@ -274,6 +279,9 @@ static void on_event(void *ud, const orch_event *ev)
 		/* answer speed after its first byte, KB/s : a flat low value is throttling */
 		long span = c->t_in_ms && c->t_last_in_ms > c->t_in_ms ? (long)(c->t_last_in_ms - c->t_in_ms) : 0;
 		long kbs = span >= 500 ? (long)(c->in_bytes * 1000 / 1024 / (uint64_t)span) : -1;
+		/* after the first burst the speed is what a policer leaves */
+		if (c->t_16k_ms && c->t_last_in_ms > c->t_16k_ms + 200 && c->in_bytes > THROTTLE_HEAD)
+			kbs = (long)((c->in_bytes - THROTTLE_HEAD) * 1000 / 1024 / (c->t_last_in_ms - c->t_16k_ms));
 		len += snprintf(line + len, sizeof(line) - len, ",\"ip\":\"%s\",\"port\":%u,\"ttfb\":%ld,\"dur\":%ld,\"out\":%llu,\"inr\":%d,\"rec\":%d,\"kbs\":%ld",
 			c->ip, (unsigned)c->port, ttfb, dur, (unsigned long long)c->out_bytes, c->in_retrans, c->records, kbs);
 	}
@@ -646,13 +654,18 @@ static void orch_packet(oprofile *op, const t_lua_desync_context *ctx)
 				c->last_in = time(NULL);
 				if (!c->t_in_ms) c->t_in_ms = ms;
 				c->t_last_in_ms = ms;
+				if (!c->t_16k_ms && c->in_bytes >= THROTTLE_HEAD) c->t_16k_ms = ms;
 				tls_feed(c, ntohl(dis->tcp->th_seq), dis->data_payload, dis->len_payload);
 				/* TLS alert record as the first answer : the server or the DPI refused the hello */
 				if (c->in_data == 1 && dis->data_payload[0] == 0x15 && dis->len_payload >= 7)
 					conn_finish(c, false, "alert");
 				/* much more than a DPI lets through before it cuts the stream; unless it came at a crawl */
 				else if (c->in_bytes >= (uint64_t)op->success_bytes)
-					conn_finish(c, c->t_last_in_ms - c->t_in_ms < THROTTLE_MS, c->t_last_in_ms - c->t_in_ms < THROTTLE_MS ? "big" : "throttled");
+				{
+					bool slow = c->t_last_in_ms - c->t_in_ms >= THROTTLE_MS ||
+						(c->t_16k_ms && c->t_last_in_ms - c->t_16k_ms >= THROTTLE_TAIL_MS);
+					conn_finish(c, !slow, slow ? "throttled" : "big");
+				}
 			}
 			/* the server closed after a complete answer */
 			if ((dis->tcp->th_flags & TH_FIN) && c->in_data && !tls_incomplete(c))
