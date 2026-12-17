@@ -454,6 +454,16 @@ static bool remote_is_local(const struct dissect *dis)
 	return false;
 }
 
+/* the browser closed the connection itself before an answer was decided: no verdict.
+ * Chrome closes spare and raced connections it did not need within milliseconds, and cancels
+ * streamed answers (chatgpt.com) : counting them as failures pushed working strategies away
+ * (owner log 2026-12-17: 23 "gave_up" and 26 "cut" of chatgpt.com). A real block is silence,
+ * and "silent" already catches it after QUIET_S, before a browser gives up on a handshake. */
+static void conn_drop(oconn *c)
+{
+	c->done = true;
+}
+
 static void conn_finish(oconn *c, bool success, const char *why)
 {
 	if (c->done || c->strat < 0 || !c->op || !c->op->pool) return;
@@ -596,8 +606,8 @@ static void orch_packet(oprofile *op, const t_lua_desync_context *ctx)
 		}
 		else if (dis->tcp->th_flags & (TH_RST | TH_FIN))
 		{
-			/* the browser gave up before a complete answer */
-			if (!c->in_data || tls_incomplete(c)) conn_finish(c, false, c->in_data ? "cut" : "gave_up");
+			/* the browser closed before a complete answer : no verdict (see conn_drop) */
+			if (!c->in_data || tls_incomplete(c)) conn_drop(c);
 		}
 		else if (dis->len_payload)
 		{

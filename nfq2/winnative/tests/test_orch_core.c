@@ -150,6 +150,29 @@ static void test_stale_lock_goes_last(void)
 	orch_pool_destroy(p);
 }
 
+/* a lock that fails every third time goes, though failures never come three in a row (chatgpt.com 2026-12-17) */
+static void test_flaky_lock_goes(void)
+{
+	orch_pool *p = pool_new(10, 0);
+	int s = orch_strategy_find(p, "s2");
+	for (int i = 0; i < 3; i++) orch_report(p, "c.com", s, true, i);
+	CHECK(orch_host_lock(p, "c.com") == s);
+	int t = 10;
+	for (int r = 0; r < 4 && orch_host_lock(p, "c.com") == s; r++)
+	{
+		orch_report(p, "c.com", s, true, t++);
+		orch_report(p, "c.com", s, false, t++);
+		orch_report(p, "c.com", s, true, t++);
+	}
+	CHECK(orch_host_lock(p, "c.com") < 0);
+	/* a lock with a rare failure stays */
+	int u = orch_strategy_find(p, "s6");
+	for (int i = 0; i < 3; i++) orch_report(p, "d.com", u, true, 100 + i);
+	for (int i = 0; i < 30; i++) orch_report(p, "d.com", u, i % 10 != 5, 200 + i);
+	CHECK(orch_host_lock(p, "d.com") == u);
+	orch_pool_destroy(p);
+}
+
 /* a lock of the user survives failures and a DPI change, wins over a ban, and goes with an unlock */
 static void test_user_lock(void)
 {
@@ -337,6 +360,7 @@ int main(void)
 	test_user_lock();
 	test_failed_here_goes_last();
 	test_stale_lock_goes_last();
+	test_flaky_lock_goes();
 	test_exclude_pass();
 	test_decay();
 	test_dpi_change();

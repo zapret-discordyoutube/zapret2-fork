@@ -19,6 +19,8 @@ typedef struct excl {
 typedef struct host {
 	char name[ORCH_HOST_MAX];
 	int lock, lock_fails;
+	uint16_t lock_hist;   /* last outcomes of the lock, newest in bit 0 (1 = failure) */
+	uint8_t lock_n;       /* how many of them are counted (up to LOCK_WINDOW) */
 	int streak_idx, streak;
 	double t;             /* time of the counts */
 	int cap;              /* size of the arrays */
@@ -47,6 +49,18 @@ struct orch_pool {
 };
 
 /* prior success rate of a strategy nobody tried yet, by tier */
+/* a lock that fails often, even between successes, goes: LOCK_BAD failures of the last LOCK_WINDOW checks */
+#define LOCK_WINDOW 10
+#define LOCK_BAD 4
+
+static int popcount16(unsigned v) { int n = 0; for (; v; v &= v - 1) n++; return n; }
+
+static void lock_hist_push(host_t *h, bool failed)
+{
+	h->lock_hist = (uint16_t)(((h->lock_hist << 1) | (failed ? 1u : 0u)) & ((1u << LOCK_WINDOW) - 1));
+	if (h->lock_n < LOCK_WINDOW) h->lock_n++;
+}
+
 static const double tier_mean[ORCH_TIER_COUNT] = { 0.5, 0.45, 0.4, 0.15 };
 #define TIER_WEIGHT 2.0
 
@@ -346,14 +360,17 @@ void orch_report(orch_pool *p, const char *name, int idx, bool success, double n
 		if (h->streak_idx == idx) h->streak++; else { h->streak_idx = idx; h->streak = 1; }
 		emit(p, ORCH_EV_SUCCESS, h, idx, 0);
 		if (h->lock == idx)
+		{
 			h->lock_fails = 0;
+			lock_hist_push(h, false);
+		}
 		else if (h->lock < 0 && !h->banned[idx])
 		{
 			double tests = h->ok[idx] + h->fail[idx];
 			if (h->streak >= p->cfg.lock_successes ||
 			    (tests >= p->cfg.lock_tests - 0.001 && h->ok[idx] / tests >= p->cfg.lock_rate))
 			{
-				h->lock = idx; h->lock_fails = 0;
+				h->lock = idx; h->lock_fails = 0; h->lock_hist = 0; h->lock_n = 0;
 				emit(p, ORCH_EV_LOCK, h, idx, (int)(tests + 0.5));
 			}
 		}
@@ -367,10 +384,12 @@ void orch_report(orch_pool *p, const char *name, int idx, bool success, double n
 		if (h->lock == idx && !h->pinned)
 		{
 			h->lock_fails++;
-			if (h->lock_fails >= p->cfg.unlock_fails)
+			lock_hist_push(h, true);
+			bool flaky = h->lock_n >= LOCK_WINDOW && popcount16(h->lock_hist) >= LOCK_BAD;
+			if (h->lock_fails >= p->cfg.unlock_fails || flaky)
 			{
-				int n = h->lock_fails;
-				h->lock = -1; h->lock_fails = 0;
+				int n = flaky ? popcount16(h->lock_hist) : h->lock_fails;
+				h->lock = -1; h->lock_fails = 0; h->lock_hist = 0; h->lock_n = 0;
 				/* the successes that made the lock are stale now : keep at most as many as the
 				 * failures, so after a restart too it does not win over strategies not tried yet */
 				if (h->ok[idx] > h->fail[idx]) h->ok[idx] = h->fail[idx];
