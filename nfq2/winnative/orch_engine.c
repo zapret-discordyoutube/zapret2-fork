@@ -106,6 +106,7 @@ typedef struct oconn_s {
 	 * timed from it, not from the last client packet (keep-alive pings reset that one: rutracker.org
 	 * 2026-12-18 waited 11.2 s for a verdict instead of 4) */
 	int reqs;
+	uint64_t in_after_req;       /* server bytes after the browser's first request (TLS: after the handshake) */
 	bool spoke_last;             /* the server sent the last data: the next client data is a new request */
 	uint64_t t_wait_ms;
 	UT_hash_handle hh;
@@ -126,6 +127,16 @@ static time_t last_scan;
 static bool tls_incomplete(const oconn *c)
 {
 	return !c->tls_off && (c->rec_left || c->hdr_have);
+}
+
+/* a real answer came: TLS - at least ANSWER_MIN bytes after the browser's first request (a handshake alone is
+ * not an answer: meduza.io 2026-12-18 got "complete" on 4 KB of handshake while curl never sent a request,
+ * and preconnects the browser never used made rutracker.org look locked by 11 such "successes");
+ * plain HTTP - any answer */
+#define ANSWER_MIN 1024
+static bool answered(const oconn *c)
+{
+	return c->tls_off || c->in_after_req >= ANSWER_MIN;
 }
 static void tls_feed(oconn *c, uint32_t seq, const uint8_t *p, size_t len)
 {
@@ -675,7 +686,10 @@ static void purge(time_t now)
 				 * QUIET_S: the stream froze (the TSPU volume block can stop right after a whole record;
 				 * store.steampowered.com 2026-12-17 showed "complete" at 7-17 KB while the page never loaded) */
 				else if (c->t_wait_ms && ms - c->t_wait_ms >= QUIET_MS) conn_finish(c, false, "stalled");
-				else if (!c->t_wait_ms) conn_finish(c, true, "complete");
+				else if (!c->t_wait_ms && answered(c)) conn_finish(c, true, "complete");
+				/* only the handshake went both ways (a preconnect the browser never used, a client that gave
+				 * up on its own): it proves nothing about the strategy */
+				else if (!c->t_wait_ms) conn_drop(c);
 			}
 		}
 	}
@@ -789,6 +803,7 @@ static void orch_packet(oprofile *op, const t_lua_desync_context *ctx)
 				if (!c->t_16k_ms && c->in_bytes >= THROTTLE_HEAD) c->t_16k_ms = ms;
 				c->t_wait_ms = 0;
 				c->spoke_last = true;
+				if (c->reqs) c->in_after_req += dis->len_payload;
 				tls_feed(c, ntohl(dis->tcp->th_seq), dis->data_payload, dis->len_payload);
 				/* TLS alert record as the first answer : the server or the DPI refused the hello */
 				if (c->in_data == 1 && dis->data_payload[0] == 0x15 && dis->len_payload >= 7)
@@ -803,7 +818,10 @@ static void orch_packet(oprofile *op, const t_lua_desync_context *ctx)
 			}
 			/* the server closed after a complete answer */
 			if ((dis->tcp->th_flags & TH_FIN) && c->in_data && !tls_incomplete(c))
-				conn_finish(c, true, "closed");
+			{
+				if (answered(c)) conn_finish(c, true, "closed");
+				else conn_drop(c); /* closed right after the handshake: nothing was asked, nothing proven */
+			}
 		}
 		else if (dis->tcp->th_flags & (TH_RST | TH_FIN))
 		{
