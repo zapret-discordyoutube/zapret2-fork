@@ -395,6 +395,13 @@ static void test_cut_is_a_proof(void)
 	CHECK(orch_host_lock(p, "cf.com") < 0);
 	for (int i = 0; i < 3; i++) orch_report_proof(p, "cf.com", 2, true, ORCH_PROOF_BIG, 30 + i);
 	CHECK(orch_host_lock(p, "cf.com") == 2);
+	/* a watched connection carried a big answer later: noted as big, without a second success */
+	double ok_before = 0, fail_before = 0;
+	orch_host_stat(p, "late.net", 1, 50, &ok_before, &fail_before);
+	orch_note_big(p, "late.net", 1);
+	double ok_after = 0, fail_after = 0;
+	orch_host_stat(p, "late.net", 1, 50, &ok_after, &fail_after);
+	CHECK(ok_after == ok_before);
 	/* a plain failure (not a cut) still needs several in a row to unlock */
 	orch_report(p, "cf.com", 2, false, 40);
 	CHECK(orch_host_lock(p, "cf.com") == 2);

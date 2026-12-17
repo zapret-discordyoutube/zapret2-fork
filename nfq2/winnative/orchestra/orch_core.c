@@ -688,3 +688,12 @@ bool orch_host_is_off(orch_pool *p, const char *host, double now)
 	host_t *h = p ? host_get(p, host, false) : NULL;
 	return h && p->off >= 0 && h->off_until > now;
 }
+
+void orch_note_big(orch_pool *p, const char *host, int idx)
+{
+	if (!p || idx < 0 || idx >= p->n) return;
+	host_t *h = host_get(p, host, true);
+	if (!h || !host_grow(h, p->n)) return;
+	if (!h->big[idx]) p->s[idx].gbig += 1;
+	h->big[idx] = 1;
+}

@@ -80,6 +80,8 @@ void orch_report(orch_pool *p, const char *host, int idx, bool success, double n
  * BIG - the answer went past the cut, CUT - the stream was cut by volume */
 enum { ORCH_PROOF_NONE = 0, ORCH_PROOF_BIG = 1, ORCH_PROOF_CUT = 2 };
 void orch_report_proof(orch_pool *p, const char *host, int idx, bool success, int proof, double now);
+/* a connection judged on a small answer carried a big one later: the strategy passes the cut here */
+void orch_note_big(orch_pool *p, const char *host, int idx);
 
 /* state, for the store and the gui */
 int orch_host_lock(orch_pool *p, const char *host);  /* -1 : not locked */

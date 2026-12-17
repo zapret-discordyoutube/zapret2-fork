@@ -100,6 +100,7 @@ typedef struct oconn_s {
 	uint32_t rec_left;           /* bytes still missing in the current record */
 	uint8_t hdr[5], hdr_have;
 	bool quic;                   /* began with a QUIC Initial : success only when the handshake ends */
+	bool watch;                  /* judged a success on a small answer : still watched until it passes the cut */
 	UT_hash_handle hh;
 } oconn;
 
@@ -543,8 +544,64 @@ static void conn_finish(oconn *c, bool success, const char *why)
 	         (!strcmp(why, "cut") || !strcmp(why, "throttled") || !strcmp(why, "stalled")))
 		proof = ORCH_PROOF_CUT;
 	orch_report_proof(c->op->pool, c->host, c->strat, success, proof, now_wall());
+	/* a small answer passes under the volume cut whatever the strategy, and the browser goes on using the
+	 * connection (HTTP/2 keeps one connection for the whole page): keep watching it until it carries an
+	 * answer past the cut, or freezes in the cut zone (discord.com 2026-12-18: 509 requests waiting,
+	 * 15.5 KB transferred on one connection judged "complete" after its first 3 KB) */
+	c->watch = success && proof == ORCH_PROOF_NONE && !c->quic && !c->tls_off && c->ip[0];
 	report_why = NULL;
 	report_conn = NULL;
+}
+
+/* a connection judged a success on a small answer froze later in the volume cut zone: the success was
+ * an illusion, the strategy does not carry this site past the cut (a late failure with the cut proof) */
+static void conn_late_fail(oconn *c, const char *why)
+{
+	c->watch = false;
+	if (c->strat < 0 || !c->op || !c->op->pool) return;
+	report_why = why;
+	report_in = c->in_bytes;
+	report_conn = c;
+	orch_report_proof(c->op->pool, c->host, c->strat, false, ORCH_PROOF_CUT, now_wall());
+	report_why = NULL;
+	report_conn = NULL;
+}
+
+/* the cut zone of the TSPU volume block: it lets ~16 KB of an answer through */
+static bool in_cut_zone(const oconn *c)
+{
+	return c->in_bytes >= THROTTLE_HEAD * 3 / 4 && c->in_bytes <= THROTTLE_HEAD + 8192;
+}
+
+/* a packet of a watched connection (judged, still observed) */
+static void watch_packet(oconn *c, const struct dissect *dis, bool in)
+{
+	if (!dis->tcp) { c->watch = false; return; }
+	if (dis->tcp->th_flags & (TH_RST | TH_FIN)) { c->watch = false; return; }
+	if (!dis->len_payload) return;
+	uint64_t ms = now_ms();
+	if (in)
+	{
+		c->in_bytes += dis->len_payload;
+		c->t_last_in_ms = ms;
+		tls_feed(c, ntohl(dis->tcp->th_seq), dis->data_payload, dis->len_payload);
+		/* it carried the page past the cut: the strategy passes the volume block here */
+		if (c->in_bytes >= THROTTLE_HEAD + 4096)
+		{
+			c->watch = false;
+			orch_note_big(c->op->pool, c->host, c->strat);
+		}
+	}
+	else
+	{
+		uint32_t end = ntohl(dis->tcp->th_seq) + (uint32_t)dis->len_payload;
+		if (!(c->out_end_set && (int32_t)(end - c->out_end) <= 0))
+		{
+			c->out_end = end;
+			c->out_end_set = true;
+			c->t_last_out_ms = ms;
+		}
+	}
 }
 
 static void purge(time_t now)
@@ -561,8 +618,19 @@ static void purge(time_t now)
 		/* decisions that need time : once a second over the open connections */
 		HASH_ITER(hh, conns, c, tmp)
 		{
-			if (c->done || c->strat < 0 || !c->op) continue;
+			if (c->strat < 0 || !c->op) continue;
 			uint64_t ms = now_ms();
+			if (c->done)
+			{
+				if (!c->watch || !c->t_last_in_ms || ms - c->t_last_in_ms < QUIET_MS) continue;
+				/* the answer stopped inside a TLS record, or the browser asked and got nothing, with the
+				 * total in the cut zone: frozen by volume after the "success" */
+				if (in_cut_zone(c) && tls_incomplete(c)) conn_late_fail(c, "cut_late");
+				else if (in_cut_zone(c) && c->t_last_out_ms > c->t_last_in_ms + 50 && ms - c->t_last_out_ms >= QUIET_MS)
+					conn_late_fail(c, "stalled_late");
+				else if (ms - c->t_last_in_ms >= 60000) c->watch = false; /* an idle keep-alive: nothing to judge */
+				continue;
+			}
 			if (!c->in_data)
 			{
 				/* the request went out and nothing came back : dropped on the way */
@@ -679,6 +747,7 @@ static void orch_packet(oprofile *op, const t_lua_desync_context *ctx)
 			if (c->strat >= 0 && c->strat == orch_pool_off(op->pool)) c->done = true;
 		}
 	}
+	if (c->done && c->watch && c->strat >= 0) { watch_packet(c, dis, in); purge(time(NULL)); return; }
 	if (c->done || c->strat < 0) { purge(time(NULL)); return; }
 
 	if (dis->tcp)
