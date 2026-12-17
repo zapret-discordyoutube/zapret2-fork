@@ -24,6 +24,7 @@ typedef struct host {
 	int cap;              /* size of the arrays */
 	float *ok, *fail;
 	uint8_t *banned;
+	bool pinned;         /* lock set by the user : never dropped by failures or a DPI change */
 	bool dirty;
 	UT_hash_handle hh;
 } host_t;
@@ -309,7 +310,7 @@ static void dpi_change_check(orch_pool *p, host_t *h, double now)
 	for (i = 0; i < p->nrecent; i++)
 	{
 		host_t *x = p->recent[i].h;
-		if (x->lock >= 0)
+		if (x->lock >= 0 && !x->pinned)
 		{
 			x->lock = -1; x->lock_fails = 0; x->dirty = true;
 			dropped++;
@@ -351,7 +352,7 @@ void orch_report(orch_pool *p, const char *name, int idx, bool success, double n
 		h->fail[idx] += 1; p->gfail[idx] += 1;
 		if (h->streak_idx == idx) { h->streak_idx = -1; h->streak = 0; }
 		emit(p, ORCH_EV_FAIL, h, idx, 0);
-		if (h->lock == idx)
+		if (h->lock == idx && !h->pinned)
 		{
 			h->lock_fails++;
 			if (h->lock_fails >= p->cfg.unlock_fails)
@@ -411,7 +412,7 @@ bool orch_host_unlock(orch_pool *p, const char *name)
 	host_t *h = host_get(p, name, false);
 	if (!h || h->lock < 0) return false;
 	int idx = h->lock;
-	h->lock = -1; h->lock_fails = 0; h->dirty = true;
+	h->lock = -1; h->lock_fails = 0; h->pinned = false; h->dirty = true;
 	emit(p, ORCH_EV_UNLOCK, h, idx, 0);
 	return true;
 }
@@ -447,6 +448,25 @@ bool orch_load_lock(orch_pool *p, const char *name, int idx)
 	h->lock = idx; h->lock_fails = 0;
 	return true;
 }
+
+bool orch_load_user_lock(orch_pool *p, const char *name, int idx)
+{
+	if (idx < 0 || idx >= p->n) return false;
+	host_t *h = host_get(p, name, true);
+	if (!h || !host_grow(h, p->n)) return false;
+	/* the user asked for exactly this strategy : it wins over a ban */
+	h->banned[idx] = 0;
+	h->lock = idx; h->lock_fails = 0; h->pinned = true;
+	return true;
+}
+
+bool orch_host_pinned(orch_pool *p, const char *name)
+{
+	host_t *h = host_get(p, name, false);
+	return h && h->pinned && h->lock >= 0;
+}
+
+orch_config *orch_pool_config(orch_pool *p) { return &p->cfg; }
 
 void orch_load_pool_stat(orch_pool *p, int idx, double ok, double fail, double t)
 {

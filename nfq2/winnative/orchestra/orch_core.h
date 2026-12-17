@@ -89,6 +89,11 @@ bool orch_host_ban(orch_pool *p, const char *host, int idx); /* never choose idx
 /* loading saved knowledge. counts are given as of time t */
 bool orch_load_host_stat(orch_pool *p, const char *host, int idx, double ok, double fail, double t);
 bool orch_load_lock(orch_pool *p, const char *host, int idx);
+/* a lock the user set : kept whatever happens, until the user removes it */
+bool orch_load_user_lock(orch_pool *p, const char *host, int idx);
+bool orch_host_pinned(orch_pool *p, const char *host);
+/* settings of the pool, changed before the first packet */
+orch_config *orch_pool_config(orch_pool *p);
 void orch_load_pool_stat(orch_pool *p, int idx, double ok, double fail, double t);
 
 /* iteration for the store : hosts touched since the last call (dirty) */

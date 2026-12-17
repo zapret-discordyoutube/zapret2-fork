@@ -112,6 +112,43 @@ static void test_lock_unlock(void)
 	orch_pool_destroy(p);
 }
 
+/* a lock of the user survives failures and a DPI change, wins over a ban, and goes with an unlock */
+static void test_user_lock(void)
+{
+	orch_pool *p = pool_new(30, 0);
+	int s = orch_strategy_find(p, "s5");
+	CHECK(orch_host_ban(p, "u.com", s));
+	CHECK(orch_load_user_lock(p, "u.com", s));
+	CHECK(orch_host_pinned(p, "u.com"));
+	CHECK(orch_choose(p, "u.com", 1) == s);
+	for (int i = 0; i < 10; i++) orch_report(p, "u.com", s, false, 2 + i);
+	CHECK(orch_host_lock(p, "u.com") == s);
+	CHECK(ev_count[ORCH_EV_UNLOCK] == 0);
+	/* many learned locks fail at once : they go, the user lock stays */
+	for (int h = 0; h < 6; h++)
+	{
+		char name[32]; snprintf(name, sizeof(name), "d%d.com", h);
+		for (int i = 0; i < 3; i++) orch_report(p, name, s, true, 20 + i);
+	}
+	for (int h = 0; h < 6; h++)
+	{
+		char name[32]; snprintf(name, sizeof(name), "d%d.com", h);
+		orch_report(p, name, s, false, 30);
+		orch_report(p, "u.com", s, false, 30);
+	}
+	CHECK(ev_count[ORCH_EV_DPI_CHANGED] >= 1);
+	CHECK(orch_host_lock(p, "u.com") == s);
+	CHECK(orch_host_unlock(p, "u.com"));
+	CHECK(!orch_host_pinned(p, "u.com"));
+	/* settings of the pool */
+	orch_pool_config(p)->unlock_fails = 1;
+	for (int i = 0; i < 3; i++) orch_report(p, "one.com", s, true, 40 + i);
+	CHECK(orch_host_lock(p, "one.com") == s);
+	orch_report(p, "one.com", s, false, 44);
+	CHECK(orch_host_lock(p, "one.com") == -1);
+	orch_pool_destroy(p);
+}
+
 /* lock by rate: 3 ok of 5 is not a streak but passes lock_tests/lock_rate */
 static void test_lock_by_rate(void)
 {
@@ -259,6 +296,7 @@ int main(void)
 	test_machine_knowledge();
 	test_lock_unlock();
 	test_lock_by_rate();
+	test_user_lock();
 	test_exclude_pass();
 	test_decay();
 	test_dpi_change();

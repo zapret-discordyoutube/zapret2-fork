@@ -62,9 +62,17 @@ int main(void)
 	CHECK(count(path, "SELECT CAST(ROUND(ok) AS INTEGER) FROM strategy_stat WHERE id='split2'") == 4);
 
 	/* run 2 : a new process loads what run 1 learned */
+	/* the program writes a lock of the user while the engine is stopped */
+	{
+		sqlite3 *d;
+		CHECK(sqlite3_open(path, &d) == SQLITE_OK);
+		CHECK(sqlite3_exec(d, "INSERT INTO user_lock VALUES('tls','ntc.party','fake2')", NULL, NULL, NULL) == SQLITE_OK);
+		sqlite3_close(d);
+	}
 	CHECK(orch_store_open(path, 2000));
 	p = mk();
 	CHECK(orch_store_load(p));
+	CHECK(orch_host_lock(p, "ntc.party") == orch_strategy_find(p, "fake2") && orch_host_pinned(p, "ntc.party"));
 	CHECK(orch_host_lock(p, "rutracker.org") == s);
 	CHECK(orch_choose(p, "rutracker.org", 2001) == s);
 	/* the machine level remembers split2 : a new site starts from it although it is experimental */

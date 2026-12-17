@@ -45,6 +45,7 @@ static const char *schema =
 	"CREATE TABLE IF NOT EXISTS host_stat(pool TEXT, host TEXT, id TEXT, ok REAL, fail REAL, t REAL, PRIMARY KEY(pool, host, id));"
 	"CREATE TABLE IF NOT EXISTS host_lock(pool TEXT, host TEXT, id TEXT, t REAL, PRIMARY KEY(pool, host));"
 	"CREATE TABLE IF NOT EXISTS user_block(pool TEXT, host TEXT, id TEXT, PRIMARY KEY(pool, host, id));"
+	"CREATE TABLE IF NOT EXISTS user_lock(pool TEXT, host TEXT, id TEXT, PRIMARY KEY(pool, host));"
 	"CREATE TABLE IF NOT EXISTS run(id INTEGER PRIMARY KEY, started REAL, ended REAL, chooses INTEGER, successes INTEGER,"
 	" fails INTEGER, locks INTEGER, unlocks INTEGER, dpi_changes INTEGER);"
 	"INSERT OR IGNORE INTO meta VALUES('schema_version', '1');";
@@ -258,6 +259,14 @@ bool orch_store_load(orch_pool *p)
 		sqlite3_bind_text(st, 1, key, -1, SQLITE_STATIC);
 		while (sqlite3_step(st) == SQLITE_ROW)
 			orch_load_lock(p, (const char*)sqlite3_column_text(st, 0), orch_strategy_find(p, (const char*)sqlite3_column_text(st, 1)));
+		sqlite3_finalize(st);
+	}
+	/* locks of the user, written by the program while the engine is stopped. they win over learned locks and bans */
+	if (sqlite3_prepare_v2(db, "SELECT host, id FROM user_lock WHERE pool=?1", -1, &st, NULL) == SQLITE_OK)
+	{
+		sqlite3_bind_text(st, 1, key, -1, SQLITE_STATIC);
+		while (sqlite3_step(st) == SQLITE_ROW)
+			orch_load_user_lock(p, (const char*)sqlite3_column_text(st, 0), orch_strategy_find(p, (const char*)sqlite3_column_text(st, 1)));
 		sqlite3_finalize(st);
 	}
 	pthread_mutex_unlock(&dbm);

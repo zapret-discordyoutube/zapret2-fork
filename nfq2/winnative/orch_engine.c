@@ -14,7 +14,8 @@
  * picked for the connection. Instances of other strategies are never called, the choice costs no Lua at all.
  * No upstream file is changed.
  *
- * orchestra args : key (pool name, default tls), events (file or pipe for JSON lines), nld (2),
+ * orchestra args : key (pool name, default tls), events (file or pipe for JSON lines), db (SQLite file), nld (2),
+ *   lock_successes (3 successes in a row lock a site), unlock_fails (3 fails in a row of a learned lock unlock it),
  *   success_bytes (0x800 tcp), tcp_out (6 outgoing data packets with no answer = silent drop),
  *   retrans (2 retransmissions of the request = drop), udp_out (4), udp_in (1), skip_pass (file of domains
  *   where the 'pass' strategy is never chosen).
@@ -290,6 +291,13 @@ static oprofile *profile_get(const struct desync_profile *dp)
 			op->retrans = arg_int(f, "retrans", 2);
 			op->udp_out = arg_int(f, "udp_out", 4);
 			op->udp_in = arg_int(f, "udp_in", 1);
+			if (op->pool)
+			{
+				/* lock rules of the pool, from the program settings */
+				orch_config *pc = orch_pool_config(op->pool);
+				pc->lock_successes = arg_int(f, "lock_successes", pc->lock_successes);
+				pc->unlock_fails = arg_int(f, "unlock_fails", pc->unlock_fails);
+			}
 			const char *ev = arg_get(f, "events");
 			if (!events_started) events_started = orch_events_start(ev);
 			if (!op->pool) { DLOG_ERR("orchestra: too many pools\n"); op->orch_n = 0; return op; }
