@@ -128,6 +128,10 @@ static bool events_started;
 
 static double now_wall(void) { return (double)time(NULL); }
 
+/* why the last outcome was decided : goes into the event, the program shows it in its log */
+static const char *report_why;
+static uint64_t report_in;
+
 static const char *arg_get(const struct func_list *f, const char *name)
 {
 	const struct str2_list *a;
@@ -233,8 +237,11 @@ static void on_event(void *ud, const orch_event *ev)
 	(void)ud;
 	json_str(host, sizeof(host), ev->host ? ev->host : "");
 	json_str(strat, sizeof(strat), ev->strategy ? ev->strategy : "");
-	snprintf(line, sizeof(line), "{\"t\":%.0f,\"ev\":\"%s\",\"pool\":\"%s\",\"host\":\"%s\",\"strategy\":\"%s\",\"ok\":%.2f,\"fail\":%.2f,\"n\":%d}",
+	int len = snprintf(line, sizeof(line), "{\"t\":%.0f,\"ev\":\"%s\",\"pool\":\"%s\",\"host\":\"%s\",\"strategy\":\"%s\",\"ok\":%.2f,\"fail\":%.2f,\"n\":%d",
 		now_wall(), names[ev->kind], ev->pool, host, strat, ev->ok, ev->fail, ev->n);
+	if (report_why && (ev->kind == ORCH_EV_SUCCESS || ev->kind == ORCH_EV_FAIL) && len > 0 && (size_t)len < sizeof(line))
+		len += snprintf(line + len, sizeof(line) - len, ",\"why\":\"%s\",\"in\":%llu", report_why, (unsigned long long)report_in);
+	if (len > 0 && (size_t)len < sizeof(line) - 1) { line[len] = '}'; line[len + 1] = 0; }
 	if (ev->kind != ORCH_EV_CHOOSE) DLOG("orchestra: %s\n", line);
 	orch_events_put(line);
 	switch (ev->kind)
@@ -447,11 +454,14 @@ static bool remote_is_local(const struct dissect *dis)
 	return false;
 }
 
-static void conn_finish(oconn *c, bool success)
+static void conn_finish(oconn *c, bool success, const char *why)
 {
 	if (c->done || c->strat < 0 || !c->op || !c->op->pool) return;
 	c->done = true;
+	report_why = why;
+	report_in = c->in_bytes;
 	orch_report(c->op->pool, c->host, c->strat, success, now_wall());
+	report_why = NULL;
 }
 
 static void purge(time_t now)
@@ -472,13 +482,13 @@ static void purge(time_t now)
 			if (!c->in_data)
 			{
 				/* the request went out and nothing came back : dropped on the way */
-				if (c->out_data && c->first_out && now - c->first_out >= QUIET_S) conn_finish(c, false);
+				if (c->out_data && c->first_out && now - c->first_out >= QUIET_S) conn_finish(c, false, "silent");
 			}
 			else if (c->last_in && now - c->last_in >= QUIET_S)
 			{
 				/* the answer stopped. inside a TLS record : the stream was cut (the 16 KB block);
 				 * on a record boundary : the server said what it had to say */
-				if (!c->tls_off) conn_finish(c, !tls_incomplete(c));
+				if (!c->tls_off) conn_finish(c, !tls_incomplete(c), tls_incomplete(c) ? "cut" : "complete");
 			}
 		}
 	}
@@ -488,7 +498,7 @@ static void purge(time_t now)
 		if (now - c->seen > 300)
 		{
 			/* data went out and nothing came back : the request was silently dropped */
-			if (!c->done && c->out_data && !c->in_data) conn_finish(c, false);
+			if (!c->done && c->out_data && !c->in_data) conn_finish(c, false, "silent");
 			HASH_DEL(conns, c);
 			free(c);
 		}
@@ -564,7 +574,7 @@ static void orch_packet(oprofile *op, const t_lua_desync_context *ctx)
 		{
 			if (dis->tcp->th_flags & TH_RST)
 			{
-				conn_finish(c, false);
+				conn_finish(c, false, "rst");
 				return;
 			}
 			if (dis->len_payload)
@@ -575,19 +585,19 @@ static void orch_packet(oprofile *op, const t_lua_desync_context *ctx)
 				tls_feed(c, ntohl(dis->tcp->th_seq), dis->data_payload, dis->len_payload);
 				/* TLS alert record as the first answer : the server or the DPI refused the hello */
 				if (c->in_data == 1 && dis->data_payload[0] == 0x15 && dis->len_payload >= 7)
-					conn_finish(c, false);
+					conn_finish(c, false, "alert");
 				/* much more than a DPI lets through before it cuts the stream */
 				else if (c->in_bytes >= (uint64_t)op->success_bytes)
-					conn_finish(c, true);
+					conn_finish(c, true, "big");
 			}
 			/* the server closed after a complete answer */
 			if ((dis->tcp->th_flags & TH_FIN) && c->in_data && !tls_incomplete(c))
-				conn_finish(c, true);
+				conn_finish(c, true, "closed");
 		}
 		else if (dis->tcp->th_flags & (TH_RST | TH_FIN))
 		{
 			/* the browser gave up before a complete answer */
-			if (!c->in_data || tls_incomplete(c)) conn_finish(c, false);
+			if (!c->in_data || tls_incomplete(c)) conn_finish(c, false, c->in_data ? "cut" : "gave_up");
 		}
 		else if (dis->len_payload)
 		{
@@ -602,14 +612,14 @@ static void orch_packet(oprofile *op, const t_lua_desync_context *ctx)
 				if (!c->first_out) c->first_out = time(NULL);
 			}
 			if (!c->in_data && (c->retrans >= op->retrans || c->out_data >= op->tcp_out))
-				conn_finish(c, false);
+				conn_finish(c, false, c->retrans >= op->retrans ? "retrans" : "no_answer");
 		}
 	}
 	else
 	{
 		if (in) c->in_data++; else c->out_data++;
-		if (c->in_data >= op->udp_in) conn_finish(c, true);
-		else if (c->out_data >= op->udp_out) conn_finish(c, false);
+		if (c->in_data >= op->udp_in) conn_finish(c, true, "udp_answer");
+		else if (c->out_data >= op->udp_out) conn_finish(c, false, "udp_no_answer");
 	}
 	purge(time(NULL));
 }
