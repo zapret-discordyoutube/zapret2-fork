@@ -99,4 +99,5 @@ void orch_load_pool_stat(orch_pool *p, int idx, double ok, double fail, double t
 /* iteration for the store : hosts touched since the last call (dirty) */
 typedef void (*orch_host_visitor)(void *ud, const char *host, int lock, const float *ok, const float *fail, int n, double t, const uint8_t *banned);
 void orch_visit_dirty(orch_pool *p, orch_host_visitor v, void *ud);
+bool orch_pool_take_changed(orch_pool *p);
 void orch_clear_dirty(orch_pool *p);

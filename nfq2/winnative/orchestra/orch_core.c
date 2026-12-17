@@ -54,6 +54,7 @@ struct orch_pool {
 	void *ud;
 	struct { double t; host_t *h; } recent[RECENT_MAX];
 	int nrecent;
+	bool changed;         /* something to save since the last snapshot */
 };
 
 /* prior success rate of a strategy nobody tried yet, by tier */
@@ -388,7 +389,7 @@ static void dpi_change_check(orch_pool *p, host_t *h, double now)
 		host_t *x = p->recent[i].h;
 		if (x->lock >= 0 && !x->pinned)
 		{
-			x->lock = -1; x->lock_fails = 0; x->dirty = true;
+			x->lock = -1; x->lock_fails = 0; x->dirty = true; p->changed = true;
 			dropped++;
 		}
 	}
@@ -405,6 +406,7 @@ void orch_report(orch_pool *p, const char *name, int idx, bool success, double n
 	host_decay(p, h, now);
 	pool_decay(p, now);
 	h->dirty = true;
+	p->changed = true;
 	fly_done(h, idx);
 	if (success)
 	{
@@ -499,7 +501,7 @@ bool orch_host_unlock(orch_pool *p, const char *name)
 	host_t *h = host_get(p, name, false);
 	if (!h || h->lock < 0) return false;
 	int idx = h->lock;
-	h->lock = -1; h->lock_fails = 0; h->pinned = false; h->dirty = true;
+	h->lock = -1; h->lock_fails = 0; h->pinned = false; h->dirty = true; p->changed = true;
 	emit(p, ORCH_EV_UNLOCK, h, idx, 0);
 	return true;
 }
@@ -509,7 +511,7 @@ bool orch_host_ban(orch_pool *p, const char *name, int idx)
 	if (idx < 0 || idx >= p->n) return false;
 	host_t *h = host_get(p, name, true);
 	if (!h || !host_grow(h, p->n)) return false;
-	h->banned[idx] = 1; h->dirty = true;
+	h->banned[idx] = 1; h->dirty = true; p->changed = true;
 	if (h->lock == idx) orch_host_unlock(p, name);
 	return true;
 }
@@ -568,6 +570,14 @@ void orch_clear_dirty(orch_pool *p)
 {
 	host_t *h, *tmp;
 	HASH_ITER(hh, p->hosts, h, tmp) h->dirty = false;
+}
+
+/* true once after anything changed : the snapshot skips a pool with nothing new (an idle pool wrote every 10 s) */
+bool orch_pool_take_changed(orch_pool *p)
+{
+	bool c = p->changed;
+	p->changed = false;
+	return c;
 }
 
 void orch_visit_dirty(orch_pool *p, orch_host_visitor v, void *ud)

@@ -4,8 +4,11 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 
-#define RING_LINES 4096
+/* lines are written in batches every FLUSH_MS, so a short ring is enough (was 4096 x 512 B = 2 MB) */
+#define RING_LINES 1024
+#define FLUSH_MS 250
 #define LINE_MAX_LEN 512
 
 static char ring[RING_LINES][LINE_MAX_LEN];
@@ -27,21 +30,21 @@ static void *writer_main(void *arg)
 	{
 		while (head == tail && !stopping) pthread_cond_wait(&cond, &mtx);
 		if (head == tail && stopping) break;
-		memcpy(line, ring[tail % RING_LINES], LINE_MAX_LEN);
-		tail++;
-		pthread_mutex_unlock(&mtx);
-		/* IO outside the lock. a pipe that is not opened yet or broken is retried on the next line */
-		if (!out && *out_path) out = fopen(out_path, "ab");
-		if (out)
+		/* everything waiting goes out in one batch with one flush (was a flush per line) */
+		if (!out && *out_path) { pthread_mutex_unlock(&mtx); out = fopen(out_path, "ab"); pthread_mutex_lock(&mtx); }
+		bool failed = false;
+		while (head != tail)
 		{
-			if (fputs(line, out) < 0 || fputc('\n', out) < 0 || fflush(out))
-			{
-				fclose(out);
-				out = NULL;
-			}
-			else
-				written++;
+			memcpy(line, ring[tail % RING_LINES], LINE_MAX_LEN);
+			tail++;
+			pthread_mutex_unlock(&mtx);
+			if (out && !failed && (fputs(line, out) < 0 || fputc('\n', out) < 0)) failed = true;
+			else if (out && !failed) written++;
+			pthread_mutex_lock(&mtx);
 		}
+		pthread_mutex_unlock(&mtx);
+		if (out && (failed || fflush(out))) { fclose(out); out = NULL; } /* reopened on the next batch */
+		if (!stopping) usleep(FLUSH_MS * 1000);
 		pthread_mutex_lock(&mtx);
 	}
 	pthread_mutex_unlock(&mtx);

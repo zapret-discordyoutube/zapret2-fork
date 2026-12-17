@@ -279,7 +279,8 @@ static void on_event(void *ud, const orch_event *ev)
 	}
 	if (len > 0 && (size_t)len < sizeof(line) - 1) { line[len] = '}'; line[len + 1] = 0; }
 	if (ev->kind != ORCH_EV_CHOOSE) DLOG("orchestra: %s\n", line);
-	orch_events_put(line);
+	/* a choice per connection is not shown anywhere : counted, not written (a third of all lines) */
+	if (ev->kind != ORCH_EV_CHOOSE) orch_events_put(line);
 	switch (ev->kind)
 	{
 		case ORCH_EV_CHOOSE: counters.chooses++; break;

@@ -93,7 +93,9 @@ static void write_batch(batch *b)
 	}
 	sqlite3_prepare_v2(db, "INSERT OR REPLACE INTO strategy_stat VALUES(?1, ?2, ?3, ?4, ?5)", -1, &ss, NULL);
 	sqlite3_prepare_v2(db, "INSERT OR REPLACE INTO host_stat VALUES(?1, ?2, ?3, ?4, ?5, ?6)", -1, &hs, NULL);
-	sqlite3_prepare_v2(db, "DELETE FROM host_stat WHERE pool=?1 AND host=?2 AND id=?3", -1, &hd, NULL);
+	/* a host's rows : cleared once, then only the strategies tried there are written
+	 * (before : one statement for every strategy of the pool, ~50, per changed host) */
+	sqlite3_prepare_v2(db, "DELETE FROM host_stat WHERE pool=?1 AND host=?2", -1, &hd, NULL);
 	sqlite3_prepare_v2(db, "INSERT OR REPLACE INTO host_lock VALUES(?1, ?2, ?3, ?4)", -1, &ls, NULL);
 	sqlite3_prepare_v2(db, "DELETE FROM host_lock WHERE pool=?1 AND host=?2", -1, &ld, NULL);
 	sqlite3_prepare_v2(db, "INSERT OR IGNORE INTO user_block VALUES(?1, ?2, ?3)", -1, &bs, NULL);
@@ -110,21 +112,24 @@ static void write_batch(batch *b)
 	for (int h = 0; h < b->nhosts; h++)
 	{
 		hrec *r = &b->hosts[h];
+		if (hd)
+		{
+			sqlite3_bind_text(hd, 1, b->pool, -1, SQLITE_STATIC);
+			sqlite3_bind_text(hd, 2, r->host, -1, SQLITE_STATIC);
+			sqlite3_step(hd); sqlite3_reset(hd);
+		}
 		for (int i = 0; i < r->n && i < b->nstrat; i++)
 		{
-			bool keep = r->ok[i] >= 1e-3 || r->fail[i] >= 1e-3;
-			sqlite3_stmt *st = keep ? hs : hd;
-			if (!st) continue;
-			sqlite3_bind_text(st, 1, b->pool, -1, SQLITE_STATIC);
-			sqlite3_bind_text(st, 2, r->host, -1, SQLITE_STATIC);
-			sqlite3_bind_text(st, 3, b->ids[i], -1, SQLITE_STATIC);
-			if (keep)
+			if (hs && (r->ok[i] >= 1e-3 || r->fail[i] >= 1e-3))
 			{
-				sqlite3_bind_double(st, 4, r->ok[i]);
-				sqlite3_bind_double(st, 5, r->fail[i]);
-				sqlite3_bind_double(st, 6, r->t);
+				sqlite3_bind_text(hs, 1, b->pool, -1, SQLITE_STATIC);
+				sqlite3_bind_text(hs, 2, r->host, -1, SQLITE_STATIC);
+				sqlite3_bind_text(hs, 3, b->ids[i], -1, SQLITE_STATIC);
+				sqlite3_bind_double(hs, 4, r->ok[i]);
+				sqlite3_bind_double(hs, 5, r->fail[i]);
+				sqlite3_bind_double(hs, 6, r->t);
+				sqlite3_step(hs); sqlite3_reset(hs);
 			}
-			sqlite3_step(st); sqlite3_reset(st);
 			if (r->banned[i] && bs)
 			{
 				sqlite3_bind_text(bs, 1, b->pool, -1, SQLITE_STATIC);
@@ -301,6 +306,7 @@ static void snap_host(void *ud, const char *host, int lock, const float *ok, con
 void orch_store_snapshot(orch_pool *p, double now)
 {
 	if (!db || !running) return;
+	if (!orch_pool_take_changed(p)) return; /* nothing new since the last snapshot : no write at all */
 	int n = orch_strategy_count(p);
 	batch *b = calloc(1, sizeof(*b));
 	if (!b) return;
