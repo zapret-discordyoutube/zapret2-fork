@@ -502,7 +502,8 @@ void orch_report_proof(orch_pool *p, const char *name, int idx, bool success, in
 			bool flaky = h->lock_n >= LOCK_WINDOW && popcount16(h->lock_hist) >= LOCK_BAD;
 			if (h->lock_fails >= p->cfg.unlock_fails || flaky)
 			{
-				int n = flaky ? popcount16(h->lock_hist) : h->lock_fails;
+				/* n of the event: failures in a row, or -1 when one cut by volume was the proof */
+				int n = proof == ORCH_PROOF_CUT ? -1 : flaky ? popcount16(h->lock_hist) : h->lock_fails;
 				h->lock = -1; h->lock_fails = 0; h->lock_hist = 0; h->lock_n = 0;
 				/* the successes that made the lock are stale now : keep at most as many as the
 				 * failures, so after a restart too it does not win over strategies not tried yet */

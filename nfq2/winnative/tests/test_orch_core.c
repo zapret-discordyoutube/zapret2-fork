@@ -9,10 +9,12 @@ static int failed = 0, checks = 0;
 
 static int ev_count[16];
 static char ev_last_host[ORCH_HOST_MAX];
+static int last_unlock_n;
 static void on_event(void *ud, const orch_event *ev)
 {
 	(void)ud;
 	ev_count[ev->kind]++;
+	if (ev->kind == ORCH_EV_UNLOCK) last_unlock_n = ev->n;
 	if (ev->host) snprintf(ev_last_host, sizeof(ev_last_host), "%s", ev->host);
 }
 
@@ -377,9 +379,12 @@ static void test_cut_is_a_proof(void)
 	orch_pool *p = pool_new(4, 0);
 	for (int i = 0; i < 3; i++) orch_report(p, "cf.com", 0, true, 1 + i);
 	CHECK(orch_host_lock(p, "cf.com") == 0);
-	/* one cut by volume: the lock goes at once and the strategy goes behind the others */
+	/* one cut by volume: the lock goes at once and the strategy goes behind the others;
+	 * the unlock event says it was a cut (n = -1), not "3 failures in a row" */
+	last_unlock_n = 0;
 	orch_report_proof(p, "cf.com", 0, false, ORCH_PROOF_CUT, 10);
 	CHECK(orch_host_lock(p, "cf.com") < 0);
+	CHECK(last_unlock_n == -1);
 	CHECK(orch_choose(p, "cf.com", 11) != 0);
 	/* what carried big answers on this machine goes first there */
 	for (int i = 0; i < 5; i++) orch_report_proof(p, "big.net", 3, true, ORCH_PROOF_BIG, 12 + i);
