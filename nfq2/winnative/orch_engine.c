@@ -59,6 +59,14 @@ void __real_lua_shutdown(void);
 #define THROTTLE_HEAD 16384
 #define THROTTLE_TAIL_MS 2000
 #define QUIC_HANDSHAKE_MS 3000 /* a QUIC answer with no short header packet after this : the handshake is stuck */
+/* a UDP flow (STUN, Discord voice, other) is judged "no answer" only after this long: a browser sends its STUN
+ * checks every few ms, three of them went out in 0.1 s, before any server could answer
+ * (Discord in Chromium 2026-12-18: 35.217.8.172:50008 "no answer" after 0.1 s) */
+#define UDP_ANSWER_MS 700
+/* a UDP flow that got no answer tries the next strategy on its next packets, this many times: a call keeps
+ * one socket for its whole life, a verdict alone never helped it (owner 2026-12-18: the Discord call in the
+ * browser hung on «Проверка маршрута» on the first strategy) */
+#define UDP_ROTATE_MAX 8
 #define MAX_PROFILES 64
 #define MAX_POOLS 16
 
@@ -69,6 +77,7 @@ typedef struct {
 	unsigned nfunc;
 	orch_pool *pool;
 	int nld, success_bytes, tcp_out, retrans, udp_out, udp_in;
+	int rotate;                /* rotations of a UDP flow without an answer (calls: stun, discord), 0 none */
 } oprofile;
 
 typedef struct oconn_s {
@@ -114,6 +123,8 @@ typedef struct oconn_s {
 	 * handshake made 1239 "complete" answers and a lock) */
 	uint32_t in_hi;
 	bool in_hi_set;
+	int rotations;               /* strategies this UDP flow went through (udp_fail_rotate) */
+	bool udp;
 	UT_hash_handle hh;
 } oconn;
 
@@ -417,6 +428,10 @@ static oprofile *profile_get(const struct desync_profile *dp)
 			op->retrans = arg_int(f, "retrans", 2);
 			op->udp_out = arg_int(f, "udp_out", 4);
 			op->udp_in = arg_int(f, "udp_in", 1);
+			{
+				const char *k = key && *key ? key : "tls";
+				op->rotate = arg_int(f, "rotate", !strcmp(k, "stun") || !strcmp(k, "discord") ? UDP_ROTATE_MAX : 0);
+			}
 			if (op->pool)
 			{
 				/* lock rules of the pool, from the program settings */
@@ -613,6 +628,22 @@ static void conn_finish(oconn *c, bool success, const char *why)
 	report_conn = NULL;
 }
 
+/* a UDP flow got no answer: the failure is reported, and while rotations are left the flow takes the next
+ * strategy for its next packets (a call keeps its socket; the old Lua orchestrator rotated inside a flow too) */
+static void udp_fail_rotate(oconn *c, const char *why)
+{
+	conn_finish(c, false, why);
+	if (c->strat < 0 || !c->op || !c->op->pool || c->rotations >= c->op->rotate) return;
+	int next = orch_choose(c->op->pool, c->host, now_wall());
+	if (next < 0 || next == orch_pool_off(c->op->pool)) return;
+	c->rotations++;
+	c->strat = next;
+	c->done = false;
+	c->out_data = c->in_data = 0;
+	c->out_bytes = c->in_bytes = 0;
+	c->t_out_ms = c->t_in_ms = c->t_last_in_ms = 0;
+}
+
 /* a connection judged a success on a small answer froze later in the volume cut zone: the success was
  * an illusion, the strategy does not carry this site past the cut (a late failure with the cut proof) */
 static void conn_late_fail(oconn *c, const char *why)
@@ -698,7 +729,11 @@ static void purge(time_t now)
 			if (!c->in_data)
 			{
 				/* the request went out and nothing came back : dropped on the way */
-				if (c->out_data && c->t_out_ms && ms - c->t_out_ms >= QUIET_MS) conn_finish(c, false, "silent");
+				if (c->out_data && c->t_out_ms && ms - c->t_out_ms >= QUIET_MS)
+				{
+					if (c->udp && !c->quic) udp_fail_rotate(c, "silent");
+					else conn_finish(c, false, "silent");
+				}
 			}
 			else if (c->quic)
 			{
@@ -903,6 +938,7 @@ static void orch_packet(oprofile *op, const t_lua_desync_context *ctx)
 	else
 	{
 		uint64_t ms = now_ms();
+		c->udp = true;
 		if (!in && !c->out_data && orch_quic_initial(dis->data_payload, dis->len_payload)) c->quic = true;
 		if (in) { c->in_data++; c->in_bytes += dis->len_payload; if (!c->t_in_ms) c->t_in_ms = ms; c->t_last_in_ms = ms; }
 		else { c->out_data++; c->out_bytes += dis->len_payload; if (!c->t_out_ms) c->t_out_ms = ms; }
@@ -913,7 +949,7 @@ static void orch_packet(oprofile *op, const t_lua_desync_context *ctx)
 			else if (!c->in_data && c->out_data >= op->udp_out) conn_finish(c, false, "udp_no_answer");
 		}
 		else if (c->in_data >= op->udp_in) conn_finish(c, true, "udp_answer");
-		else if (c->out_data >= op->udp_out) conn_finish(c, false, "udp_no_answer");
+		else if (c->out_data >= op->udp_out && ms - c->t_out_ms >= UDP_ANSWER_MS) udp_fail_rotate(c, "udp_no_answer");
 	}
 	purge(time(NULL));
 }
