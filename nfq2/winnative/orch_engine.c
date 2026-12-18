@@ -948,7 +948,12 @@ static void orch_packet(oprofile *op, const t_lua_desync_context *ctx)
 		{
 			/* QUIC works when the server sends 1-RTT data; the first answer alone is only the handshake */
 			if (in && orch_quic_short(dis->data_payload, dis->len_payload)) conn_finish(c, true, "quic_ok");
-			else if (!c->in_data && c->out_data >= op->udp_out) conn_finish(c, false, "udp_no_answer");
+			/* no answer only after UDP_ANSWER_MS too: Chrome sends its Initial and the retries in one burst,
+			 * udp_out packets went out before any server could answer (owner 2026-12-18: all 68 QUIC "no answer"
+			 * of a session were judged at 0.0 s; gstatic.com 6 ok / 32 fail, false failures that turned QUIC off
+			 * and moved sites to worse strategies, pages opened slowly) */
+			else if (!c->in_data && c->out_data >= op->udp_out && ms - c->t_out_ms >= UDP_ANSWER_MS)
+				conn_finish(c, false, "udp_no_answer");
 		}
 		else if (c->in_data >= op->udp_in) conn_finish(c, true, "udp_answer");
 		else if (c->out_data >= op->udp_out && ms - c->t_out_ms >= UDP_ANSWER_MS) udp_fail_rotate(c, "udp_no_answer");
