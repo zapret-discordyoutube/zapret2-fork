@@ -949,11 +949,13 @@ SSID/NLM filters can be negated in both systems.
 
 ### Process filters
 
-winws2 supports process name profile filters.
+winws2 and nfqws2 support process name profile filters.
 
 In the `--applist=name:[@file|process1[,process2]]` argument, you specify the name of a process list, followed by either a file (containing one process name per line)
-or a comma-separated list of processes. Processes are identified by their EXE filenames, including the extension (e.g., `curl.exe,far.exe,firefox.exe`).
-The names are case-insensitive. For WSL1 processes, no extension is used.
+or a comma-separated list of processes. In Windows processes are identified by their EXE filenames, including the extension (e.g., `curl.exe,far.exe,firefox.exe`).
+The names are case-insensitive. For WSL1 processes, no extension is used. In Linux process names are executable file names, not links leading to them.
+For example, `sh` from `busybox` will be `busybox`, not `sh`. Name are case sensitive.
+
 If the list is loaded from a file, it will not be reloaded automatically when the file changes, nor will it respond to POSIX signals. The only way to update the list is to restart `winws2`.
 
 Process filters are profile filters. You use the `--filter-applist=name1[,name2]` option to provide a comma-separated list of process names.
@@ -965,22 +967,49 @@ This technique also works when importing templates.
 
 For situations where a process is either "known" or "unknown" there is a separate, independent filter: `--filter-app-status=known|unknown`.
 
-The process name is determined by scanning the `netstat` table to find a match for the endpoint of an established connection or a listening socket.
-This lookup occurs only once - when a `conntrack` entry is created (i.e., upon the arrival of the first packet of a connection); the table is not scanned for every individual packet.
-For this reason, applist filters will not function if conntrack is unavailable - either because it was explicitly disabled via the `--ctrack-disable` flag,
-or because the packets belong to connections that were established before `winws2` was launched.
-
-If you have multiple profiles and need to completely exclude certain processes from processing, create an empty profile first, using a filter to target those specific processes.
+If you have multiple profiles and need to completely exclude certain processes from processing,
+create an empty profile first, using a filter to target those specific processes.
 If you only want to include certain processes, use the same approach with the `--filter-applist-neg` option.
-If a process is unknown, a profile using `--filter-applist` will not be selected, and the search will continue.
-To filter out packets that lack a `conntrack` entry and consequently have an unknown associated process - create a second empty profile with `--filter-app-status=unknown`.
-As a result, only packets belonging to the processes you care about will reach the third profile.
-Everything else - whether it doesn't match your criteria or unknown will be caught by the first or second profiles, which perform no actions.
+If a process is unknown, the profile using `--filter-applist` will not be selected, and the search will continue.
+To filter out packets that lack a conntrack entry and consequently have an unknown associated process create a second,
+empty profile using `--filter-app-status=unknown`.
+This ensures that only packets from the processes you care about will reach the third profile.
+Everything else will be caught by the first or second profiles which perform no actions.
 
-Scanning the netstat table consumes CPU resources. If connections are established infrequently and the table is small, the overhead is negligible.
-However, if something is scanning network attempting to establish a large number of connections and the netstat table is large,
-while packets are also being processed through a WinDivert filter, then winws2 may impose a noticeable CPU load on less powerful systems.
-If no applist or app status filters are configured, the netstat scan is disabled even if applists are defined to avoid unnecessary resource consumption.
+In Windows, the process name is determined by scanning the netstat table to find a match for the endpoint of an established connection or a listener.
+
+In Linux, support for applists is available starting from kernel version 3.3.
+On older kernels, `nfqws2` will refuse to start if applist-based filters are configured.
+First, the system checks which IP address belongs to the local host.
+If neither IP is local, the process name cannot be determined, as the packet is being forwarded.
+Otherwise, a request is sent via netlink to retrieve the connection's inode.
+This is followed by a very slow operation: scanning all processes in `/proc` to find a matching socket inode.
+To speed up this search, the UID of the owner of the `/proc/pid` directory is checked first, avoiding the need to scan every entry in `/proc/pid/fd`.
+The process for which a match is found is identified as the owner of the socket, and its name is retrieved from `/proc/pid/exe`.
+Only the basename (excluding the path) is used. If that fails, the value from `/proc/pid/comm` is used instead.
+If a process creates a socket briefly, just to send a UDP packet and then immediately closes it, the attempt to identify the process name may fail.
+A similar issue arises with short-lived processes; this results in a race condition.
+This scenario is not typical for TCP, as the process must wait for a response from the other side to successfully establish a connection.
+
+> [!CAUTION]
+> When applist based filters are enabled, `nfqws2` is forced to significantly relax its sandbox restrictions. It gains permission to read any directory or file (`CAP_DAC_READ_SEARCH`). Consequently, Lua scripts can access any file on the system, including private SSH keys or `/etc/shadow`. A warning is issued when this occurs. If no applist based filters are in use, the sandbox remains unrelaxed.
+
+Using applists for Linux daemons is a very poor approach.
+It is far better to run a separate instance of `nfqws2` and filter traffic via `ip`/`nftables` based on the owner's UID.
+applists were designed for desktop environments to distinguish between user processes running under the same UID.
+
+The process name is recorded only once at the time the conntrack entry is created (i.e., upon the arrival of the first packet of a connection).
+This lookup does not occur for every individual packet.
+For this reason, applist filters will not function if conntrack is not active.
+Conntrack might be unavailable if you have explicitly disabled it using the `--ctrack-disable` flag,
+or if the packets belong to connections that were established before `nfqws2` or `winws2` was launched.
+
+Scanning the netstat table or the `/proc` filesystem consumes CPU resources.
+If connection establishment is infrequent and netstat table in Windows is small and the list of processes in Linux is limited the overhead is negligible.
+However, if there is network scanning activity attempting to establish a large number of connections
+or a high number of processes in Linux - the program may impose a noticeable CPU load, especially on less powerful systems.
+This also can lead to micro-freezes in network activity as traffic is queued.
+If no applist filters are configured, the scanning of process names is disabled to avoid unnecessary resource consumption.
 
 ## Server mode
 
@@ -1089,6 +1118,9 @@ Linux:
 - Enables a seccomp filter that prohibits `exec` and several file operations - reading directory contents, creating/deleting directories, creating special files (links, devices), `chmod`, `chown`, sending signals (`kill`), and `ptrace`.
 In the event of a violation, the process is terminated. If the kernel does not support seccomp, a warning is displayed, but execution continues.
 
+> [!CAUTION]
+> When applist based filters are enabled, `nfqws2` is forced to significantly relax its sandbox restrictions. It gains permission to read any directory or file (`CAP_DAC_READ_SEARCH`). Consequently, Lua scripts can access any file on the system, including private SSH keys or `/etc/shadow`. A warning is issued when this occurs. If no applist based filters are in use, the sandbox remains unrelaxed.
+
 Windows:
 
 - While the `WinDivert` driver requires administrator privileges, the `winws2` process sets its own integrity level to Low Mandatory Level after initialization. This prevents write access to almost all files and objects protected by a security descriptor. The process can no longer manage services or perform privileged actions. However, the Administrators group remains in the process token, so nothing prevents reading most files if they are accessible to Administrators. Lua lacks built-in tools for reading directory contents, making it difficult for an attacker to discover files of interest.
@@ -1097,7 +1129,7 @@ Windows:
 
 There is a simple way to pass a writable directory to the Lua code using the `--writable[=<dirname>]` parameter. `nfqws2` creates the directory and assigns permissions so that the Lua code can write files there, then passes the directory name in the `WRITABLE` environment variable. If `dirname` is not specified, a directory is created within `%USERPROFILE%/AppData/LocalLow` on Windows.
 
-On the Lua side, dangerous functions are removed: `os.execute`, `io.popen`, `package.loadlib`, and the `debug` module. On GitHub, `nfqws2` executables are built with a version of LuaJIT that excludes FFI.
+On the Lua side, dangerous functions are removed: `os.execute`, `io.popen`, and the `debug` module. On GitHub, `nfqws2` executables are built with a version of LuaJIT that excludes FFI.
 
 ## Calling Lua code
 
@@ -1128,6 +1160,9 @@ For simple scripts shell is enough but shell programming becomes nightmare when 
 You can use 'os.execute' to launch the engine and test tools.
 If nfqws2 is linked dynamically you can load any external Lua modules.
 
+System environment variables `EXEDIR` and `EXE` contain program directory and executable name with absolute path.
+They can be retrieved using `os.getenv`.
+This means you won’t have to reinvent the wheel when you need to launch an intercept instance from a script instance.
 
 ### Builtin modules
 
