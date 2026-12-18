@@ -133,6 +133,7 @@ typedef struct oconn_s {
 	/* the program that opened the connection (chrome.exe, a game): the log says which program asked for which
 	 * site (owner 2026-12-19: sites appeared in the log from nowhere) */
 	char app[48];
+	bool quiet;                  /* a connection of the program itself (its own checks): bypassed, never learned */
 	UT_hash_handle hh;
 } oconn;
 
@@ -208,6 +209,20 @@ static const char *report_why;
 static uint64_t report_in;
 static const struct oconn_s *report_conn;
 static const char *report_app;   /* the program of the connection a «choose» event is about */
+/* programs whose connections are bypassed but neither learned nor logged: the GUI's own checks of hosts relays and
+ * addresses (owner's log 2026-12-19: 103 of 172 failures were zapret.exe probing dead relays; each one taught the
+ * pool that strategies fail on amd.com, brave.com…) */
+static char quiet_apps[256];
+static bool quiet_now;
+
+static bool app_is_quiet(const char *app)
+{
+	if (!app || !*app || !quiet_apps[0]) return false;
+	size_t n = strlen(app);
+	for (const char *p = quiet_apps; (p = strstr(p, app)); p += n)
+		if ((p == quiet_apps || p[-1] == ',') && (p[n] == ',' || !p[n])) return true;
+	return false;
+}
 static double report_off;       /* seconds QUIC of the site is off after this failure (orch_quic_stuck), 0 none */
 
 static const char *arg_get(const struct func_list *f, const char *name)
@@ -313,6 +328,7 @@ static void on_event(void *ud, const orch_event *ev)
 	static const char *names[] = { "choose", "success", "fail", "lock", "unlock", "dpi_changed", "reset" };
 	char host[ORCH_HOST_MAX * 2], strat[ORCH_ID_MAX * 2], line[600];
 	(void)ud;
+	if (quiet_now) return;
 	json_str(host, sizeof(host), ev->host ? ev->host : "");
 	json_str(strat, sizeof(strat), ev->strategy ? ev->strategy : "");
 	int len = snprintf(line, sizeof(line), "{\"t\":%.0f,\"ev\":\"%s\",\"pool\":\"%s\",\"host\":\"%s\",\"strategy\":\"%s\",\"ok\":%.2f,\"fail\":%.2f,\"n\":%d",
@@ -507,6 +523,12 @@ static oprofile *profile_get(const struct desync_profile *dp)
 	{
 		const char *sp = arg_get(orch, "skip_pass");
 		if (sp && *sp) load_skip_pass(op->pool, sp);
+		const char *qa = arg_get(orch, "quiet_apps");
+		if (qa && *qa)
+		{
+			snprintf(quiet_apps, sizeof(quiet_apps), "%s", qa);
+			for (char *q = quiet_apps; *q; q++) *q = (char)tolower((unsigned char)*q);
+		}
 		/* what earlier runs learned. db= of the first orchestra instance opens the database */
 		const char *dbp = arg_get(orch, "db");
 		if (dbp && *dbp && !orch_store_is_open() && !orch_store_open(dbp, now_wall()))
@@ -637,6 +659,7 @@ static void conn_finish(oconn *c, bool success, const char *why)
 {
 	if (c->done || c->strat < 0 || !c->op || !c->op->pool) return;
 	c->done = true;
+	if (c->quiet) return;
 	report_why = why;
 	report_in = c->in_bytes;
 	report_conn = c;
@@ -724,7 +747,7 @@ static void udp_fail_rotate(oconn *c, const char *why)
 static void conn_late_fail(oconn *c, const char *why)
 {
 	c->watch = false;
-	if (c->strat < 0 || !c->op || !c->op->pool) return;
+	if (c->strat < 0 || !c->op || !c->op->pool || c->quiet) return;
 	report_why = why;
 	report_in = c->in_bytes;
 	report_conn = c;
@@ -1136,7 +1159,10 @@ static void orch_packet(oprofile *op, const t_lua_desync_context *ctx)
 			if (ct->process_name) snprintf(c->app, sizeof(c->app), "%s", ct->process_name);
 #endif
 			report_app = c->app;
+			c->quiet = app_is_quiet(c->app);
+			quiet_now = c->quiet;
 			c->strat = orch_choose_net(op->pool, c->host, c->net, now_wall());
+			quiet_now = false;
 			report_app = NULL;
 			/* QUIC is off for this site: its packets are dropped, there is nothing to judge */
 			if (c->strat >= 0 && c->strat == orch_pool_off(op->pool)) c->done = true;
