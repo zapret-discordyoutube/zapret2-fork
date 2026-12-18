@@ -128,12 +128,6 @@ typedef struct oconn_s {
 	int rotations;               /* strategies this UDP flow went through (udp_fail_rotate) */
 	bool udp;
 	char net[48];                /* server network of a named site ("92.123.0.0/16"), "" for sites known by address */
-	/* a TCP connection whose SYN the server never answered: the address does not accept connections (a dead
-	 * relay from the hosts file, a server that is off, an address the provider closed). The OS repeats an
-	 * unanswered SYN, so two SYNs without client data mean no SYN-ACK came, whatever this filter sees inbound */
-	int syn_out;
-	uint64_t t_syn_ms;
-	bool unreach_sent;
 	UT_hash_handle hh;
 } oconn;
 
@@ -711,26 +705,83 @@ static void watch_packet(oconn *c, const struct dissect *dis, bool in)
 }
 
 #define UNREACH_MS 2000
-/* an address that never answered the SYN: written to the log once per address and half a minute, with the
- * site name when the engine knows it (the GUI adds the names the hosts file points there: owner 2026-12-18,
- * gql.twitch.tv sat on three dead relays and the log said nothing) */
-static void conn_unreach(oconn *c)
+/* TCP connections whose SYN the server never answered: the address does not accept connections (a dead relay
+ * from the hosts file, a server that is off, an address the provider closed). The engine's conntrack starts a
+ * connection over on a repeated SYN, so they are counted here by address, port and client port: the OS repeats
+ * a SYN only when no SYN-ACK came. Written to the log once per address and half a minute, with no learning
+ * (owner 2026-12-18: gql.twitch.tv sat on three dead relays and the log said nothing) */
+#define SYN_SLOTS 256
+static struct syn_slot { char key[72]; char ip[48]; uint16_t port; char pool[32]; uint64_t t0, tl; int n; bool ok, sent; } syns[SYN_SLOTS];
+
+static void syn_key(char *dst, size_t size, const struct dissect *dis, bool in, char *ip, size_t ipsize, uint16_t *port)
+{
+	char a[48] = "";
+	uint16_t rport = 0, lport = 0;
+	if (dis->ip) inet_ntop(AF_INET, in ? (const void *)&dis->ip->ip_src : (const void *)&dis->ip->ip_dst, a, sizeof(a));
+	else if (dis->ip6) inet_ntop(AF_INET6, in ? (const void *)&dis->ip6->ip6_src : (const void *)&dis->ip6->ip6_dst, a, sizeof(a));
+	rport = ntohs(in ? dis->tcp->th_sport : dis->tcp->th_dport);
+	lport = ntohs(in ? dis->tcp->th_dport : dis->tcp->th_sport);
+	snprintf(dst, size, "%s|%u|%u", a, (unsigned)rport, (unsigned)lport);
+	if (ip) snprintf(ip, ipsize, "%s", a);
+	if (port) *port = rport;
+}
+
+static void syn_note(const oprofile *op, const struct dissect *dis, bool in)
+{
+	char key[72], ip[48];
+	uint16_t port;
+	if (!dis->tcp || !(dis->ip || dis->ip6)) return;
+	syn_key(key, sizeof(key), dis, in, ip, sizeof(ip), &port);
+	uint64_t ms = now_ms();
+	struct syn_slot *free_slot = NULL, *oldest = &syns[0];
+	for (int i = 0; i < SYN_SLOTS; i++)
+	{
+		struct syn_slot *s = &syns[i];
+		if (s->t0 && !strcmp(s->key, key))
+		{
+			if (in || dis->len_payload) s->ok = true; /* an answer, or the client sends data: connected */
+			/* the engine asks twice per packet: a repeat counts only after a pause */
+			else if ((dis->tcp->th_flags & TH_SYN) && ms - s->tl >= 300) { s->n++; s->tl = ms; }
+			return;
+		}
+		if (!s->t0 || ms - s->t0 > 30000) { if (!free_slot) free_slot = s; }
+		else if (s->t0 < oldest->t0) oldest = s;
+	}
+	/* a new client connection: only a bare outgoing SYN opens a record */
+	if (in || dis->len_payload || !(dis->tcp->th_flags & TH_SYN) || (dis->tcp->th_flags & TH_ACK)) return;
+	struct syn_slot *s = free_slot ? free_slot : oldest;
+	memset(s, 0, sizeof(*s));
+	snprintf(s->key, sizeof(s->key), "%s", key);
+	snprintf(s->ip, sizeof(s->ip), "%s", ip);
+	snprintf(s->pool, sizeof(s->pool), "%s", op && op->pool ? orch_pool_key(op->pool) : "");
+	s->port = port;
+	s->t0 = s->tl = ms;
+	s->n = 1;
+}
+
+static void syn_scan(void)
 {
 	static struct { char ip[48]; time_t t; } seen[64];
 	static int next;
+	uint64_t ms = now_ms();
 	time_t now = time(NULL);
-	c->unreach_sent = true;
-	for (int i = 0; i < 64; i++)
-		if (seen[i].t && now - seen[i].t < 30 && !strcmp(seen[i].ip, c->ip)) return;
-	snprintf(seen[next].ip, sizeof(seen[next].ip), "%s", c->ip);
-	seen[next].t = now;
-	next = (next + 1) % 64;
-	char host[ORCH_HOST_MAX * 2], line[300];
-	json_str(host, sizeof(host), c->host);
-	snprintf(line, sizeof(line), "{\"t\":%.0f,\"ev\":\"unreach\",\"pool\":\"%s\",\"host\":\"%s\",\"strategy\":\"\",\"ok\":0,\"fail\":0,\"n\":%d,\"ip\":\"%s\",\"port\":%u}",
-		now_wall(), c->op && c->op->pool ? orch_pool_key(c->op->pool) : "", host, c->syn_out, c->ip, (unsigned)c->port);
-	DLOG("orchestra: %s\n", line);
-	orch_events_put(line);
+	for (int i = 0; i < SYN_SLOTS; i++)
+	{
+		struct syn_slot *s = &syns[i];
+		if (!s->t0 || s->ok || s->sent || s->n < 2 || ms - s->t0 < UNREACH_MS) continue;
+		s->sent = true;
+		bool dup = false;
+		for (int k = 0; k < 64 && !dup; k++) dup = seen[k].t && now - seen[k].t < 30 && !strcmp(seen[k].ip, s->ip);
+		if (dup) continue;
+		snprintf(seen[next].ip, sizeof(seen[next].ip), "%s", s->ip);
+		seen[next].t = now;
+		next = (next + 1) % 64;
+		char line[300];
+		snprintf(line, sizeof(line), "{\"t\":%.0f,\"ev\":\"unreach\",\"pool\":\"%s\",\"host\":\"\",\"strategy\":\"\",\"ok\":0,\"fail\":0,\"n\":%d,\"ip\":\"%s\",\"port\":%u}",
+			now_wall(), s->pool, s->n, s->ip, (unsigned)s->port);
+		DLOG("orchestra: %s\n", line);
+		orch_events_put(line);
+	}
 }
 
 static void purge(time_t now)
@@ -744,11 +795,10 @@ static void purge(time_t now)
 	if (now != last_scan)
 	{
 		last_scan = now;
+		syn_scan();
 		/* decisions that need time : once a second over the open connections */
 		HASH_ITER(hh, conns, c, tmp)
 		{
-			if (c->syn_out >= 2 && !c->out_data && !c->unreach_sent && c->ip[0] && now_ms() - c->t_syn_ms >= UNREACH_MS)
-				conn_unreach(c);
 			if (c->strat < 0 || !c->op) continue;
 			uint64_t ms = now_ms();
 			if (c->done)
@@ -864,6 +914,7 @@ static void orch_packet(oprofile *op, const t_lua_desync_context *ctx)
 	const struct dissect *dis = ctx->dis;
 	bool in = ctx->incoming;
 	if (!ct || !dis) return;
+	if (dis->tcp) syn_note(op, dis, in);
 	oconn *c = conn_get(ct, op);
 	if (!c) return;
 
@@ -874,11 +925,6 @@ static void orch_packet(oprofile *op, const t_lua_desync_context *ctx)
 	*last = pos->pcounter;
 	c->seen = time(NULL);
 
-	if (dis->tcp && !in && !c->out_data && (dis->tcp->th_flags & TH_SYN) && !(dis->tcp->th_flags & TH_ACK) && !dis->len_payload)
-	{
-		if (!c->syn_out) { conn_where(c, dis); c->t_syn_ms = now_ms(); }
-		c->syn_out++;
-	}
 	if (c->strat < 0 && !in && remote_is_local(dis))
 	{
 		/* not an internet site : pass it as it is, no strategy, no learning */
