@@ -946,11 +946,14 @@ static bool ip_is_private(const char *ip)
 }
 
 /* rcode, answers and the asked name of a DNS answer; false when it is not one */
-static bool dns_answer(const uint8_t *d, size_t len, char *name, size_t nsize, int *rcode, int *an)
+static bool dns_answer(const uint8_t *d, size_t len, char *name, size_t nsize, int *rcode, int *an, bool *forged_look)
 {
 	if (len < 12 || !(d[2] & 0x80)) return false;
 	*rcode = d[3] & 0x0F;
 	*an = (d[6] << 8) | d[7];
+	/* the provider's NXDOMAIN (owner's PC 2026-12-18, pktmon): «authoritative» from a public recursive server
+	 * and no SOA in the authority section; a real NXDOMAIN of 1.1.1.1 has no AA flag and carries the SOA */
+	*forged_look = *rcode == 3 && (d[2] & 0x04) && !((d[8] << 8) | d[9]);
 	if (((d[4] << 8) | d[5]) != 1) return false;
 	size_t i = 12, j = 0;
 	while (i < len && d[i])
@@ -969,8 +972,9 @@ static void dns_packet(oprofile *op, const struct dissect *dis, bool in)
 {
 	char name[96], server[48] = "";
 	int rcode, an;
+	bool forged_look;
 	if (!in || !dis->udp || ntohs(dis->udp->uh_sport) != 53 || !op->dns_drop_n) return;
-	if (!dns_answer(dis->data_payload, dis->len_payload, name, sizeof(name), &rcode, &an)) return;
+	if (!dns_answer(dis->data_payload, dis->len_payload, name, sizeof(name), &rcode, &an, &forged_look)) return;
 	if (dis->ip) inet_ntop(AF_INET, &dis->ip->ip_src, server, sizeof(server));
 	else if (dis->ip6) inet_ntop(AF_INET6, &dis->ip6->ip6_src, server, sizeof(server));
 	bool positive = rcode == 0 && an > 0, negative = rcode == 3;
@@ -996,6 +1000,8 @@ static void dns_packet(oprofile *op, const struct dissect *dis, bool in)
 		s->t = ms;
 		s->positive = positive;
 	}
+	/* the answer itself shows the forgery: the server is known as forged at once */
+	if (forged_look && !ip_is_private(server)) orch_host_mark(op->pool, server, off);
 	if (negative && !ip_is_private(server) && orch_host_lock(op->pool, server) == off)
 	{
 		dns_drop_dis = dis;
