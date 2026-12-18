@@ -116,13 +116,29 @@ enum {
 	ORCH_WHY_LATE = 5,        /* pass on a site of a known blocked service, after everything else */
 	ORCH_WHY_ALL_FAILED = 6,  /* everything failed here: the least bad one again */
 	ORCH_WHY_OFF = 7,         /* the protocol is off here for a while (stuck QUIC): the browser goes to TCP */
+	ORCH_WHY_SIBLING = 8,     /* not tried here yet, but it works for this site over the other IP family */
 };
+
+/* A named site reached over IPv6 is learned apart from the same site over IPv4: its key is the name + this tag.
+ * The filter often treats the two paths differently (rutracker.org 2026-12-18 on the owner's PC: first byte in
+ * 1.6 s over IPv4, 20.5 s over IPv6), and IPv6 is often the path that gets through, so it is never switched off
+ * (owner 2026-12-18): a failure over one family no longer drops a lock that works over the other, and each family
+ * finds its own strategy. A strategy that works for the site over the other family is tried first. Sites known
+ * only by an address are already apart (a /24 and a /48). */
+#define ORCH_V6_TAG "#6"
 
 /* a strategy that turns the protocol off for a site (drop of QUIC): never chosen by learning, only for
  * sites put "off" for a while; its connections get no verdict */
 void orch_pool_set_off(orch_pool *p, int idx);
 int orch_pool_off(const orch_pool *p);
 void orch_host_off(orch_pool *p, const char *host, double until);
+/* the QUIC handshake of strategy idx got stuck on this site. The strategy goes behind the others at once (a lock of
+ * it is dropped by this failure), and the protocol is turned off for a SHORT while only when nothing else is known to
+ * work here: 2 min, then 4, 8, 16, 32, at most 60, each expiry trying the next strategy (owner 2026-12-18: "nothing
+ * is switched off wholesale", a whole hour off on the first stuck handshake hid the strategies that work).
+ * A handshake that ends resets the series. Returns the seconds of the off window, 0 when not turned off.
+ * Call it before the failure is reported. */
+double orch_quic_stuck(orch_pool *p, const char *host, int idx, double now);
 bool orch_host_is_off(orch_pool *p, const char *host, double now);
 void orch_clear_dirty(orch_pool *p);
 

@@ -9,11 +9,12 @@ static int failed = 0, checks = 0;
 
 static int ev_count[16];
 static char ev_last_host[ORCH_HOST_MAX];
-static int last_unlock_n;
+static int last_unlock_n, last_choose_n;
 static void on_event(void *ud, const orch_event *ev)
 {
 	(void)ud;
 	ev_count[ev->kind]++;
+	if (ev->kind == ORCH_EV_CHOOSE) last_choose_n = ev->n;
 	if (ev->kind == ORCH_EV_UNLOCK) last_unlock_n = ev->n;
 	if (ev->host) snprintf(ev_last_host, sizeof(ev_last_host), "%s", ev->host);
 }
@@ -439,6 +440,81 @@ static void test_quic_off(void)
 	orch_pool_destroy(p);
 }
 
+static void test_quic_stuck_is_short(void)
+{
+	/* owner 2026-12-18: nothing is switched off wholesale. A stuck QUIC handshake turns QUIC off only when
+	 * nothing else worked on the site, for 2 min, then 4, 8 ... at most 60, and each expiry tries another strategy */
+	orch_pool *p = pool_new(6, 0);
+	int off = 5;
+	orch_pool_set_off(p, off);
+	int a = orch_choose(p, "m.io", 100);
+	CHECK(a >= 0 && a != off);
+	CHECK(orch_quic_stuck(p, "m.io", a, 100) == 120);
+	orch_report(p, "m.io", a, false, 100);
+	CHECK(orch_choose(p, "m.io", 150) == off);
+	CHECK(last_choose_n == ORCH_WHY_OFF);
+	int b = orch_choose(p, "m.io", 221);
+	CHECK(b != off && b != a);            /* the window is over: the next strategy is tried */
+	CHECK(orch_quic_stuck(p, "m.io", b, 221) == 240);
+	orch_report(p, "m.io", b, false, 221);
+	int c = orch_choose(p, "m.io", 221 + 241);
+	CHECK(c != off && c != a && c != b);
+	orch_report(p, "m.io", c, true, 470);  /* the handshake ended: the series starts again */
+	CHECK(orch_quic_stuck(p, "m.io", c, 480) == 120);
+	/* the windows grow and stop at an hour */
+	double w = 0;
+	for (int i = 0; i < 8; i++) w = orch_quic_stuck(p, "cap.io", 1, 1000);
+	CHECK(w == 3600);
+	/* another strategy worked here: nothing is turned off, the next connection takes it */
+	orch_report(p, "k.io", 1, true, 10);
+	orch_report(p, "k.io", 2, true, 10);
+	CHECK(orch_quic_stuck(p, "k.io", 1, 20) == 0);
+	orch_report(p, "k.io", 1, false, 20);
+	CHECK(orch_choose(p, "k.io", 21) == 2);
+	/* a lock whose handshake got stuck goes at once (n -2 of the unlock) */
+	for (int i = 0; i < 3; i++) orch_report(p, "l.io", 3, true, 30 + i);
+	CHECK(orch_host_lock(p, "l.io") == 3);
+	CHECK(orch_quic_stuck(p, "l.io", 3, 40) == 120);
+	CHECK(orch_host_lock(p, "l.io") == -1);
+	CHECK(last_unlock_n == -2);
+	/* a user lock: never turned off */
+	CHECK(orch_load_user_lock(p, "pin.io", 2));
+	CHECK(orch_quic_stuck(p, "pin.io", 2, 50) == 0);
+	CHECK(orch_choose(p, "pin.io", 60) == 2);
+	orch_pool_destroy(p);
+}
+
+static void test_ipv6_apart(void)
+{
+	/* owner 2026-12-18: IPv6 is never switched off; it is learned apart from IPv4 */
+	orch_pool *p = pool_new(10, 0);
+	for (int i = 0; i < 3; i++) orch_report(p, "rt.org", 4, true, 10 + i);
+	CHECK(orch_host_lock(p, "rt.org") == 4);
+	/* failures over IPv6 do not touch the lock over IPv4 */
+	for (int i = 0; i < 4; i++) orch_report(p, "rt.org" ORCH_V6_TAG, 4, false, 20 + i);
+	CHECK(orch_host_lock(p, "rt.org") == 4);
+	CHECK(orch_choose(p, "rt.org" ORCH_V6_TAG, 30) != 4);
+	/* a strategy that works over the other family goes first, with its own reason */
+	for (int i = 0; i < 3; i++) orch_report(p, "x.org", 7, true, 40 + i);
+	CHECK(orch_choose(p, "x.org" ORCH_V6_TAG, 50) == 7);
+	CHECK(last_choose_n == ORCH_WHY_SIBLING);
+	/* and the other way round */
+	for (int i = 0; i < 3; i++) orch_report(p, "y.org" ORCH_V6_TAG, 8, true, 60 + i);
+	CHECK(orch_choose(p, "y.org", 70) == 8);
+	CHECK(last_choose_n == ORCH_WHY_SIBLING);
+	/* sites known by address have no sibling */
+	CHECK(orch_choose(p, "1.2.3.0/24", 80) != 7 || last_choose_n != ORCH_WHY_SIBLING);
+	orch_pool_destroy(p);
+	/* a site of a known blocked service over IPv6 still gets "pass" last, not never */
+	orch_pool *q = pool_new(2, 0);
+	CHECK(orch_exclude_add(q, "rutracker.org", "pass"));
+	orch_report(q, "a.rutracker.org" ORCH_V6_TAG, 1, false, 1);
+	orch_report(q, "a.rutracker.org" ORCH_V6_TAG, 1, false, 2);
+	CHECK(orch_choose(q, "a.rutracker.org" ORCH_V6_TAG, 3) == 0);
+	CHECK(last_choose_n == ORCH_WHY_LATE);
+	orch_pool_destroy(q);
+}
+
 static void test_quic_packets(void)
 {
 	uint8_t initial[1250] = {0}, small[40] = {0}, shortp[60] = {0};
@@ -462,6 +538,8 @@ int main(void)
 {
 	test_quic_packets();
 	test_quic_off();
+	test_quic_stuck_is_short();
+	test_ipv6_apart();
 	test_cut_is_a_proof();
 	test_basics();
 	test_order_without_knowledge();

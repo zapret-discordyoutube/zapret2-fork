@@ -59,7 +59,6 @@ void __real_lua_shutdown(void);
 #define THROTTLE_HEAD 16384
 #define THROTTLE_TAIL_MS 2000
 #define QUIC_HANDSHAKE_MS 3000 /* a QUIC answer with no short header packet after this : the handshake is stuck */
-#define QUIC_OFF_S 3600        /* then QUIC of the site is dropped for this long: the browser goes to TCP at once */
 #define MAX_PROFILES 64
 #define MAX_POOLS 16
 
@@ -183,6 +182,7 @@ static uint64_t now_ms(void)
 static const char *report_why;
 static uint64_t report_in;
 static const struct oconn_s *report_conn;
+static double report_off;       /* seconds QUIC of the site is off after this failure (orch_quic_stuck), 0 none */
 
 static const char *arg_get(const struct func_list *f, const char *name)
 {
@@ -293,6 +293,8 @@ static void on_event(void *ud, const orch_event *ev)
 		now_wall(), names[ev->kind], ev->pool, host, strat, ev->ok, ev->fail, ev->n);
 	if (report_why && (ev->kind == ORCH_EV_SUCCESS || ev->kind == ORCH_EV_FAIL) && len > 0 && (size_t)len < sizeof(line))
 		len += snprintf(line + len, sizeof(line) - len, ",\"why\":\"%s\",\"in\":%llu", report_why, (unsigned long long)report_in);
+	if (report_off > 0 && ev->kind == ORCH_EV_FAIL && len > 0 && (size_t)len < sizeof(line))
+		len += snprintf(line + len, sizeof(line) - len, ",\"off\":%.0f", report_off);
 	if (report_conn && (ev->kind == ORCH_EV_SUCCESS || ev->kind == ORCH_EV_FAIL) && len > 0 && (size_t)len < sizeof(line))
 	{
 		const oconn *c = report_conn;
@@ -676,8 +678,10 @@ static void purge(time_t now)
 				 * handshake and only then falls back to TCP, the page opens ~10 s late */
 				if (ms - c->t_in_ms >= QUIC_HANDSHAKE_MS)
 				{
-					orch_host_off(c->op->pool, c->host, now_wall() + QUIC_OFF_S);
+					/* not a whole hour off at once: a short window only when nothing else worked here */
+					report_off = orch_quic_stuck(c->op->pool, c->host, c->strat, now_wall());
 					conn_finish(c, false, "quic_stuck");
+					report_off = 0;
 				}
 			}
 			else if (c->t_last_in_ms && ms - c->t_last_in_ms >= QUIET_MS)
@@ -769,7 +773,12 @@ static void orch_packet(oprofile *op, const t_lua_desync_context *ctx)
 		char key[ORCH_HOST_MAX];
 		bool syn_only = dis->tcp && (dis->tcp->th_flags & TH_SYN) && !dis->len_payload;
 		if (ct->hostname && *ct->hostname && !ct->hostname_is_ip)
+		{
 			host_key(key, sizeof(key), ct->hostname, op->nld);
+			/* the same site over IPv6 is learned apart: the filter often treats the two paths differently */
+			size_t kl = strlen(key);
+			if (dis->ip6 && kl && kl + sizeof(ORCH_V6_TAG) <= sizeof(key)) memcpy(key + kl, ORCH_V6_TAG, sizeof(ORCH_V6_TAG));
+		}
 		else if (!dis->tcp || dis->len_payload)
 			remote_ip(key, sizeof(key), dis, false);
 		else

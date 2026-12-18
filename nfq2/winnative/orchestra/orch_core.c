@@ -2,6 +2,7 @@
 #include "orch_core.h"
 #include "../../uthash.h"
 #include <math.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -42,6 +43,7 @@ typedef struct host {
 	bool pinned;         /* lock set by the user : never dropped by failures or a DPI change */
 	bool dirty;
 	double off_until;    /* until then the pool's "off" strategy is used here (QUIC that gets stuck) */
+	uint8_t off_n;       /* off windows in a row (orch_quic_stuck), reset when the protocol works here */
 	UT_hash_handle hh;
 } host_t;
 
@@ -221,11 +223,18 @@ bool orch_exclude_add(orch_pool *p, const char *host_suffix, const char *strateg
 	return true;
 }
 
+/* the name without the IP family tag */
+static size_t host_name_len(const char *host)
+{
+	size_t l = strlen(host), lt = sizeof(ORCH_V6_TAG) - 1;
+	return l > lt && !strcmp(host + l - lt, ORCH_V6_TAG) ? l - lt : l;
+}
+
 static bool host_matches_suffix(const char *host, const char *suffix)
 {
-	size_t lh = strlen(host), ls = strlen(suffix);
+	size_t lh = host_name_len(host), ls = strlen(suffix);
 	if (lh < ls) return false;
-	if (strcmp(host + lh - ls, suffix)) return false;
+	if (strncmp(host + lh - ls, suffix, ls)) return false;
 	return lh == ls || host[lh - ls - 1] == '.';
 }
 
@@ -272,6 +281,27 @@ static host_t *host_get(orch_pool *p, const char *name, bool create)
 		if (host_matches_suffix(name, e->suffix)) h->late[e->idx] = 1;
 	HASH_ADD_STR(p->hosts, name, h);
 	return h;
+}
+
+/* the same named site over the other IP family (x.org <-> x.org#6), NULL when it is not known */
+static host_t *host_sibling(orch_pool *p, const host_t *h)
+{
+	char name[ORCH_HOST_MAX + sizeof(ORCH_V6_TAG)];
+	size_t l = host_name_len(h->name);
+	if (!l || strchr(h->name, '/')) return NULL; /* a site known by its address: no name, no sibling */
+	if (l == strlen(h->name)) snprintf(name, sizeof(name), "%s%s", h->name, ORCH_V6_TAG);
+	else snprintf(name, sizeof(name), "%.*s", (int)l, h->name);
+	host_t *s;
+	HASH_FIND_STR(p->hosts, name, s);
+	return s && host_grow(s, p->n) ? s : NULL;
+}
+
+/* strategy i works for the site over the other IP family: its lock, or it succeeded there more than it failed */
+static bool sibling_works(const host_t *s, int i)
+{
+	if (!s || s->banned[i]) return false;
+	if (s->lock == i) return true;
+	return s->ok[i] >= 0.5f && s->miss[i] < 2 && s->ok[i] > s->fail[i];
 }
 
 static void host_decay(orch_pool *p, host_t *h, double now)
@@ -364,6 +394,7 @@ int orch_choose(orch_pool *p, const char *name, double now)
 	/* has anything worked here ? then every connection takes the best one, else spread the burst */
 	bool known = false;
 	for (int i = 0; i < p->n && !known; i++) known = h->ok[i] >= 0.5f && !h->banned[i];
+	host_t *sib = host_sibling(p, h);
 	fly_count(h, -1, now); /* drop the expired ones */
 	double w = p->cfg.prior_weight, best = -1;
 	int besti = -1;
@@ -385,6 +416,8 @@ int orch_choose(orch_pool *p, const char *name, double now)
 			if (h->ok[i] >= 0.5f && !h->big[i]) v -= 0.3;
 			v += 0.25 * fmin(1.0, p->s[i].gbig / 5.0);
 		}
+		/* not tried here yet and it works for this site over the other IP family: the filter is often the same */
+		if (h->ok[i] < 0.5f && h->fail[i] < 0.5f && !h->miss[i] && sibling_works(sib, i)) v += 0.35;
 		if ((h->fail[i] > 0.5f && h->ok[i] < 0.5f) || h->miss[i] >= 2) v -= 1.0;
 		else if (h->late[i] && h->ok[i] < 0.5f) v -= 0.9;
 		if (v > best_nofly || besti_nofly < 0) { best_nofly = v; besti_nofly = i; }
@@ -399,6 +432,7 @@ int orch_choose(orch_pool *p, const char *name, double now)
 	else if (explore) why = ORCH_WHY_EXPLORE;
 	else if (besti != besti_nofly) why = ORCH_WHY_SPREAD;
 	else if (h->ok[besti] >= 0.5f && h->miss[besti] < 2) why = ORCH_WHY_WORKED_HERE;
+	else if (h->ok[besti] < 0.5f && h->fail[besti] < 0.5f && !h->miss[besti] && sibling_works(sib, besti)) why = ORCH_WHY_SIBLING;
 	else if (h->late[besti]) why = ORCH_WHY_LATE;
 	else if (h->fail[besti] > 0.5f || h->miss[besti] >= 2) why = ORCH_WHY_ALL_FAILED;
 	if (besti >= 0 && h->lock < 0) emit(p, ORCH_EV_CHOOSE, h, besti, why);
@@ -458,6 +492,7 @@ void orch_report_proof(orch_pool *p, const char *name, int idx, bool success, in
 	{
 		h->ok[idx] += 1; p->gok[idx] += 1;
 		h->miss[idx] = 0;
+		if (idx != p->off) h->off_n = 0; /* the protocol works here: a later stuck handshake starts a new short series */
 		if (proof == ORCH_PROOF_BIG) { h->big[idx] = 1; p->s[idx].gbig += 1; }
 		if (h->streak_idx == idx) h->streak++; else { h->streak_idx = idx; h->streak = 1; }
 		emit(p, ORCH_EV_SUCCESS, h, idx, 0);
@@ -687,6 +722,34 @@ bool orch_host_is_off(orch_pool *p, const char *host, double now)
 {
 	host_t *h = p ? host_get(p, host, false) : NULL;
 	return h && p->off >= 0 && h->off_until > now;
+}
+
+#define OFF_BASE_S 120.0
+#define OFF_MAX_S 3600.0
+double orch_quic_stuck(orch_pool *p, const char *name, int idx, double now)
+{
+	if (!p || idx < 0 || idx >= p->n) return 0;
+	host_t *h = host_get(p, name, true);
+	if (!h || !host_grow(h, p->n)) return 0;
+	/* a stuck handshake is final for this strategy here: it goes behind the others, a lock of it goes now
+	 * (n -2 of the event: the QUIC handshake got stuck) */
+	h->miss[idx] = 2;
+	if (h->lock == idx && !h->pinned)
+	{
+		h->lock = -1; h->lock_fails = 0; h->lock_hist = 0; h->lock_n = 0;
+		if (h->ok[idx] > h->fail[idx] + 1) h->ok[idx] = h->fail[idx] + 1;
+		h->dirty = true; p->changed = true;
+		emit(p, ORCH_EV_UNLOCK, h, idx, -2);
+	}
+	if (p->off < 0 || h->pinned) return 0;
+	/* another strategy worked here: the next connection takes it, nothing is turned off */
+	for (int i = 0; i < p->n; i++)
+		if (i != idx && i != p->off && !h->banned[i] && h->ok[i] >= 0.5f && h->miss[i] < 2) return 0;
+	double w = OFF_BASE_S * (double)(1u << (h->off_n < 5 ? h->off_n : 5));
+	if (w > OFF_MAX_S) w = OFF_MAX_S;
+	if (h->off_n < 255) h->off_n++;
+	h->off_until = now + w;
+	return w;
 }
 
 void orch_note_big(orch_pool *p, const char *host, int idx)
