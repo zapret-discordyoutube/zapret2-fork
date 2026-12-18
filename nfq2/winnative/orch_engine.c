@@ -635,7 +635,14 @@ static void conn_finish(oconn *c, bool success, const char *why)
 	 * strong proof in the volume cut zone: pages keep long requests open on purpose (long polling), and
 	 * seven Google services "stalled" in one second on the owner's PC (e2e 2026-12-18 01:32:17) */
 	else if (!success && !strcmp(why, "stalled") && (c->in_after_req < ANSWER_MIN || in_cut_zone(c)))
-		proof = ORCH_PROOF_CUT;
+	{
+		/* one stall of a strategy that has proven itself on this site is a normal failure, not a proof: the
+		 * lock goes by unlock_fails, not at once (rutracker.org over IPv6 2026-12-18: 4 successes, one stall,
+		 * and the next connections churned through strategies that reset or stalled, the page opened slowly) */
+		double ok = 0, fail = 0;
+		if (!orch_host_stat(c->op->pool, c->host, c->strat, now_wall(), &ok, &fail) || ok < 2.5 || fail >= ok)
+			proof = ORCH_PROOF_CUT;
+	}
 	else if (!success && (!strcmp(why, "client_alert") || !strcmp(why, "client_alert_late")))
 		proof = ORCH_PROOF_BROKEN;
 	orch_report_proof(c->op->pool, c->host, c->strat, success, proof, now_wall());
@@ -1002,7 +1009,9 @@ static void dns_packet(oprofile *op, const struct dissect *dis, bool in)
 	}
 	/* the answer itself shows the forgery: the server is known as forged at once */
 	if (forged_look && !ip_is_private(server)) orch_host_mark(op->pool, server, off);
-	if (negative && !ip_is_private(server) && orch_host_lock(op->pool, server) == off)
+	/* a real NXDOMAIN carries the SOA (a name that does not exist): it passes even from a known forger */
+	bool has_soa = dis->len_payload >= 12 && ((dis->data_payload[8] << 8) | dis->data_payload[9]);
+	if (negative && !has_soa && !ip_is_private(server) && orch_host_lock(op->pool, server) == off)
 	{
 		dns_drop_dis = dis;
 		/* once per name and server and half a minute in the log */
