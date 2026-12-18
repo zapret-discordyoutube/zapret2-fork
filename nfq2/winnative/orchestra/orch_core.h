@@ -120,6 +120,7 @@ enum {
 	ORCH_WHY_ALL_FAILED = 6,  /* everything failed here: the least bad one again */
 	ORCH_WHY_OFF = 7,         /* the protocol is off here for a while (stuck QUIC): the browser goes to TCP */
 	ORCH_WHY_SIBLING = 8,     /* not tried here yet, but it works for this site over the other IP family */
+	ORCH_WHY_NEIGHBOUR = 9,   /* not tried here yet, but it works on neighbouring addresses of the same network */
 };
 
 /* A named site reached over IPv6 is learned apart from the same site over IPv4: its key is the name + this tag.

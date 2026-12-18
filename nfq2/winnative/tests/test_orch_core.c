@@ -533,6 +533,30 @@ static void test_ipv6_apart(void)
 	orch_pool_destroy(q);
 }
 
+static void test_address_neighbours(void)
+{
+	/* Discord in Chromium 2026-12-18: the first voice server failed on the strategy that works for every
+	 * unblocked STUN server elsewhere; the next voice server of the same network must not start with it again,
+	 * and what worked on one voice server goes first on the others */
+	orch_pool *p = pool_new(10, 0);
+	for (int i = 0; i < 20; i++) orch_report(p, "172.237.61.0/24", 0, true, 1 + i * 0.01);
+	CHECK(orch_choose(p, "35.217.3.0/24", 10) == 0);
+	orch_report(p, "35.217.3.0/24", 0, false, 11);
+	CHECK(orch_choose(p, "35.217.48.0/24", 12) != 0);
+	orch_report(p, "35.217.48.0/24", 5, true, 13);
+	CHECK(orch_choose(p, "35.217.8.0/24", 14) == 5);
+	CHECK(last_choose_n == ORCH_WHY_NEIGHBOUR);
+	/* another network does not count as a neighbour */
+	CHECK(orch_choose(p, "36.1.2.0/24", 15) == 0);
+	/* IPv6: the same /32 */
+	orch_report(p, "2a00:dd80:3c::/48", 7, true, 20);
+	CHECK(orch_choose(p, "2a00:dd80:40::/48", 21) == 7);
+	CHECK(last_choose_n == ORCH_WHY_NEIGHBOUR);
+	/* named sites have no address neighbours */
+	CHECK(orch_choose(p, "35.217.example.com", 22) == 0);
+	orch_pool_destroy(p);
+}
+
 static void test_quic_packets(void)
 {
 	uint8_t initial[1250] = {0}, small[40] = {0}, shortp[60] = {0};
@@ -558,6 +582,7 @@ int main(void)
 	test_quic_off();
 	test_quic_stuck_is_short();
 	test_ipv6_apart();
+	test_address_neighbours();
 	test_browser_refused_answer();
 	test_cut_is_a_proof();
 	test_basics();

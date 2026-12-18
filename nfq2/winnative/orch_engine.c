@@ -63,10 +63,12 @@ void __real_lua_shutdown(void);
  * checks every few ms, three of them went out in 0.1 s, before any server could answer
  * (Discord in Chromium 2026-12-18: 35.217.8.172:50008 "no answer" after 0.1 s) */
 #define UDP_ANSWER_MS 700
-/* a UDP flow that got no answer tries the next strategy on its next packets, this many times: a call keeps
- * one socket for its whole life, a verdict alone never helped it (owner 2026-12-18: the Discord call in the
- * browser hung on «Проверка маршрута» on the first strategy) */
-#define UDP_ROTATE_MAX 8
+/* rotate=N lets a UDP flow without an answer try the next strategy on its next packets. Off by default:
+ * the filter judges a UDP flow by its first packets and keeps the verdict for the flow, so a later fake
+ * changes nothing, and every strategy tried that way was charged a false failure (Discord in Chromium
+ * 2026-12-18: 6 strategies in 4 s on 35.217.3.191:50005, all "no answer", among them the one that passed
+ * the voice server's own discovery packet from the first packet). The next call gets the next strategy */
+#define UDP_ROTATE_MAX 0
 #define MAX_PROFILES 64
 #define MAX_POOLS 16
 
@@ -430,7 +432,7 @@ static oprofile *profile_get(const struct desync_profile *dp)
 			op->udp_in = arg_int(f, "udp_in", 1);
 			{
 				const char *k = key && *key ? key : "tls";
-				op->rotate = arg_int(f, "rotate", !strcmp(k, "stun") || !strcmp(k, "discord") ? UDP_ROTATE_MAX : 0);
+				op->rotate = arg_int(f, "rotate", UDP_ROTATE_MAX);
 			}
 			if (op->pool)
 			{
@@ -628,8 +630,8 @@ static void conn_finish(oconn *c, bool success, const char *why)
 	report_conn = NULL;
 }
 
-/* a UDP flow got no answer: the failure is reported, and while rotations are left the flow takes the next
- * strategy for its next packets (a call keeps its socket; the old Lua orchestrator rotated inside a flow too) */
+/* a UDP flow got no answer: the failure is reported, and while rotations are left (rotate=, off by default)
+ * the flow takes the next strategy for its next packets */
 static void udp_fail_rotate(oconn *c, const char *why)
 {
 	conn_finish(c, false, why);

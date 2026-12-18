@@ -304,6 +304,42 @@ static bool sibling_works(const host_t *s, int i)
 	return s->ok[i] >= 0.5f && s->miss[i] < 2 && s->ok[i] > s->fail[i];
 }
 
+/* two sites known by address are neighbours when they share the /16 of IPv4 or the /32 of IPv6: one
+ * provider's network, where the filter treats them alike (Discord voice servers 35.217.x.x 2026-12-18).
+ * The length of that shared prefix, 0 for a named site */
+static size_t addr_prefix_len(const char *name)
+{
+	if (!strchr(name, '/')) return 0;
+	char sep = strchr(name, ':') ? ':' : '.';
+	const char *s = strchr(name, sep);
+	if (!s) return 0;
+	s = strchr(s + 1, sep);
+	return s ? (size_t)(s - name + 1) : 0;
+}
+
+/* what the neighbours of a site known by address say about each strategy: nb[i] = 1 it works on one of
+ * them, -1 it failed on one and works on none, 0 nothing known. False when the site has no neighbours */
+static bool neighbours_scan(orch_pool *p, const host_t *h, signed char *nb)
+{
+	size_t l = addr_prefix_len(h->name);
+	if (!l) return false;
+	bool any = false;
+	memset(nb, 0, (size_t)p->n);
+	for (host_t *s = p->hosts; s; s = s->hh.next)
+	{
+		if (s == h || addr_prefix_len(s->name) != l || strncmp(s->name, h->name, l)) continue;
+		any = true;
+		int n = s->cap < p->n ? s->cap : p->n;
+		for (int i = 0; i < n; i++)
+		{
+			if (s->banned[i]) continue;
+			if (s->lock == i || (s->ok[i] >= 0.5f && s->miss[i] < 2 && s->ok[i] > s->fail[i])) nb[i] = 1;
+			else if (!nb[i] && s->fail[i] >= 0.5f && s->ok[i] < 0.5f) nb[i] = -1;
+		}
+	}
+	return any;
+}
+
 static void host_decay(orch_pool *p, host_t *h, double now)
 {
 	if (h->t < 0) { h->t = now; return; }
@@ -395,6 +431,11 @@ int orch_choose(orch_pool *p, const char *name, double now)
 	bool known = false;
 	for (int i = 0; i < p->n && !known; i++) known = h->ok[i] >= 0.5f && !h->banned[i];
 	host_t *sib = host_sibling(p, h);
+	/* a site known by address learns from its neighbours: a voice server the call has not reached yet
+	 * starts with what worked on another server of the same network, not with what works on unblocked
+	 * servers elsewhere, and skips what already failed next door */
+	signed char nbs[256], *nb = p->n <= (int)sizeof(nbs) ? nbs : malloc((size_t)p->n);
+	bool has_nb = nb && neighbours_scan(p, h, nb);
 	fly_count(h, -1, now); /* drop the expired ones */
 	double w = p->cfg.prior_weight, best = -1;
 	int besti = -1;
@@ -417,7 +458,10 @@ int orch_choose(orch_pool *p, const char *name, double now)
 			v += 0.25 * fmin(1.0, p->s[i].gbig / 5.0);
 		}
 		/* not tried here yet and it works for this site over the other IP family: the filter is often the same */
-		if (h->ok[i] < 0.5f && h->fail[i] < 0.5f && !h->miss[i] && sibling_works(sib, i)) v += 0.35;
+		bool fresh = h->ok[i] < 0.5f && h->fail[i] < 0.5f && !h->miss[i];
+		if (fresh && sibling_works(sib, i)) v += 0.35;
+		else if (fresh && has_nb && nb[i] > 0) v += 0.35;
+		else if (fresh && has_nb && nb[i] < 0) v -= 0.8; /* failed next door and worked on no neighbour */
 		if ((h->fail[i] > 0.5f && h->ok[i] < 0.5f) || h->miss[i] >= 2) v -= 1.0;
 		else if (h->late[i] && h->ok[i] < 0.5f) v -= 0.9;
 		if (v > best_nofly || besti_nofly < 0) { best_nofly = v; besti_nofly = i; }
@@ -433,8 +477,10 @@ int orch_choose(orch_pool *p, const char *name, double now)
 	else if (besti != besti_nofly) why = ORCH_WHY_SPREAD;
 	else if (h->ok[besti] >= 0.5f && h->miss[besti] < 2) why = ORCH_WHY_WORKED_HERE;
 	else if (h->ok[besti] < 0.5f && h->fail[besti] < 0.5f && !h->miss[besti] && sibling_works(sib, besti)) why = ORCH_WHY_SIBLING;
+	else if (h->ok[besti] < 0.5f && h->fail[besti] < 0.5f && !h->miss[besti] && has_nb && nb[besti] > 0) why = ORCH_WHY_NEIGHBOUR;
 	else if (h->late[besti]) why = ORCH_WHY_LATE;
 	else if (h->fail[besti] > 0.5f || h->miss[besti] >= 2) why = ORCH_WHY_ALL_FAILED;
+	if (nb && nb != nbs) free(nb);
 	if (besti >= 0 && h->lock < 0) emit(p, ORCH_EV_CHOOSE, h, besti, why);
 	return besti;
 }
