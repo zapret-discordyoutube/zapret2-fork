@@ -745,7 +745,9 @@ int orch_host_failed(orch_pool *p, const char *name, bool *worked)
 	if (!h) return 0;
 	for (int i = 0; i < h->cap && i < p->n; i++)
 	{
-		if (h->ok[i] >= 0.5f) *worked = true;
+		/* works now: it worked here and has not failed since (a site whose address got closed later worked
+		 * before; its old successes say nothing about the address now) */
+		if (h->ok[i] >= 0.5f && !h->miss[i]) *worked = true;
 		else if (h->fail[i] >= 0.5f || h->miss[i]) n++;
 	}
 	return n;

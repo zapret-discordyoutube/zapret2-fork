@@ -586,6 +586,9 @@ static void test_host_failed(void)
 	CHECK(orch_host_failed(p, "x.io", &worked) == 6 && !worked);
 	orch_report(p, "x.io", 8, true, 10);
 	CHECK(orch_host_failed(p, "x.io", &worked) == 6 && worked);
+	/* the one that worked fails now too: the address got closed later */
+	orch_report(p, "x.io", 8, false, 11);
+	CHECK(orch_host_failed(p, "x.io", &worked) == 7 && !worked);
 	orch_pool_destroy(p);
 }
 
