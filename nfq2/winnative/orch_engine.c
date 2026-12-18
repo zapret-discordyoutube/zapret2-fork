@@ -570,6 +570,7 @@ static bool remote_is_local(const struct dissect *dis)
 			(a & 0xFFFF0000) == 0xC0A80000 ||   /* 192.168/16 */
 			(a & 0xFFFF0000) == 0xA9FE0000 ||   /* 169.254/16 */
 			(a & 0xFFC00000) == 0x64400000 ||   /* 100.64/10 */
+			(a & 0xFFFE0000) == 0xC6120000 ||   /* 198.18/15 : fake addresses of local proxies (TUN mode) */
 			(a >> 28) == 0xE ||                 /* 224/4 multicast */
 			a == 0xFFFFFFFF;
 	}
@@ -1013,6 +1014,10 @@ static void dns_packet(oprofile *op, const struct dissect *dis, bool in)
 	bool forged_look;
 	if (!in || !dis->udp || ntohs(dis->udp->uh_sport) != 53 || !op->dns_drop_n) return;
 	if (!dns_answer(dis->data_payload, dis->len_payload, name, sizeof(name), &rcode, &an, &forged_look)) return;
+	/* reverse lookups are no site: a provider does not forge them, and dropping a real «no such name» there made
+	 * Windows wait for the timeout (owner's PC 2026-12-18: «DNS FORGED: …ip6.arpa») */
+	size_t nl = strlen(name);
+	if (nl >= 5 && !strcmp(name + nl - 5, ".arpa")) return;
 	if (dis->ip) inet_ntop(AF_INET, &dis->ip->ip_src, server, sizeof(server));
 	else if (dis->ip6) inet_ntop(AF_INET6, &dis->ip6->ip6_src, server, sizeof(server));
 	bool positive = rcode == 0 && an > 0, negative = rcode == 3;
