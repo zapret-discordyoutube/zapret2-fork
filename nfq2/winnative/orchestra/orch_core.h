@@ -74,6 +74,11 @@ bool orch_exclude_add(orch_pool *p, const char *host_suffix, const char *strateg
 
 /* strategy for a new connection of the host. -1 only if the pool is empty or everything is excluded */
 int orch_choose(orch_pool *p, const char *host, double now);
+/* the same, for a named site whose server address is in the network net ("92.123.0.0/16", "2a02:26f0::/32"):
+ * what worked or failed for other sites on that network goes into the choice (orch_note_net) */
+int orch_choose_net(orch_pool *p, const char *host, const char *net, double now);
+/* a verdict of a named site on a server of the network net: counted for the network, not kept on disk */
+void orch_note_net(orch_pool *p, const char *net, int idx, bool success, double now);
 /* outcome of a connection that used strategy idx */
 void orch_report(orch_pool *p, const char *host, int idx, bool success, double now);
 /* how strong an outcome is (the TSPU volume block cuts foreign hosts after ~16 KB of an answer):
@@ -121,6 +126,7 @@ enum {
 	ORCH_WHY_OFF = 7,         /* the protocol is off here for a while (stuck QUIC): the browser goes to TCP */
 	ORCH_WHY_SIBLING = 8,     /* not tried here yet, but it works for this site over the other IP family */
 	ORCH_WHY_NEIGHBOUR = 9,   /* not tried here yet, but it works on neighbouring addresses of the same network */
+	ORCH_WHY_NET = 10,        /* not tried here yet, but it works for other sites on servers of the same network */
 };
 
 /* A named site reached over IPv6 is learned apart from the same site over IPv4: its key is the name + this tag.

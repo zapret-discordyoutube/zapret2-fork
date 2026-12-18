@@ -557,6 +557,25 @@ static void test_address_neighbours(void)
 	orch_pool_destroy(p);
 }
 
+static void test_server_network(void)
+{
+	/* dw.com and krymr.com on Akamai 2026-12-18: what worked for one site of a server network goes first for the next */
+	orch_pool *p = pool_new(10, 0);
+	for (int i = 0; i < 20; i++) orch_report(p, "other.org", 0, true, 1 + i * 0.01);
+	CHECK(orch_choose_net(p, "krymr.com", "2a02:26f0::/32", 10) == 0);
+	orch_note_net(p, "2a02:26f0::/32", 0, false, 11);
+	orch_note_net(p, "2a02:26f0::/32", 0, false, 11);
+	orch_note_net(p, "2a02:26f0::/32", 6, true, 12);
+	CHECK(orch_choose_net(p, "rferl.org", "2a02:26f0::/32", 13) == 6);
+	CHECK(last_choose_n == ORCH_WHY_NET);
+	/* another network: the global best */
+	CHECK(orch_choose_net(p, "x.com", "151.101.0.0/16", 14) == 0);
+	/* what the site itself knows still wins */
+	for (int i = 0; i < 3; i++) orch_report(p, "dw.com", 2, true, 20 + i);
+	CHECK(orch_choose_net(p, "dw.com", "2a02:26f0::/32", 30) == 2);
+	orch_pool_destroy(p);
+}
+
 static void test_quic_packets(void)
 {
 	uint8_t initial[1250] = {0}, small[40] = {0}, shortp[60] = {0};
@@ -583,6 +602,7 @@ int main(void)
 	test_quic_stuck_is_short();
 	test_ipv6_apart();
 	test_address_neighbours();
+	test_server_network();
 	test_browser_refused_answer();
 	test_cut_is_a_proof();
 	test_basics();

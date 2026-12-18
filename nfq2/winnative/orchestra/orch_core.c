@@ -56,6 +56,7 @@ struct orch_pool {
 	int n, cap;
 	double *gok, *gfail, gt;
 	host_t *hosts;
+	host_t *nets;         /* server networks of named sites (orch_note_net): this run only, never saved */
 	excl_t *ex;
 	orch_event_cb cb;
 	void *ud;
@@ -162,6 +163,11 @@ void orch_pool_destroy(orch_pool *p)
 	HASH_ITER(hh, p->hosts, h, tmp)
 	{
 		HASH_DEL(p->hosts, h);
+		host_free(h);
+	}
+	HASH_ITER(hh, p->nets, h, tmp)
+	{
+		HASH_DEL(p->nets, h);
 		host_free(h);
 	}
 	while ((e = p->ex))
@@ -407,7 +413,38 @@ static void fly_done(host_t *h, int i)
 		}
 }
 
+/* the counts of a server network (orch_note_net) */
+static host_t *net_get(orch_pool *p, const char *net, bool create)
+{
+	host_t *h;
+	if (!net || !*net) return NULL;
+	HASH_FIND_STR(p->nets, net, h);
+	if (!h && create && strlen(net) < ORCH_HOST_MAX && (h = calloc(1, sizeof(*h))))
+	{
+		strcpy(h->name, net);
+		h->lock = h->streak_idx = -1;
+		h->t = -1;
+		if (!host_grow(h, p->n ? p->n : 1)) { host_free(h); return NULL; }
+		HASH_ADD_STR(p->nets, name, h);
+	}
+	return h && host_grow(h, p->n) ? h : NULL;
+}
+
+void orch_note_net(orch_pool *p, const char *net, int idx, bool success, double now)
+{
+	if (idx < 0 || idx >= p->n) return;
+	host_t *h = net_get(p, net, true);
+	if (!h) return;
+	host_decay(p, h, now);
+	if (success) h->ok[idx] += 1; else h->fail[idx] += 1;
+}
+
 int orch_choose(orch_pool *p, const char *name, double now)
+{
+	return orch_choose_net(p, name, NULL, now);
+}
+
+int orch_choose_net(orch_pool *p, const char *name, const char *net, double now)
 {
 	if (!p->n) return -1;
 	host_t *h = host_get(p, name, true);
@@ -436,6 +473,11 @@ int orch_choose(orch_pool *p, const char *name, double now)
 	 * servers elsewhere, and skips what already failed next door */
 	signed char nbs[256], *nb = p->n <= (int)sizeof(nbs) ? nbs : malloc((size_t)p->n);
 	bool has_nb = nb && neighbours_scan(p, h, nb);
+	/* a named site learns from the other sites on servers of the same network: a CDN answers a trick the same
+	 * way whatever the site (dw.com and krymr.com on Akamai 2026-12-18: the same strategy failed on both and
+	 * the same one worked, each found it again from scratch) */
+	host_t *nh = !strchr(name, '/') ? net_get(p, net, false) : NULL;
+	if (nh) host_decay(p, nh, now);
 	fly_count(h, -1, now); /* drop the expired ones */
 	double w = p->cfg.prior_weight, best = -1;
 	int besti = -1;
@@ -462,6 +504,8 @@ int orch_choose(orch_pool *p, const char *name, double now)
 		if (fresh && sibling_works(sib, i)) v += 0.35;
 		else if (fresh && has_nb && nb[i] > 0) v += 0.35;
 		else if (fresh && has_nb && nb[i] < 0) v -= 0.8; /* failed next door and worked on no neighbour */
+		else if (fresh && nh && nh->ok[i] >= 0.9f && nh->ok[i] > nh->fail[i]) v += 0.5;
+		else if (fresh && nh && nh->fail[i] >= 1.8f && nh->ok[i] < 0.5f) v -= 0.6; /* (counts decay: 0.9, 1.8) */
 		if ((h->fail[i] > 0.5f && h->ok[i] < 0.5f) || h->miss[i] >= 2) v -= 1.0;
 		else if (h->late[i] && h->ok[i] < 0.5f) v -= 0.9;
 		if (v > best_nofly || besti_nofly < 0) { best_nofly = v; besti_nofly = i; }
@@ -478,6 +522,7 @@ int orch_choose(orch_pool *p, const char *name, double now)
 	else if (h->ok[besti] >= 0.5f && h->miss[besti] < 2) why = ORCH_WHY_WORKED_HERE;
 	else if (h->ok[besti] < 0.5f && h->fail[besti] < 0.5f && !h->miss[besti] && sibling_works(sib, besti)) why = ORCH_WHY_SIBLING;
 	else if (h->ok[besti] < 0.5f && h->fail[besti] < 0.5f && !h->miss[besti] && has_nb && nb[besti] > 0) why = ORCH_WHY_NEIGHBOUR;
+	else if (h->ok[besti] < 0.5f && h->fail[besti] < 0.5f && !h->miss[besti] && nh && nh->ok[besti] >= 0.9f && nh->ok[besti] > nh->fail[besti]) why = ORCH_WHY_NET;
 	else if (h->late[besti]) why = ORCH_WHY_LATE;
 	else if (h->fail[besti] > 0.5f || h->miss[besti] >= 2) why = ORCH_WHY_ALL_FAILED;
 	if (nb && nb != nbs) free(nb);

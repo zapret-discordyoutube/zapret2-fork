@@ -127,6 +127,7 @@ typedef struct oconn_s {
 	bool in_hi_set;
 	int rotations;               /* strategies this UDP flow went through (udp_fail_rotate) */
 	bool udp;
+	char net[48];                /* server network of a named site ("92.123.0.0/16"), "" for sites known by address */
 	/* a TCP connection whose SYN the server never answered: the address does not accept connections (a dead
 	 * relay from the hosts file, a server that is off, an address the provider closed). The OS repeats an
 	 * unanswered SYN, so two SYNs without client data mean no SYN-ACK came, whatever this filter sees inbound */
@@ -627,6 +628,7 @@ static void conn_finish(oconn *c, bool success, const char *why)
 	else if (!success && (!strcmp(why, "client_alert") || !strcmp(why, "client_alert_late")))
 		proof = ORCH_PROOF_BROKEN;
 	orch_report_proof(c->op->pool, c->host, c->strat, success, proof, now_wall());
+	if (c->net[0]) orch_note_net(c->op->pool, c->net, c->strat, success, now_wall());
 	/* a small answer passes under the volume cut whatever the strategy, and the browser goes on using the
 	 * connection (HTTP/2 keeps one connection for the whole page): keep watching it until it carries an
 	 * answer past the cut, or freezes in the cut zone (discord.com 2026-12-18: 509 requests waiting,
@@ -662,6 +664,7 @@ static void conn_late_fail(oconn *c, const char *why)
 	report_in = c->in_bytes;
 	report_conn = c;
 	orch_report_proof(c->op->pool, c->host, c->strat, false, !strcmp(why, "client_alert_late") ? ORCH_PROOF_BROKEN : ORCH_PROOF_CUT, now_wall());
+	if (c->net[0]) orch_note_net(c->op->pool, c->net, c->strat, false, now_wall());
 	report_why = NULL;
 	report_conn = NULL;
 }
@@ -810,6 +813,20 @@ static void purge(time_t now)
 }
 
 /* the server's address and port, for the log */
+/* the network of a server address: the /16 of IPv4, the /32 of IPv6 (one CDN or provider) */
+static void net_of(char *dst, size_t size, const char *ip)
+{
+	unsigned a, b;
+	*dst = 0;
+	if (strchr(ip, ':'))
+	{
+		const char *s = strchr(ip, ':');
+		if (s && (s = strchr(s + 1, ':')) && s - ip < 20) snprintf(dst, size, "%.*s::/32", (int)(s - ip), ip);
+	}
+	else if (sscanf(ip, "%u.%u.", &a, &b) == 2)
+		snprintf(dst, size, "%u.%u.0.0/16", a, b);
+}
+
 static void conn_where(oconn *c, const struct dissect *dis)
 {
 	c->ip[0] = 0;
@@ -888,8 +905,9 @@ static void orch_packet(oprofile *op, const t_lua_desync_context *ctx)
 		if (*key && !(syn_only && !(ct->hostname && *ct->hostname)))
 		{
 			snprintf(c->host, sizeof(c->host), "%s", key);
-			c->strat = orch_choose(op->pool, c->host, now_wall());
 			conn_where(c, dis);
+			if (!strchr(c->host, '/')) net_of(c->net, sizeof(c->net), c->ip);
+			c->strat = orch_choose_net(op->pool, c->host, c->net, now_wall());
 			/* QUIC is off for this site: its packets are dropped, there is nothing to judge */
 			if (c->strat >= 0 && c->strat == orch_pool_off(op->pool)) c->done = true;
 		}
