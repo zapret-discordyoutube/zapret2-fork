@@ -457,7 +457,18 @@ int orch_choose_net(orch_pool *p, const char *name, const char *net, double now)
 		emit(p, ORCH_EV_CHOOSE, h, p->off, ORCH_WHY_OFF);
 		return p->off;
 	}
-	if (h->lock >= 0 && h->lock < p->n && !h->banned[h->lock]) return h->lock;
+	int avoid = -1;
+	if (h->lock >= 0 && h->lock < p->n && !h->banned[h->lock])
+	{
+		/* the lock never worked on this server network and failed there, while it is proven on the site: this
+		 * network chooses for itself and the lock stays for the others (twitch.tv 2026-12-19: fine on Fastly,
+		 * stalled on CloudFront 3.171/16; four stalls there unlocked the site everywhere and broke the video) */
+		int l = h->lock;
+		host_t *ln = !h->pinned && !strchr(name, '/') ? net_get(p, net, false) : NULL;
+		if (ln) host_decay(p, ln, now);
+		if (!(ln && ln->fail[l] >= 0.9f && ln->ok[l] < 0.5f && h->ok[l] >= 2.5f)) return l;
+		avoid = l;
+	}
 	host_decay(p, h, now);
 	pool_decay(p, now);
 
@@ -483,7 +494,7 @@ int orch_choose_net(orch_pool *p, const char *name, const char *net, double now)
 	int besti = -1;
 	for (int i = 0; i < p->n; i++)
 	{
-		if (h->banned[i] || i == p->off) continue; /* "off" is not a way to reach the site, only a refusal */
+		if (h->banned[i] || i == p->off || i == avoid) continue; /* "off" is not a way to reach the site, only a refusal */
 		double m = pool_mean(p, i);
 		double a = h->ok[i] + w * m, b = h->fail[i] + w * (1.0 - m);
 		/* greedy on the expected rate; sometimes a Thompson draw lets a less known strategy show itself */
@@ -526,7 +537,8 @@ int orch_choose_net(orch_pool *p, const char *name, const char *net, double now)
 	else if (h->late[besti]) why = ORCH_WHY_LATE;
 	else if (h->fail[besti] > 0.5f || h->miss[besti] >= 2) why = ORCH_WHY_ALL_FAILED;
 	if (nb && nb != nbs) free(nb);
-	if (besti >= 0 && h->lock < 0) emit(p, ORCH_EV_CHOOSE, h, besti, why);
+	if (besti >= 0 && avoid >= 0) why = ORCH_WHY_NET_LOCK;
+	if (besti >= 0 && (h->lock < 0 || avoid >= 0)) emit(p, ORCH_EV_CHOOSE, h, besti, why);
 	return besti;
 }
 

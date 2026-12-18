@@ -132,6 +132,7 @@ enum {
 	ORCH_WHY_SIBLING = 8,     /* not tried here yet, but it works for this site over the other IP family */
 	ORCH_WHY_NEIGHBOUR = 9,   /* not tried here yet, but it works on neighbouring addresses of the same network */
 	ORCH_WHY_NET = 10,        /* not tried here yet, but it works for other sites on servers of the same network */
+	ORCH_WHY_NET_LOCK = 11,   /* the locked one fails on servers of this network: here another one is chosen */
 };
 
 /* A named site reached over IPv6 is learned apart from the same site over IPv4: its key is the name + this tag.

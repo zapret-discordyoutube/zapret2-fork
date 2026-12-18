@@ -576,6 +576,23 @@ static void test_server_network(void)
 	orch_pool_destroy(p);
 }
 
+static void test_lock_fails_on_one_network(void)
+{
+	/* twitch.tv 2026-12-19: the lock works on Fastly, stalls on CloudFront; that network picks its own */
+	orch_pool *p = pool_new(10, 0);
+	for (int i = 0; i < 3; i++) { orch_report(p, "twitch.tv", 4, true, 1 + i); orch_note_net(p, "146.75.0.0/16", 4, true, 1 + i); }
+	CHECK(orch_host_lock(p, "twitch.tv") == 4);
+	CHECK(orch_choose_net(p, "twitch.tv", "3.171.0.0/16", 10) == 4);
+	orch_note_net(p, "3.171.0.0/16", 4, false, 11);
+	int other = orch_choose_net(p, "twitch.tv", "3.171.0.0/16", 12);
+	CHECK(other >= 0 && other != 4);
+	CHECK(last_choose_n == ORCH_WHY_NET_LOCK);
+	/* the lock stays and other networks keep it */
+	CHECK(orch_host_lock(p, "twitch.tv") == 4);
+	CHECK(orch_choose_net(p, "twitch.tv", "146.75.0.0/16", 13) == 4);
+	orch_pool_destroy(p);
+}
+
 static void test_host_failed(void)
 {
 	/* playtester.io on a closed address 2026-12-18: 12 strategies failed alike, none ever worked */
@@ -633,6 +650,7 @@ int main(void)
 	test_ipv6_apart();
 	test_address_neighbours();
 	test_server_network();
+	test_lock_fails_on_one_network();
 	test_engine_mark();
 	test_host_failed();
 	test_browser_refused_answer();
