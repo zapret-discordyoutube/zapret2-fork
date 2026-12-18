@@ -131,6 +131,9 @@ if [ "$WN_ENGINE" = winws2 ]; then
 		-w -c "$SQLITE_DIR/sqlite3.c" -o "$OBJ/winnative_sqlite3.o"
 	$TRIPLE-clang $CFLAGS -include "$W/compat.h" -I"$W/include" -Iwindows -I. -I"$W" -c "$W/orch_engine.c" -o "$OBJ/winnative_orch_engine.o"
 	WRAP="$WRAP -Wl,--wrap=lua_instance_cutoff_check -Wl,--wrap=lua_shutdown -Wl,--wrap=lua_init -Wl,--wrap=win_sandbox"
+	# a closed server address replaced by a working one of the same operator (redirect.c, WN_REDIRECT)
+	$TRIPLE-clang $CFLAGS -c "$W/redirect.c" -o "$OBJ/winnative_redirect.o"
+	WRAP="$WRAP -Wl,--wrap=dpi_desync_packet"
 fi
 
 [ "$WN_ENGINE" = winws2 ] && LUALIBS="-lluajit-5.1" || LUALIBS=
