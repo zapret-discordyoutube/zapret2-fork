@@ -88,6 +88,12 @@ int orch_host_failed(orch_pool *p, const char *name, bool *worked);
 void orch_report(orch_pool *p, const char *host, int idx, bool success, double now);
 /* how strong an outcome is (the TSPU volume block cuts foreign hosts after ~16 KB of an answer):
  * BIG - the answer went past the cut, CUT - the stream was cut by volume */
+/* how a site is blocked (owner 2026-12-19: «блокируют по-разному, нужно чтобы программа всё это понимала"): the pool
+ * learns which strategies work on sites blocked the same way and tries them first on the next such site */
+enum { ORCH_BLOCK_NONE = 0, ORCH_BLOCK_NAME = 1 /* the request never reaches the server: filter by name */,
+	ORCH_BLOCK_RST = 2 /* the provider resets the connection */, ORCH_BLOCK_N = 3 };
+void orch_note_block(orch_pool *p, const char *name, int kind, double now);
+
 enum { ORCH_PROOF_NONE = 0, ORCH_PROOF_BIG = 1, ORCH_PROOF_CUT = 2,
 	/* BROKEN - the browser refused the server's answer (a fatal TLS alert): the strategy damages the connection,
 	 * as final as a cut, but it says nothing about a volume cut (unlock n -3) */

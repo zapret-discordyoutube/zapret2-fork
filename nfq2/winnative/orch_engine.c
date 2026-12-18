@@ -326,7 +326,7 @@ static void json_str(char *dst, size_t size, const char *s)
 static void on_event(void *ud, const orch_event *ev)
 {
 	static const char *names[] = { "choose", "success", "fail", "lock", "unlock", "dpi_changed", "reset" };
-	char host[ORCH_HOST_MAX * 2], strat[ORCH_ID_MAX * 2], line[600];
+	char host[ORCH_HOST_MAX * 2], strat[ORCH_ID_MAX * 2], line[1000];
 	(void)ud;
 	if (quiet_now) return;
 	json_str(host, sizeof(host), ev->host ? ev->host : "");
@@ -365,6 +365,14 @@ static void on_event(void *ud, const orch_event *ev)
 		long wait = c->t_wait_ms ? (long)(now - c->t_wait_ms) : -1;
 		len += snprintf(line + len, sizeof(line) - len, ",\"ip\":\"%s\",\"port\":%u,\"ttfb\":%ld,\"dur\":%ld,\"out\":%llu,\"inr\":%d,\"rec\":%d,\"kbs\":%ld,\"req\":%d,\"wait\":%ld",
 			c->ip, (unsigned)c->port, ttfb, dur, (unsigned long long)c->out_bytes, c->in_retrans, c->records, kbs, c->reqs, wait);
+		/* the full name the browser asked for: the key is cut to the site (ei.phncdn.com is learned as phncdn.com),
+		 * the log shows which server of the site it was (owner 2026-12-19: «улучши логи чтобы понять как работало») */
+		if (c->sni[0] && strcmp(c->sni, c->host) && len > 0 && (size_t)len < sizeof(line))
+		{
+			char s[ORCH_HOST_MAX * 2];
+			json_str(s, sizeof(s), c->sni);
+			len += snprintf(line + len, sizeof(line) - len, ",\"sni\":\"%s\"", s);
+		}
 	}
 	if (len > 0 && (size_t)len < sizeof(line) - 1) { line[len] = '}'; line[len + 1] = 0; }
 	if (ev->kind != ORCH_EV_CHOOSE) DLOG("orchestra: %s\n", line);
@@ -685,6 +693,13 @@ static void conn_finish(oconn *c, bool success, const char *why)
 	}
 	else if (!success && (!strcmp(why, "client_alert") || !strcmp(why, "client_alert_late")))
 		proof = ORCH_PROOF_BROKEN;
+	/* how the site is blocked: the pool learns strategies per kind of block, not only per site */
+	if (!success)
+	{
+		int kind = !strcmp(why, "retrans") || !strcmp(why, "no_answer") || !strcmp(why, "silent") ? ORCH_BLOCK_NAME
+			: !strcmp(why, "rst") ? ORCH_BLOCK_RST : ORCH_BLOCK_NONE;
+		orch_note_block(c->op->pool, c->host, kind, now_wall());
+	}
 	orch_report_proof(c->op->pool, c->host, c->strat, success, proof, now_wall());
 	if (c->net[0]) orch_note_net(c->op->pool, c->net, c->strat, success, now_wall());
 	if (!success && !c->in_data) addr_blocked_check(c);

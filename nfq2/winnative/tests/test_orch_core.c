@@ -593,6 +593,25 @@ static void test_lock_fails_on_one_network(void)
 	orch_pool_destroy(p);
 }
 
+static void test_block_kind_learning(void)
+{
+	/* sites blocked by name: what worked on other such sites goes first on the next one, ahead of a strategy that
+	 * is great on unblocked sites and failed on the blocked ones (owner 2026-12-19: «блокируют по-разному») */
+	orch_pool *p = pool_new(10, 0);
+	for (int i = 0; i < 30; i++) orch_report(p, "free.org", 0, true, 1 + i * 0.01);
+	const char *blocked[] = { "a.org", "b.org", "c.org" };
+	for (int k = 0; k < 3; k++)
+	{
+		orch_note_block(p, blocked[k], ORCH_BLOCK_NAME, 2);
+		orch_report(p, blocked[k], 0, false, 2 + k * 0.1);
+		orch_report(p, blocked[k], 7, true, 2.05 + k * 0.1);
+	}
+	CHECK(orch_choose(p, "new.org", 5) == 0);          /* nothing known about it yet: the global best */
+	orch_note_block(p, "new.org", ORCH_BLOCK_NAME, 6);
+	CHECK(orch_choose(p, "new.org", 7) == 7);          /* blocked by name: what works on such sites */
+	orch_pool_destroy(p);
+}
+
 static void test_host_failed(void)
 {
 	/* playtester.io on a closed address 2026-12-18: 12 strategies failed alike, none ever worked */
@@ -651,6 +670,7 @@ int main(void)
 	test_address_neighbours();
 	test_server_network();
 	test_lock_fails_on_one_network();
+	test_block_kind_learning();
 	test_engine_mark();
 	test_host_failed();
 	test_browser_refused_answer();

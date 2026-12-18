@@ -10,6 +10,7 @@ typedef struct {
 	char id[ORCH_ID_MAX];
 	uint8_t tier;
 	float gbig;           /* answers it carried past the volume cut on this machine (ORCH_PROOF_BIG) */
+	float kok[ORCH_BLOCK_N], kfail[ORCH_BLOCK_N]; /* outcomes on sites blocked each way (orch_note_block), this run */
 } strat_t;
 
 typedef struct excl {
@@ -38,6 +39,7 @@ typedef struct host {
 	uint8_t *late;        /* tried after everything else here (pass on a site of a known blocked service) */
 	uint8_t *big;         /* carried an answer past the volume cut here (this run) */
 	bool cut_seen;        /* a stream to this site was cut by volume (this run): small answers prove nothing */
+	uint8_t block;        /* how this site is blocked besides the cut (ORCH_BLOCK_*), this run */
 	struct { int idx; double t; } fly[FLY_MAX]; /* strategies handed to connections still without a verdict */
 	int nfly;
 	bool pinned;         /* lock set by the user : never dropped by failures or a DPI change */
@@ -505,6 +507,13 @@ int orch_choose_net(orch_pool *p, const char *name, const char *net, double now)
 		 * the provider changed something, its old successes say nothing (meduza.io 2026-12-17 got
 		 * its former lock five times in a row after the unlock) */
 		/* on a site cut by volume, small answers prove nothing: what carried big answers on this machine goes first */
+		/* a site blocked by name (or by resets): what worked on other sites blocked that way goes first, what failed
+		 * there goes back (the kind decides the trick, not the site) */
+		if (h->block > 0 && h->block < ORCH_BLOCK_N)
+		{
+			double ko = p->s[i].kok[h->block], kf = p->s[i].kfail[h->block];
+			v += 0.6 * ko / (ko + kf + 1.0) - 0.3 * kf / (ko + kf + 1.0);
+		}
 		if (h->cut_seen)
 		{
 			if (h->ok[i] >= 0.5f && !h->big[i]) v -= 0.3;
@@ -576,6 +585,14 @@ static void dpi_change_check(orch_pool *p, host_t *h, double now)
 	emit(p, ORCH_EV_DPI_CHANGED, NULL, -1, dropped);
 }
 
+void orch_note_block(orch_pool *p, const char *name, int kind, double now)
+{
+	if (kind <= 0 || kind >= ORCH_BLOCK_N) return;
+	host_t *h = host_get(p, name, true);
+	(void)now;
+	if (h) h->block = (uint8_t)kind;
+}
+
 void orch_report(orch_pool *p, const char *name, int idx, bool success, double now)
 {
 	orch_report_proof(p, name, idx, success, ORCH_PROOF_NONE, now);
@@ -597,6 +614,7 @@ void orch_report_proof(orch_pool *p, const char *name, int idx, bool success, in
 		h->miss[idx] = 0;
 		if (idx != p->off) h->off_n = 0; /* the protocol works here: a later stuck handshake starts a new short series */
 		if (proof == ORCH_PROOF_BIG) { h->big[idx] = 1; p->s[idx].gbig += 1; }
+		if (h->block > 0 && h->block < ORCH_BLOCK_N) p->s[idx].kok[h->block] += 1;
 		if (h->streak_idx == idx) h->streak++; else { h->streak_idx = idx; h->streak = 1; }
 		emit(p, ORCH_EV_SUCCESS, h, idx, 0);
 		if (h->lock == idx)
@@ -621,6 +639,7 @@ void orch_report_proof(orch_pool *p, const char *name, int idx, bool success, in
 	else
 	{
 		h->fail[idx] += 1; p->gfail[idx] += 1;
+		if (h->block > 0 && h->block < ORCH_BLOCK_N) p->s[idx].kfail[h->block] += 1;
 		if (h->miss[idx] < 255) h->miss[idx]++;
 		if (proof == ORCH_PROOF_CUT || proof == ORCH_PROOF_BROKEN)
 		{
