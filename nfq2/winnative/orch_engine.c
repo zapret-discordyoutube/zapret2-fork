@@ -108,6 +108,12 @@ typedef struct oconn_s {
 	uint64_t in_after_req;       /* server bytes after the browser's first request (TLS: after the handshake) */
 	bool spoke_last;             /* the server sent the last data: the next client data is a new request */
 	uint64_t t_wait_ms;
+	/* the highest end of the server's data: a retransmission brings nothing new. It neither answers a
+	 * request nor counts as one (google.com over IPv6 2026-12-18: a fake that reached the server broke the
+	 * handshake, the browser showed ERR_SSL_PROTOCOL_ERROR, and 5-6 retransmissions of the server's
+	 * handshake made 1239 "complete" answers and a lock) */
+	uint32_t in_hi;
+	bool in_hi_set;
 	UT_hash_handle hh;
 } oconn;
 
@@ -555,6 +561,26 @@ static void conn_drop(oconn *c)
 
 static bool in_cut_zone(const oconn *c);
 
+/* bytes of this server segment beyond everything the server sent before (0 : a retransmission) */
+static uint32_t in_fresh(oconn *c, uint32_t seq, uint32_t len)
+{
+	uint32_t end = seq + len;
+	if (!c->in_hi_set) { c->in_hi = end; c->in_hi_set = true; return len; }
+	int32_t d = (int32_t)(end - c->in_hi);
+	if (d <= 0) return 0;
+	c->in_hi = end;
+	return (uint32_t)d < len ? (uint32_t)d : len;
+}
+
+/* a plaintext fatal TLS alert from the browser: it refused the server's handshake (the record of an alert
+ * sent before the keys are agreed is 2 bytes: level 2 = fatal). After the handshake alerts are encrypted and
+ * longer, a close_notify never matches. Typical when a fake of the strategy reached the server: the server
+ * answered the fake hello, the browser shows ERR_SSL_PROTOCOL_ERROR */
+static bool client_fatal_alert(const uint8_t *p, size_t len)
+{
+	return len >= 7 && p[0] == 0x15 && p[1] == 0x03 && p[3] == 0 && p[4] == 2 && p[5] == 2;
+}
+
 static void conn_finish(oconn *c, bool success, const char *why)
 {
 	if (c->done || c->strat < 0 || !c->op || !c->op->pool) return;
@@ -575,6 +601,8 @@ static void conn_finish(oconn *c, bool success, const char *why)
 	 * seven Google services "stalled" in one second on the owner's PC (e2e 2026-12-18 01:32:17) */
 	else if (!success && !strcmp(why, "stalled") && (c->in_after_req < ANSWER_MIN || in_cut_zone(c)))
 		proof = ORCH_PROOF_CUT;
+	else if (!success && (!strcmp(why, "client_alert") || !strcmp(why, "client_alert_late")))
+		proof = ORCH_PROOF_BROKEN;
 	orch_report_proof(c->op->pool, c->host, c->strat, success, proof, now_wall());
 	/* a small answer passes under the volume cut whatever the strategy, and the browser goes on using the
 	 * connection (HTTP/2 keeps one connection for the whole page): keep watching it until it carries an
@@ -594,7 +622,7 @@ static void conn_late_fail(oconn *c, const char *why)
 	report_why = why;
 	report_in = c->in_bytes;
 	report_conn = c;
-	orch_report_proof(c->op->pool, c->host, c->strat, false, ORCH_PROOF_CUT, now_wall());
+	orch_report_proof(c->op->pool, c->host, c->strat, false, !strcmp(why, "client_alert_late") ? ORCH_PROOF_BROKEN : ORCH_PROOF_CUT, now_wall());
 	report_why = NULL;
 	report_conn = NULL;
 }
@@ -616,8 +644,7 @@ static void watch_packet(oconn *c, const struct dissect *dis, bool in)
 	{
 		c->in_bytes += dis->len_payload;
 		c->t_last_in_ms = ms;
-		c->t_wait_ms = 0;
-		c->spoke_last = true;
+		if (in_fresh(c, ntohl(dis->tcp->th_seq), (uint32_t)dis->len_payload)) { c->t_wait_ms = 0; c->spoke_last = true; }
 		tls_feed(c, ntohl(dis->tcp->th_seq), dis->data_payload, dis->len_payload);
 		/* it carried the page past the cut: the strategy passes the volume block here */
 		if (c->in_bytes >= THROTTLE_HEAD + 4096)
@@ -631,6 +658,7 @@ static void watch_packet(oconn *c, const struct dissect *dis, bool in)
 		uint32_t end = ntohl(dis->tcp->th_seq) + (uint32_t)dis->len_payload;
 		if (!(c->out_end_set && (int32_t)(end - c->out_end) <= 0))
 		{
+			if (client_fatal_alert(dis->data_payload, dis->len_payload)) { conn_late_fail(c, "client_alert_late"); return; }
 			c->out_end = end;
 			c->out_end_set = true;
 			c->t_last_out_ms = ms;
@@ -814,9 +842,14 @@ static void orch_packet(oprofile *op, const t_lua_desync_context *ctx)
 				if (!c->t_in_ms) c->t_in_ms = ms;
 				c->t_last_in_ms = ms;
 				if (!c->t_16k_ms && c->in_bytes >= THROTTLE_HEAD) c->t_16k_ms = ms;
-				c->t_wait_ms = 0;
-				c->spoke_last = true;
-				if (c->reqs) c->in_after_req += dis->len_payload;
+				/* a retransmission of the server is no answer to a request */
+				uint32_t fresh = in_fresh(c, ntohl(dis->tcp->th_seq), (uint32_t)dis->len_payload);
+				if (fresh)
+				{
+					c->t_wait_ms = 0;
+					c->spoke_last = true;
+					if (c->reqs) c->in_after_req += fresh;
+				}
 				tls_feed(c, ntohl(dis->tcp->th_seq), dis->data_payload, dis->len_payload);
 				/* TLS alert record as the first answer : the server or the DPI refused the hello */
 				if (c->in_data == 1 && dis->data_payload[0] == 0x15 && dis->len_payload >= 7)
@@ -846,6 +879,11 @@ static void orch_packet(oprofile *op, const t_lua_desync_context *ctx)
 			uint32_t seq = ntohl(dis->tcp->th_seq), end = seq + (uint32_t)dis->len_payload;
 			if (c->out_end_set && (int32_t)(end - c->out_end) <= 0)
 				c->retrans++;
+			else if (c->in_data && client_fatal_alert(dis->data_payload, dis->len_payload))
+			{
+				conn_finish(c, false, "client_alert");
+				return;
+			}
 			else
 			{
 				c->out_end = end;

@@ -519,12 +519,12 @@ void orch_report_proof(orch_pool *p, const char *name, int idx, bool success, in
 	{
 		h->fail[idx] += 1; p->gfail[idx] += 1;
 		if (h->miss[idx] < 255) h->miss[idx]++;
-		if (proof == ORCH_PROOF_CUT)
+		if (proof == ORCH_PROOF_CUT || proof == ORCH_PROOF_BROKEN)
 		{
 			/* a cut by volume is a proof, not bad luck: the strategy does not pass the block here.
-			 * It goes behind the others at once, and a lock made of it goes now */
-			h->cut_seen = true;
-			h->big[idx] = 0;
+			 * It goes behind the others at once, and a lock made of it goes now. The same for a strategy
+			 * whose fake reached the server and broke the connection (the browser refused the answer) */
+			if (proof == ORCH_PROOF_CUT) { h->cut_seen = true; h->big[idx] = 0; }
 			if (h->miss[idx] < 2) h->miss[idx] = 2;
 			if (h->lock == idx && !h->pinned && h->lock_fails < p->cfg.unlock_fails - 1) h->lock_fails = p->cfg.unlock_fails - 1;
 		}
@@ -537,8 +537,9 @@ void orch_report_proof(orch_pool *p, const char *name, int idx, bool success, in
 			bool flaky = h->lock_n >= LOCK_WINDOW && popcount16(h->lock_hist) >= LOCK_BAD;
 			if (h->lock_fails >= p->cfg.unlock_fails || flaky)
 			{
-				/* n of the event: failures in a row, or -1 when one cut by volume was the proof */
-				int n = proof == ORCH_PROOF_CUT ? -1 : flaky ? popcount16(h->lock_hist) : h->lock_fails;
+				/* n of the event: failures in a row, -1 when one cut by volume was the proof, -3 when the browser
+				 * refused the answer */
+				int n = proof == ORCH_PROOF_CUT ? -1 : proof == ORCH_PROOF_BROKEN ? -3 : flaky ? popcount16(h->lock_hist) : h->lock_fails;
 				h->lock = -1; h->lock_fails = 0; h->lock_hist = 0; h->lock_n = 0;
 				/* the successes that made the lock are stale now : keep at most as many as the
 				 * failures, so after a restart too it does not win over strategies not tried yet */

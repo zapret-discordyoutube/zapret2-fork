@@ -484,6 +484,24 @@ static void test_quic_stuck_is_short(void)
 	orch_pool_destroy(p);
 }
 
+static void test_browser_refused_answer(void)
+{
+	/* google.com over IPv6 2026-12-18: a fake of the strategy reached the server, the browser refused the answer
+	 * (ERR_SSL_PROTOCOL_ERROR). One such refusal drops the lock at once (n -3) and the strategy goes behind,
+	 * without the volume cut rules (small answers keep proving success on this site) */
+	orch_pool *p = pool_new(6, 0);
+	for (int i = 0; i < 3; i++) orch_report(p, "g.com", 2, true, 10 + i);
+	CHECK(orch_host_lock(p, "g.com") == 2);
+	orch_report_proof(p, "g.com", 2, false, ORCH_PROOF_BROKEN, 20);
+	CHECK(orch_host_lock(p, "g.com") == -1);
+	CHECK(last_unlock_n == -3);
+	CHECK(orch_choose(p, "g.com", 21) != 2);
+	/* no cut rule: three small successes of another strategy lock it */
+	for (int i = 0; i < 3; i++) orch_report(p, "g.com", 3, true, 30 + i);
+	CHECK(orch_host_lock(p, "g.com") == 3);
+	orch_pool_destroy(p);
+}
+
 static void test_ipv6_apart(void)
 {
 	/* owner 2026-12-18: IPv6 is never switched off; it is learned apart from IPv4 */
@@ -540,6 +558,7 @@ int main(void)
 	test_quic_off();
 	test_quic_stuck_is_short();
 	test_ipv6_apart();
+	test_browser_refused_answer();
 	test_cut_is_a_proof();
 	test_basics();
 	test_order_without_knowledge();

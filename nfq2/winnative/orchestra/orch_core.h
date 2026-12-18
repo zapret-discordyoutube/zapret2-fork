@@ -78,7 +78,10 @@ int orch_choose(orch_pool *p, const char *host, double now);
 void orch_report(orch_pool *p, const char *host, int idx, bool success, double now);
 /* how strong an outcome is (the TSPU volume block cuts foreign hosts after ~16 KB of an answer):
  * BIG - the answer went past the cut, CUT - the stream was cut by volume */
-enum { ORCH_PROOF_NONE = 0, ORCH_PROOF_BIG = 1, ORCH_PROOF_CUT = 2 };
+enum { ORCH_PROOF_NONE = 0, ORCH_PROOF_BIG = 1, ORCH_PROOF_CUT = 2,
+	/* BROKEN - the browser refused the server's answer (a fatal TLS alert): the strategy damages the connection,
+	 * as final as a cut, but it says nothing about a volume cut (unlock n -3) */
+	ORCH_PROOF_BROKEN = 3 };
 void orch_report_proof(orch_pool *p, const char *host, int idx, bool success, int proof, double now);
 /* a connection judged on a small answer carried a big one later: the strategy passes the cut here */
 void orch_note_big(orch_pool *p, const char *host, int idx);
