@@ -80,6 +80,7 @@ typedef struct {
 	orch_pool *pool;
 	int nld, success_bytes, tcp_out, retrans, udp_out, udp_in;
 	int rotate;                /* rotations of a UDP flow without an answer (calls: stun, discord), 0 none */
+	unsigned dns_drop_n;       /* dns pool: func_n of the lone "drop" instance that throws away forged answers, 0 none */
 } oprofile;
 
 typedef struct oconn_s {
@@ -469,6 +470,22 @@ static oprofile *profile_get(const struct desync_profile *dp)
 			int uses = 0;
 			for (unsigned j = 1; j <= n; j++) uses += op->strat_of[j] == idx;
 			if (uses == 1) { orch_pool_set_off(op->pool, idx); break; } /* "drop" alone, not "fake + drop" */
+		}
+	}
+	/* the DNS pool: a lone "drop" is never a strategy to choose, it throws away answers of a DNS server that
+	 * forges them (owner 2026-12-18: 1.1.1.1 and 8.8.8.8 answered ru.euronews.com with NXDOMAIN in 4-37 ms,
+	 * the router with its addresses; Windows took the first answer and showed ERR_NAME_NOT_RESOLVED) */
+	if (orch && op->pool && !strcmp(orch_pool_key(op->pool), "dns"))
+	{
+		unsigned k = 0;
+		LIST_FOREACH(f, &dp->lua_desync, next)
+		{
+			k++;
+			int idx = op->strat_of[k];
+			if (idx < 0 || strcmp(f->func, "drop")) continue;
+			orch_pool_set_off(op->pool, idx);
+			op->dns_drop_n = k;
+			break;
 		}
 	}
 	if (orch)
@@ -908,12 +925,107 @@ static oconn *conn_get(const t_ctrack *ct, oprofile *op)
 }
 
 /* one packet of an orchestrated connection */
+/* ---- DNS answers forged on the way ----
+ * The provider answers plain DNS queries to public servers for blocked names itself, at once, with NXDOMAIN;
+ * the real answer never comes. Seen when for one name one server says NXDOMAIN and another gives addresses
+ * within a few seconds: the first one forges. Its server address gets the drop "lock" of the DNS pool (saved
+ * like any lock), and from then on its NXDOMAIN answers are thrown away: Windows takes the answer of the other
+ * server. A name that does not exist gets NXDOMAIN from the honest server too, nothing is lost */
+#define DNS_SLOTS 128
+#define DNS_WINDOW_MS 5000
+static struct dns_seen { char name[96]; char server[48]; uint64_t t; bool positive; } dns_seen[DNS_SLOTS];
+static int dns_next;
+static const struct dissect *dns_drop_dis;   /* the packet the DNS drop instance throws away now */
+
+static bool ip_is_private(const char *ip)
+{
+	unsigned a, b;
+	if (strchr(ip, ':')) return !strncasecmp(ip, "fe80", 4) || !strncasecmp(ip, "fc", 2) || !strncasecmp(ip, "fd", 2) || !strcmp(ip, "::1");
+	if (sscanf(ip, "%u.%u", &a, &b) != 2) return true;
+	return a == 10 || a == 127 || (a == 192 && b == 168) || (a == 172 && b >= 16 && b <= 31) || (a == 169 && b == 254) || (a == 100 && b >= 64 && b <= 127);
+}
+
+/* rcode, answers and the asked name of a DNS answer; false when it is not one */
+static bool dns_answer(const uint8_t *d, size_t len, char *name, size_t nsize, int *rcode, int *an)
+{
+	if (len < 12 || !(d[2] & 0x80)) return false;
+	*rcode = d[3] & 0x0F;
+	*an = (d[6] << 8) | d[7];
+	if (((d[4] << 8) | d[5]) != 1) return false;
+	size_t i = 12, j = 0;
+	while (i < len && d[i])
+	{
+		unsigned l = d[i++];
+		if (l > 63 || i + l > len) return false;
+		if (j && j + 1 < nsize) name[j++] = '.';
+		for (unsigned k = 0; k < l && j + 1 < nsize; k++) name[j++] = (char)tolower(d[i + k]);
+		i += l;
+	}
+	name[j] = 0;
+	return j > 0;
+}
+
+static void dns_packet(oprofile *op, const struct dissect *dis, bool in)
+{
+	char name[96], server[48] = "";
+	int rcode, an;
+	if (!in || !dis->udp || ntohs(dis->udp->uh_sport) != 53 || !op->dns_drop_n) return;
+	if (!dns_answer(dis->data_payload, dis->len_payload, name, sizeof(name), &rcode, &an)) return;
+	if (dis->ip) inet_ntop(AF_INET, &dis->ip->ip_src, server, sizeof(server));
+	else if (dis->ip6) inet_ntop(AF_INET6, &dis->ip6->ip6_src, server, sizeof(server));
+	bool positive = rcode == 0 && an > 0, negative = rcode == 3;
+	if (!positive && !negative) return;
+	int off = orch_pool_off(op->pool);
+	uint64_t ms = now_ms();
+	bool fresh = true;
+	for (int i = 0; i < DNS_SLOTS; i++)
+	{
+		struct dns_seen *s = &dns_seen[i];
+		if (!s->t || ms - s->t > DNS_WINDOW_MS || strcmp(s->name, name)) continue;
+		if (!strcmp(s->server, server)) { if (s->positive == positive) fresh = false; continue; }
+		/* one server said there is no such name, another gave its addresses: the first forges */
+		if (positive && !s->positive && !ip_is_private(s->server)) orch_host_mark(op->pool, s->server, off);
+		if (negative && s->positive && !ip_is_private(server)) orch_host_mark(op->pool, server, off);
+	}
+	if (fresh)
+	{
+		struct dns_seen *s = &dns_seen[dns_next];
+		dns_next = (dns_next + 1) % DNS_SLOTS;
+		snprintf(s->name, sizeof(s->name), "%s", name);
+		snprintf(s->server, sizeof(s->server), "%s", server);
+		s->t = ms;
+		s->positive = positive;
+	}
+	if (negative && !ip_is_private(server) && orch_host_lock(op->pool, server) == off)
+	{
+		dns_drop_dis = dis;
+		/* once per name and server and half a minute in the log */
+		static struct { char key[150]; time_t t; } said[32];
+		static int said_next;
+		char key[150];
+		time_t now = time(NULL);
+		snprintf(key, sizeof(key), "%s|%s", server, name);
+		for (int i = 0; i < 32; i++) if (said[i].t && now - said[i].t < 30 && !strcmp(said[i].key, key)) return;
+		snprintf(said[said_next].key, sizeof(said[said_next].key), "%s", key);
+		said[said_next].t = now;
+		said_next = (said_next + 1) % 32;
+		char host[200], line[400];
+		json_str(host, sizeof(host), name);
+		snprintf(line, sizeof(line), "{\"t\":%.0f,\"ev\":\"dns_forged\",\"pool\":\"dns\",\"host\":\"%s\",\"strategy\":\"\",\"ok\":0,\"fail\":0,\"n\":0,\"ip\":\"%s\",\"port\":53}",
+			now_wall(), host, server);
+		DLOG("orchestra: %s\n", line);
+		orch_events_put(line);
+	}
+}
+
 static void orch_packet(oprofile *op, const t_lua_desync_context *ctx)
 {
 	const t_ctrack *ct = ctx->ctrack;
 	const struct dissect *dis = ctx->dis;
 	bool in = ctx->incoming;
 	if (!ct || !dis) return;
+	if (dns_drop_dis && dns_drop_dis != dis) dns_drop_dis = NULL;
+	if (op->dns_drop_n && dis->udp) dns_packet(op, dis, in);
 	if (dis->tcp) syn_note(op, dis, in);
 	oconn *c = conn_get(ct, op);
 	if (!c) return;
@@ -1071,6 +1183,8 @@ bool __wrap_lua_instance_cutoff_check(lua_State *L, const t_lua_desync_context *
 		orch_packet(op, ctx);
 		return __real_lua_instance_cutoff_check(L, ctx, bIn);
 	}
+	if (op->dns_drop_n && ctx->func_n == op->dns_drop_n)
+		return ctx->dis != dns_drop_dis || !dns_drop_dis ? true : __real_lua_instance_cutoff_check(L, ctx, bIn);
 	int idx = op->strat_of[ctx->func_n];
 	oconn *c = NULL;
 	if (ctx->ctrack) HASH_FIND_PTR(conns, &ctx->ctrack, c);

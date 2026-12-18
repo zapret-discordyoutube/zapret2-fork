@@ -725,6 +725,18 @@ bool orch_load_lock(orch_pool *p, const char *name, int idx)
 	return true;
 }
 
+bool orch_host_mark(orch_pool *p, const char *name, int idx)
+{
+	if (idx < 0 || idx >= p->n) return false;
+	host_t *h = host_get(p, name, true);
+	if (!h || !host_grow(h, p->n) || h->lock == idx) return false;
+	h->lock = idx; h->lock_fails = 0;
+	h->dirty = true;
+	p->changed = true;
+	emit(p, ORCH_EV_LOCK, h, idx, 1);
+	return true;
+}
+
 bool orch_load_user_lock(orch_pool *p, const char *name, int idx)
 {
 	if (idx < 0 || idx >= p->n) return false;

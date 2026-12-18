@@ -79,6 +79,9 @@ int orch_choose(orch_pool *p, const char *host, double now);
 int orch_choose_net(orch_pool *p, const char *host, const char *net, double now);
 /* a verdict of a named site on a server of the network net: counted for the network, not kept on disk */
 void orch_note_net(orch_pool *p, const char *net, int idx, bool success, double now);
+/* the engine itself locks a site to a strategy (a DNS server that forges answers -> the pool's drop): saved
+ * like any lock and written to the log as a lock. False when it already was */
+bool orch_host_mark(orch_pool *p, const char *name, int idx);
 /* outcome of a connection that used strategy idx */
 void orch_report(orch_pool *p, const char *host, int idx, bool success, double now);
 /* how strong an outcome is (the TSPU volume block cuts foreign hosts after ~16 KB of an answer):

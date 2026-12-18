@@ -576,6 +576,20 @@ static void test_server_network(void)
 	orch_pool_destroy(p);
 }
 
+static void test_engine_mark(void)
+{
+	/* a DNS server whose answers are forged gets the drop lock of the DNS pool, saved like any lock */
+	orch_pool *p = pool_new(3, 0);
+	orch_pool_set_off(p, 2);
+	CHECK(orch_host_mark(p, "1.1.1.1", 2));
+	CHECK(orch_host_lock(p, "1.1.1.1") == 2);
+	CHECK(!orch_host_mark(p, "1.1.1.1", 2));
+	CHECK(orch_pool_take_changed(p));
+	/* the drop is never chosen for anyone else */
+	CHECK(orch_choose(p, "8.8.4.4", 1) != 2);
+	orch_pool_destroy(p);
+}
+
 static void test_quic_packets(void)
 {
 	uint8_t initial[1250] = {0}, small[40] = {0}, shortp[60] = {0};
@@ -603,6 +617,7 @@ int main(void)
 	test_ipv6_apart();
 	test_address_neighbours();
 	test_server_network();
+	test_engine_mark();
 	test_browser_refused_answer();
 	test_cut_is_a_proof();
 	test_basics();
