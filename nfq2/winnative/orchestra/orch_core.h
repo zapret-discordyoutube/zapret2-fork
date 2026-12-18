@@ -82,6 +82,8 @@ void orch_note_net(orch_pool *p, const char *net, int idx, bool success, double 
 /* the engine itself locks a site to a strategy (a DNS server that forges answers -> the pool's drop): saved
  * like any lock and written to the log as a lock. False when it already was */
 bool orch_host_mark(orch_pool *p, const char *name, int idx);
+/* how many strategies failed on the site and never worked there; *worked: one did work there */
+int orch_host_failed(orch_pool *p, const char *name, bool *worked);
 /* outcome of a connection that used strategy idx */
 void orch_report(orch_pool *p, const char *host, int idx, bool success, double now);
 /* how strong an outcome is (the TSPU volume block cuts foreign hosts after ~16 KB of an answer):

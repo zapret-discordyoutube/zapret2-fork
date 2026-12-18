@@ -737,6 +737,20 @@ bool orch_host_mark(orch_pool *p, const char *name, int idx)
 	return true;
 }
 
+int orch_host_failed(orch_pool *p, const char *name, bool *worked)
+{
+	host_t *h = host_get(p, name, false);
+	int n = 0;
+	*worked = false;
+	if (!h) return 0;
+	for (int i = 0; i < h->cap && i < p->n; i++)
+	{
+		if (h->ok[i] >= 0.5f) *worked = true;
+		else if (h->fail[i] >= 0.5f || h->miss[i]) n++;
+	}
+	return n;
+}
+
 bool orch_load_user_lock(orch_pool *p, const char *name, int idx)
 {
 	if (idx < 0 || idx >= p->n) return false;

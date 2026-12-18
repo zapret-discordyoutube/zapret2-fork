@@ -576,6 +576,19 @@ static void test_server_network(void)
 	orch_pool_destroy(p);
 }
 
+static void test_host_failed(void)
+{
+	/* playtester.io on a closed address 2026-12-18: 12 strategies failed alike, none ever worked */
+	orch_pool *p = pool_new(10, 0);
+	bool worked = true;
+	CHECK(orch_host_failed(p, "x.io", &worked) == 0 && !worked);
+	for (int i = 1; i <= 6; i++) orch_report(p, "x.io", i, false, i);
+	CHECK(orch_host_failed(p, "x.io", &worked) == 6 && !worked);
+	orch_report(p, "x.io", 8, true, 10);
+	CHECK(orch_host_failed(p, "x.io", &worked) == 6 && worked);
+	orch_pool_destroy(p);
+}
+
 static void test_engine_mark(void)
 {
 	/* a DNS server whose answers are forged gets the drop lock of the DNS pool, saved like any lock */
@@ -618,6 +631,7 @@ int main(void)
 	test_address_neighbours();
 	test_server_network();
 	test_engine_mark();
+	test_host_failed();
 	test_browser_refused_answer();
 	test_cut_is_a_proof();
 	test_basics();

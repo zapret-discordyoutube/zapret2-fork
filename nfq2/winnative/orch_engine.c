@@ -129,6 +129,7 @@ typedef struct oconn_s {
 	int rotations;               /* strategies this UDP flow went through (udp_fail_rotate) */
 	bool udp;
 	char net[48];                /* server network of a named site ("92.123.0.0/16"), "" for sites known by address */
+	char sni[ORCH_HOST_MAX];     /* the full name the browser asked for (the key is cut to nld parts) */
 	UT_hash_handle hh;
 } oconn;
 
@@ -616,6 +617,7 @@ static bool client_fatal_alert(const uint8_t *p, size_t len)
 	return len >= 7 && p[0] == 0x15 && p[1] == 0x03 && p[3] == 0 && p[4] == 2 && p[5] == 2;
 }
 
+static void addr_blocked_check(oconn *c);
 static void conn_finish(oconn *c, bool success, const char *why)
 {
 	if (c->done || c->strat < 0 || !c->op || !c->op->pool) return;
@@ -647,6 +649,7 @@ static void conn_finish(oconn *c, bool success, const char *why)
 		proof = ORCH_PROOF_BROKEN;
 	orch_report_proof(c->op->pool, c->host, c->strat, success, proof, now_wall());
 	if (c->net[0]) orch_note_net(c->op->pool, c->net, c->strat, success, now_wall());
+	if (!success && !c->in_data) addr_blocked_check(c);
 	/* a small answer passes under the volume cut whatever the strategy, and the browser goes on using the
 	 * connection (HTTP/2 keeps one connection for the whole page): keep watching it until it carries an
 	 * answer past the cut, or freezes in the cut zone (discord.com 2026-12-18: 509 requests waiting,
@@ -654,6 +657,34 @@ static void conn_finish(oconn *c, bool success, const char *why)
 	c->watch = success && proof == ORCH_PROOF_NONE && !c->quic && !c->tls_off && c->ip[0];
 	report_why = NULL;
 	report_conn = NULL;
+}
+
+/* a named site whose requests never get an answer on one address, whatever the strategy: the provider closed
+ * the address, not the name, and no trick helps (playtester.io on 216.150.1.1 2026-12-18: 12 strategies, all
+ * "the request went out again and again with no answer"; other addresses of the same site worked). The GUI
+ * looks for another address of the site (orchestra.address_fallback) */
+#define ADDR_BLOCKED_STRATEGIES 6
+static void addr_blocked_check(oconn *c)
+{
+	static struct { char key[ORCH_HOST_MAX + 48]; time_t t; } said[32];
+	static int said_next;
+	bool worked;
+	if (!c->sni[0] || !c->ip[0] || strchr(c->host, '/') || c->udp) return;
+	int n = orch_host_failed(c->op->pool, c->host, &worked);
+	if (worked || n < ADDR_BLOCKED_STRATEGIES) return;
+	char key[ORCH_HOST_MAX + 48];
+	time_t now = time(NULL);
+	snprintf(key, sizeof(key), "%s|%s", c->sni, c->ip);
+	for (int i = 0; i < 32; i++) if (said[i].t && now - said[i].t < 600 && !strcmp(said[i].key, key)) return;
+	snprintf(said[said_next].key, sizeof(said[said_next].key), "%s", key);
+	said[said_next].t = now;
+	said_next = (said_next + 1) % 32;
+	char host[ORCH_HOST_MAX * 2], line[400];
+	json_str(host, sizeof(host), c->sni);
+	snprintf(line, sizeof(line), "{\"t\":%.0f,\"ev\":\"addr_blocked\",\"pool\":\"%s\",\"host\":\"%s\",\"strategy\":\"\",\"ok\":0,\"fail\":0,\"n\":%d,\"ip\":\"%s\",\"port\":%u}",
+		now_wall(), orch_pool_key(c->op->pool), host, n, c->ip, (unsigned)c->port);
+	DLOG("orchestra: %s\n", line);
+	orch_events_put(line);
 }
 
 /* a UDP flow got no answer: the failure is reported, and while rotations are left (rotate=, off by default)
@@ -1078,6 +1109,7 @@ static void orch_packet(oprofile *op, const t_lua_desync_context *ctx)
 		if (*key && !(syn_only && !(ct->hostname && *ct->hostname)))
 		{
 			snprintf(c->host, sizeof(c->host), "%s", key);
+			if (ct->hostname && *ct->hostname && !ct->hostname_is_ip) snprintf(c->sni, sizeof(c->sni), "%s", ct->hostname);
 			conn_where(c, dis);
 			if (!strchr(c->host, '/')) net_of(c->net, sizeof(c->net), c->ip);
 			c->strat = orch_choose_net(op->pool, c->host, c->net, now_wall());
