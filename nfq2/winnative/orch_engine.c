@@ -127,6 +127,12 @@ typedef struct oconn_s {
 	bool in_hi_set;
 	int rotations;               /* strategies this UDP flow went through (udp_fail_rotate) */
 	bool udp;
+	/* a TCP connection whose SYN the server never answered: the address does not accept connections (a dead
+	 * relay from the hosts file, a server that is off, an address the provider closed). The OS repeats an
+	 * unanswered SYN, so two SYNs without client data mean no SYN-ACK came, whatever this filter sees inbound */
+	int syn_out;
+	uint64_t t_syn_ms;
+	bool unreach_sent;
 	UT_hash_handle hh;
 } oconn;
 
@@ -701,6 +707,29 @@ static void watch_packet(oconn *c, const struct dissect *dis, bool in)
 	}
 }
 
+#define UNREACH_MS 2000
+/* an address that never answered the SYN: written to the log once per address and half a minute, with the
+ * site name when the engine knows it (the GUI adds the names the hosts file points there: owner 2026-12-18,
+ * gql.twitch.tv sat on three dead relays and the log said nothing) */
+static void conn_unreach(oconn *c)
+{
+	static struct { char ip[48]; time_t t; } seen[64];
+	static int next;
+	time_t now = time(NULL);
+	c->unreach_sent = true;
+	for (int i = 0; i < 64; i++)
+		if (seen[i].t && now - seen[i].t < 30 && !strcmp(seen[i].ip, c->ip)) return;
+	snprintf(seen[next].ip, sizeof(seen[next].ip), "%s", c->ip);
+	seen[next].t = now;
+	next = (next + 1) % 64;
+	char host[ORCH_HOST_MAX * 2], line[300];
+	json_str(host, sizeof(host), c->host);
+	snprintf(line, sizeof(line), "{\"t\":%.0f,\"ev\":\"unreach\",\"pool\":\"%s\",\"host\":\"%s\",\"strategy\":\"\",\"ok\":0,\"fail\":0,\"n\":%d,\"ip\":\"%s\",\"port\":%u}",
+		now_wall(), c->op && c->op->pool ? orch_pool_key(c->op->pool) : "", host, c->syn_out, c->ip, (unsigned)c->port);
+	DLOG("orchestra: %s\n", line);
+	orch_events_put(line);
+}
+
 static void purge(time_t now)
 {
 	oconn *c, *tmp;
@@ -715,6 +744,8 @@ static void purge(time_t now)
 		/* decisions that need time : once a second over the open connections */
 		HASH_ITER(hh, conns, c, tmp)
 		{
+			if (c->syn_out >= 2 && !c->out_data && !c->unreach_sent && c->ip[0] && now_ms() - c->t_syn_ms >= UNREACH_MS)
+				conn_unreach(c);
 			if (c->strat < 0 || !c->op) continue;
 			uint64_t ms = now_ms();
 			if (c->done)
@@ -826,6 +857,11 @@ static void orch_packet(oprofile *op, const t_lua_desync_context *ctx)
 	*last = pos->pcounter;
 	c->seen = time(NULL);
 
+	if (dis->tcp && !in && !c->out_data && (dis->tcp->th_flags & TH_SYN) && !(dis->tcp->th_flags & TH_ACK) && !dis->len_payload)
+	{
+		if (!c->syn_out) { conn_where(c, dis); c->t_syn_ms = now_ms(); }
+		c->syn_out++;
+	}
 	if (c->strat < 0 && !in && remote_is_local(dis))
 	{
 		/* not an internet site : pass it as it is, no strategy, no learning */
