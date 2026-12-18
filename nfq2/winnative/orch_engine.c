@@ -130,6 +130,9 @@ typedef struct oconn_s {
 	bool udp;
 	char net[48];                /* server network of a named site ("92.123.0.0/16"), "" for sites known by address */
 	char sni[ORCH_HOST_MAX];     /* the full name the browser asked for (the key is cut to nld parts) */
+	/* the program that opened the connection (chrome.exe, a game): the log says which program asked for which
+	 * site (owner 2026-12-19: sites appeared in the log from nowhere) */
+	char app[48];
 	UT_hash_handle hh;
 } oconn;
 
@@ -204,6 +207,7 @@ static uint64_t now_ms(void)
 static const char *report_why;
 static uint64_t report_in;
 static const struct oconn_s *report_conn;
+static const char *report_app;   /* the program of the connection a «choose» event is about */
 static double report_off;       /* seconds QUIC of the site is off after this failure (orch_quic_stuck), 0 none */
 
 static const char *arg_get(const struct func_list *f, const char *name)
@@ -317,6 +321,16 @@ static void on_event(void *ud, const orch_event *ev)
 		len += snprintf(line + len, sizeof(line) - len, ",\"why\":\"%s\",\"in\":%llu", report_why, (unsigned long long)report_in);
 	if (report_off > 0 && ev->kind == ORCH_EV_FAIL && len > 0 && (size_t)len < sizeof(line))
 		len += snprintf(line + len, sizeof(line) - len, ",\"off\":%.0f", report_off);
+	{
+		const char *app = ev->kind == ORCH_EV_CHOOSE ? report_app
+			: (ev->kind == ORCH_EV_SUCCESS || ev->kind == ORCH_EV_FAIL) && report_conn ? report_conn->app : NULL;
+		if (app && *app && len > 0 && (size_t)len < sizeof(line))
+		{
+			char a[100];
+			json_str(a, sizeof(a), app);
+			len += snprintf(line + len, sizeof(line) - len, ",\"app\":\"%s\"", a);
+		}
+	}
 	if (report_conn && (ev->kind == ORCH_EV_SUCCESS || ev->kind == ORCH_EV_FAIL) && len > 0 && (size_t)len < sizeof(line))
 	{
 		const oconn *c = report_conn;
@@ -680,10 +694,11 @@ static void addr_blocked_check(oconn *c)
 	snprintf(said[said_next].key, sizeof(said[said_next].key), "%s", key);
 	said[said_next].t = now;
 	said_next = (said_next + 1) % 32;
-	char host[ORCH_HOST_MAX * 2], line[400];
+	char host[ORCH_HOST_MAX * 2], app[100], line[500];
 	json_str(host, sizeof(host), c->sni);
-	snprintf(line, sizeof(line), "{\"t\":%.0f,\"ev\":\"addr_blocked\",\"pool\":\"%s\",\"host\":\"%s\",\"strategy\":\"\",\"ok\":0,\"fail\":0,\"n\":%d,\"ip\":\"%s\",\"port\":%u}",
-		now_wall(), orch_pool_key(c->op->pool), host, n, c->ip, (unsigned)c->port);
+	json_str(app, sizeof(app), c->app);
+	snprintf(line, sizeof(line), "{\"t\":%.0f,\"ev\":\"addr_blocked\",\"pool\":\"%s\",\"host\":\"%s\",\"strategy\":\"\",\"ok\":0,\"fail\":0,\"n\":%d,\"ip\":\"%s\",\"port\":%u,\"app\":\"%s\"}",
+		now_wall(), orch_pool_key(c->op->pool), host, n, c->ip, (unsigned)c->port, app);
 	DLOG("orchestra: %s\n", line);
 	orch_events_put(line);
 }
@@ -1117,7 +1132,12 @@ static void orch_packet(oprofile *op, const t_lua_desync_context *ctx)
 			if (ct->hostname && *ct->hostname && !ct->hostname_is_ip) snprintf(c->sni, sizeof(c->sni), "%s", ct->hostname);
 			conn_where(c, dis);
 			if (!strchr(c->host, '/')) net_of(c->net, sizeof(c->net), c->ip);
+#if HAS_APPLIST == 1
+			if (ct->process_name) snprintf(c->app, sizeof(c->app), "%s", ct->process_name);
+#endif
+			report_app = c->app;
 			c->strat = orch_choose_net(op->pool, c->host, c->net, now_wall());
+			report_app = NULL;
 			/* QUIC is off for this site: its packets are dropped, there is nothing to judge */
 			if (c->strat >= 0 && c->strat == orch_pool_off(op->pool)) c->done = true;
 		}
