@@ -73,9 +73,6 @@ int orch_strategy_add(orch_pool *p, const char *id, enum orch_tier tier);
 int orch_strategy_count(const orch_pool *p);
 int orch_strategy_find(const orch_pool *p, const char *id);
 const char *orch_strategy_id(const orch_pool *p, int idx);
-/* a strategy of the user's own presets: on a site where two or more strategies failed it goes before the others not
- * tried there yet. False when the pool has no such strategy */
-bool orch_strategy_prefer(orch_pool *p, const char *id);
 /* this strategy is never chosen for this host or its subdomains (the "pass" strategy for sites that are surely blocked) */
 bool orch_exclude_add(orch_pool *p, const char *host_suffix, const char *strategy_id);
 
@@ -107,7 +104,11 @@ enum { ORCH_PROOF_NONE = 0, ORCH_PROOF_BIG = 1, ORCH_PROOF_CUT = 2,
 	ORCH_PROOF_BROKEN = 3,
 	/* REDIRECT - the first answer to a plain HTTP request was a redirect to another site (the provider's stub page,
 	 * http://blocked.mgts.ru/ 2026-12-19): the request got to the filter, the strategy does not pass it here (unlock n -4) */
-	ORCH_PROOF_REDIRECT = 4 };
+	ORCH_PROOF_REDIRECT = 4,
+	/* HOLD - the address of the site answers nothing at all now (the strategy proven there went silent with others):
+	 * the failure is logged but not counted, the knowledge stays for when the address comes back
+	 * (go.porno365x.fun 2026-12-19: the address went down and up, 20 strategies got failures meanwhile) */
+	ORCH_PROOF_HOLD = 5 };
 void orch_report_proof(orch_pool *p, const char *host, int idx, bool success, int proof, double now);
 /* a connection judged on a small answer carried a big one later: the strategy passes the cut here */
 void orch_note_big(orch_pool *p, const char *host, int idx);

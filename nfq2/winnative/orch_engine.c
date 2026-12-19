@@ -467,25 +467,6 @@ static void load_skip_pass(orch_pool *p, const char *file)
 	fclose(F);
 }
 
-/* strategies of the user's own presets, one id per line (prefer=@file) */
-static void load_prefer(orch_pool *p, const char *file)
-{
-	char line[ORCH_ID_MAX + 8], *s, *e;
-	int n = 0;
-	if (*file == '@') file++;
-	FILE *F = fopen(file, "rt");
-	if (!F) { DLOG_ERR("orchestra: cannot open prefer file '%s'\n", file); return; }
-	while (fgets(line, sizeof(line), F))
-	{
-		for (s = line; isspace((unsigned char)*s); s++);
-		for (e = s + strlen(s); e > s && isspace((unsigned char)e[-1]); e--);
-		*e = 0;
-		if (*s && *s != '#' && orch_strategy_prefer(p, s)) n++;
-	}
-	fclose(F);
-	if (n) DLOG_CONDUP("orchestra %s: %d strategies of the user's presets go first where others fail\n", orch_pool_key(p), n);
-}
-
 /* profile description, built on the first packet of the profile */
 static oprofile *profile_get(const struct desync_profile *dp)
 {
@@ -580,8 +561,6 @@ static oprofile *profile_get(const struct desync_profile *dp)
 	{
 		const char *sp = arg_get(orch, "skip_pass");
 		if (sp && *sp) load_skip_pass(op->pool, sp);
-		const char *pf = arg_get(orch, "prefer");
-		if (pf && *pf) load_prefer(op->pool, pf);
 		const char *qa = arg_get(orch, "quiet_apps");
 		if (qa && *qa)
 		{
@@ -713,12 +692,18 @@ static bool client_fatal_alert(const uint8_t *p, size_t len)
 	return len >= 7 && p[0] == 0x15 && p[1] == 0x03 && p[3] == 0 && p[4] == 2 && p[5] == 2;
 }
 
-static void addr_blocked_check(oconn *c);
+static void addr_blocked_check(oconn *c, bool silent);
+static bool addr_silence(oconn *c, bool silent);
+static bool addr_down(const oconn *c);
 static void conn_finish(oconn *c, bool success, const char *why)
 {
 	if (c->done || c->strat < 0 || !c->op || !c->op->pool) return;
 	c->done = true;
 	if (c->quiet) return;
+	/* no answer at all from an address that is down now: logged, not counted against the strategy */
+	bool silent = !success && !c->in_data && (!strcmp(why, "retrans") || !strcmp(why, "no_answer") || !strcmp(why, "silent"));
+	bool down = silent && addr_down(c);
+	if (down) why = "addr_down";
 	report_why = why;
 	report_in = c->in_bytes;
 	report_conn = c;
@@ -746,8 +731,9 @@ static void conn_finish(oconn *c, bool success, const char *why)
 		proof = ORCH_PROOF_BROKEN;
 	else if (!success && !strcmp(why, "dpi_redirect"))
 		proof = ORCH_PROOF_REDIRECT;
+	if (down) proof = ORCH_PROOF_HOLD;
 	/* how the site is blocked: the pool learns strategies per kind of block, not only per site */
-	if (!success)
+	if (!success && !down)
 	{
 		int kind = !strcmp(why, "retrans") || !strcmp(why, "no_answer") || !strcmp(why, "silent") || !strcmp(why, "dpi_redirect") ? ORCH_BLOCK_NAME
 			: !strcmp(why, "rst") ? ORCH_BLOCK_RST : ORCH_BLOCK_NONE;
@@ -764,7 +750,8 @@ static void conn_finish(oconn *c, bool success, const char *why)
 		orch_report_speed(c->op->pool, c->host, c->strat, ttfb, kbs, now_wall());
 	}
 	if (c->net[0]) orch_note_net(c->op->pool, c->net, c->strat, success, now_wall());
-	if (!success && !c->in_data) addr_blocked_check(c);
+	if (!success && !c->in_data && !down) addr_blocked_check(c, silent);
+	else if (c->in_data) addr_silence(c, false); /* the address answered: it is open */
 	/* a small answer passes under the volume cut whatever the strategy, and the browser goes on using the
 	 * connection (HTTP/2 keeps one connection for the whole page): keep watching it until it carries an
 	 * answer past the cut, or freezes in the cut zone (discord.com 2026-12-18: 509 requests waiting,
@@ -779,14 +766,69 @@ static void conn_finish(oconn *c, bool success, const char *why)
  * "the request went out again and again with no answer"; other addresses of the same site worked). The GUI
  * looks for another address of the site (orchestra.address_fallback) */
 #define ADDR_BLOCKED_STRATEGIES 6
-static void addr_blocked_check(oconn *c)
+/* strategies in a row that got no answer at all from one address of a site (any answer clears it). When the strategy
+ * that has proven itself on the site is among them, the address closed, not the trick: go.porno365x.fun 2026-12-19
+ * opened 31 times with one strategy, then at 17:06 every strategy, that one too, got nothing, and the address did not
+ * answer even another name over https - 20 strategies were tried in 3 minutes before anything was said */
+#define SILENT_ROWS 64
+#define SILENT_PROVEN_WITH 3   /* the proven one + two more */
+static struct { char key[ORCH_HOST_MAX + 48]; int strat[8]; int n; bool proven; time_t t; } silent_rows[SILENT_ROWS];
+
+static int silent_row(const char *key, bool create)
+{
+	time_t now = time(NULL);
+	int free_i = -1, oldest = 0;
+	for (int i = 0; i < SILENT_ROWS; i++)
+	{
+		if (silent_rows[i].t && now - silent_rows[i].t < 600 && !strcmp(silent_rows[i].key, key)) return i;
+		if (free_i < 0 && (!silent_rows[i].t || now - silent_rows[i].t >= 600)) free_i = i;
+		if (silent_rows[i].t < silent_rows[oldest].t) oldest = i;
+	}
+	if (!create) return -1;
+	int i = free_i >= 0 ? free_i : oldest;
+	memset(&silent_rows[i], 0, sizeof(silent_rows[i]));
+	snprintf(silent_rows[i].key, sizeof(silent_rows[i].key), "%s", key);
+	silent_rows[i].t = now;
+	return i;
+}
+
+/* a connection got its verdict: count the strategies the address said nothing to; true when it closed */
+static bool addr_silence(oconn *c, bool silent)
+{
+	char key[ORCH_HOST_MAX + 48];
+	if (!c->sni[0] || !c->ip[0] || strchr(c->host, '/') || c->udp) return false;
+	snprintf(key, sizeof(key), "%s|%s", c->sni, c->ip);
+	int i = silent_row(key, silent);
+	if (i < 0) return false;
+	if (!silent) { silent_rows[i].t = 0; return false; }
+	silent_rows[i].t = time(NULL);
+	for (int k = 0; k < silent_rows[i].n; k++) if (silent_rows[i].strat[k] == c->strat) return false;
+	if (silent_rows[i].n < 8) silent_rows[i].strat[silent_rows[i].n++] = c->strat;
+	double ok = 0, fail = 0;
+	if (orch_host_stat(c->op->pool, c->host, c->strat, now_wall(), &ok, &fail) && ok >= 2.5) silent_rows[i].proven = true;
+	return silent_rows[i].proven && silent_rows[i].n >= SILENT_PROVEN_WITH;
+}
+
+/* the address of this connection is down now: the proven strategy and two more got nothing from it */
+static bool addr_down(const oconn *c)
+{
+	char key[ORCH_HOST_MAX + 48];
+	if (!c->sni[0] || !c->ip[0] || strchr(c->host, '/') || c->udp) return false;
+	snprintf(key, sizeof(key), "%s|%s", c->sni, c->ip);
+	int i = silent_row(key, false);
+	return i >= 0 && silent_rows[i].proven && silent_rows[i].n >= SILENT_PROVEN_WITH;
+}
+
+static void addr_blocked_check(oconn *c, bool silent)
 {
 	static struct { char key[ORCH_HOST_MAX + 48]; time_t t; } said[32];
 	static int said_next;
 	bool worked;
 	if (!c->sni[0] || !c->ip[0] || strchr(c->host, '/') || c->udp) return;
 	int n = orch_host_failed(c->op->pool, c->host, &worked);
-	if (worked || n < ADDR_BLOCKED_STRATEGIES) return;
+	/* silence only: a reset is the filter's answer by name, not a closed address */
+	if (silent && addr_silence(c, true)) n = n > SILENT_PROVEN_WITH ? n : SILENT_PROVEN_WITH;
+	else if (worked || n < ADDR_BLOCKED_STRATEGIES) return;
 	char key[ORCH_HOST_MAX + 48];
 	time_t now = time(NULL);
 	snprintf(key, sizeof(key), "%s|%s", c->sni, c->ip);

@@ -852,19 +852,32 @@ static void test_stale_success_does_not_stop_the_spread(void)
 	int c = orch_choose(p, "cdnx365.com", 130), d = orch_choose(p, "cdnx365.com", 130);
 	CHECK(a != b && a != c && a != d && b != c && b != d && c != d);
 	orch_pool_destroy(p);
+
+	/* after a restart: the saved counts (1 success, 7 failures) without the failures in a row */
+	p = orch_pool_create("tls", NULL, 3);
+	for (int i = 0; i < 8; i++) { char id[16]; snprintf(id, sizeof(id), "s%d", i); orch_strategy_add(p, id, ORCH_TIER_STOCK); }
+	orch_pool_config(p)->explore = 0;
+	orch_load_host_stat(p, "cdnx365.com", 0, 1, 7, 100);
+	a = orch_choose(p, "cdnx365.com", 130); b = orch_choose(p, "cdnx365.com", 130);
+	c = orch_choose(p, "cdnx365.com", 130); d = orch_choose(p, "cdnx365.com", 130);
+	CHECK(a != b && a != c && a != d && b != c && b != d && c != d);
+	orch_pool_destroy(p);
 }
 
-static void test_user_preset_strategies_go_first_where_others_fail(void)
+
+static void test_failures_while_the_address_is_down_are_not_counted(void)
 {
-	orch_pool *p = orch_pool_create("tls", NULL, 5);
-	for (int i = 0; i < 12; i++) { char id[16]; snprintf(id, sizeof(id), "s%d", i); orch_strategy_add(p, id, i < 4 ? ORCH_TIER_RECOMMENDED : ORCH_TIER_EXPERIMENTAL); }
+	orch_pool *p = orch_pool_create("tls", NULL, 9);
+	int a = orch_strategy_add(p, "good", ORCH_TIER_STOCK);
+	orch_strategy_add(p, "other", ORCH_TIER_STOCK);
 	orch_pool_config(p)->explore = 0;
-	CHECK(orch_strategy_prefer(p, "s11") && !orch_strategy_prefer(p, "nope"));
-	/* the proven ones fail here */
-	for (int i = 0; i < 3; i++) { orch_report(p, "cdnx365.com", i, false, 100 + i); orch_report(p, "cdnx365.com", i, false, 110 + i); }
-	CHECK(orch_choose(p, "cdnx365.com", 200) == 11);
-	/* on a fresh site the proven tier still goes first (s0-s2 failed on this computer, s3 is the best left) */
-	CHECK(orch_choose(p, "fresh.com", 200) == 3);
+	for (int i = 0; i < 5; i++) orch_report(p, "porno365x.fun", a, true, 100 + i);
+	CHECK(orch_host_lock(p, "porno365x.fun") == a);
+	for (int i = 0; i < 6; i++) orch_report_proof(p, "porno365x.fun", a, false, ORCH_PROOF_HOLD, 200 + i);
+	double ok = 0, fail = 0;
+	CHECK(orch_host_stat(p, "porno365x.fun", a, 210, &ok, &fail) && fail < 0.01 && ok > 4.9);
+	CHECK(orch_host_lock(p, "porno365x.fun") == a);
+	CHECK(orch_choose(p, "porno365x.fun", 220) == a);
 	orch_pool_destroy(p);
 }
 
@@ -879,7 +892,7 @@ int main(void)
 	test_lock_fails_on_one_network();
 	test_block_kind_learning();
 	test_http_dpi_redirect();
-	test_user_preset_strategies_go_first_where_others_fail();
+	test_failures_while_the_address_is_down_are_not_counted();
 	test_stale_success_does_not_stop_the_spread();
 	test_lock_moves_to_a_faster_strategy();
 	test_failed_probes_leave_the_site_alone();

@@ -11,7 +11,6 @@ typedef struct {
 	uint8_t tier;
 	float gbig;           /* answers it carried past the volume cut on this machine (ORCH_PROOF_BIG) */
 	float kok[ORCH_BLOCK_N], kfail[ORCH_BLOCK_N]; /* outcomes on sites blocked each way (orch_note_block), this run */
-	uint8_t prefer;       /* it is in the user's own presets (orch_strategy_prefer): tried early where the proven ones fail */
 } strat_t;
 
 typedef struct excl {
@@ -635,7 +634,9 @@ int orch_choose_net(orch_pool *p, const char *name, const char *net, double now)
 	bool known = false;
 	/* an old success of a strategy that failed twice since proves nothing now (cdnx365.com 2026-12-19: one stale success
 	 * stopped the spread, four parallel connections got the same failing strategy, 15 tried in 3 minutes) */
-	for (int i = 0; i < p->n && !known; i++) known = h->ok[i] >= 0.5f && !h->banned[i] && h->miss[i] < 2;
+	for (int i = 0; i < p->n && !known; i++) known = h->ok[i] >= 0.5f && !h->banned[i] && h->miss[i] < 2 && h->ok[i] > h->fail[i];
+	/* (failures in a row are not saved: after a restart 1 success against 7 failures looked "known" again and five
+	 * parallel connections of pic.cdnx365.com got the same strategy on 22.0.1.20; the saved counts decide) */
 	host_t *sib = host_sibling(p, h);
 	/* a site known by address learns from its neighbours: a voice server the call has not reached yet
 	 * starts with what worked on another server of the same network, not with what works on unblocked
@@ -650,9 +651,6 @@ int orch_choose_net(orch_pool *p, const char *name, const char *net, double now)
 	fly_count(h, -1, now); /* drop the expired ones */
 	float bl, br;
 	speed_best(p, h, &bl, &br);
-	/* how many strategies failed here and never worked: the proven ones do not help, the user's own go next */
-	int nfailed = 0;
-	for (int i = 0; i < p->n; i++) if ((h->fail[i] >= 0.5f && h->ok[i] < 0.5f) || h->miss[i] >= 2) nfailed++;
 	double w = p->cfg.prior_weight, best = -1;
 	int besti = -1;
 	for (int i = 0; i < p->n; i++)
@@ -682,9 +680,6 @@ int orch_choose_net(orch_pool *p, const char *name, const char *net, double now)
 		}
 		/* not tried here yet and it works for this site over the other IP family: the filter is often the same */
 		bool fresh = h->ok[i] < 0.5f && h->fail[i] < 0.5f && !h->miss[i];
-		/* a strategy from the user's own presets: it opens sites on this network for this user (owner 2026-12-19: the
-		 * preset «ALL TCP & UDP hostfakesplit_multi_syndata» opened pic.cdnx365.com, the orchestrator never tried it) */
-		if (fresh && p->s[i].prefer) v += nfailed >= 2 ? 0.45 : 0.1;
 		if (fresh && sibling_works(sib, i)) v += 0.35;
 		else if (fresh && has_nb && nb[i] > 0) v += 0.35;
 		else if (fresh && has_nb && nb[i] < 0) v -= 0.8; /* failed next door and worked on no neighbour */
@@ -782,6 +777,13 @@ void orch_report_proof(orch_pool *p, const char *name, int idx, bool success, in
 	h->dirty = true;
 	p->changed = true;
 	fly_done(h, idx);
+	if (!success && proof == ORCH_PROOF_HOLD)
+	{
+		/* the address is down, not the trick: nothing is counted against the strategy */
+		if (h->ch_idx == idx) h->ch_idx = -1;
+		emit(p, ORCH_EV_FAIL, h, idx, 0);
+		return;
+	}
 	/* the outcome of a probe of a locked site (probe_choose): two failures leave the site alone for a day */
 	bool probe = h->ch_idx == idx && h->lock >= 0 && h->lock != idx;
 	if (h->ch_idx == idx) h->ch_idx = -1;
@@ -1205,13 +1207,5 @@ bool orch_load_host_speed(orch_pool *p, const char *name, int idx, double ms, in
 	if (!h || !host_grow(h, p->n)) return false;
 	if (ms > 0 && nms > 0) { h->lat[idx] = (float)log2(ms); h->nlat[idx] = (uint8_t)(nms > 255 ? 255 : nms); }
 	if (kbs > 0 && nkbs > 0) { h->rate[idx] = (float)log2(kbs); h->nrate[idx] = (uint8_t)(nkbs > 255 ? 255 : nkbs); }
-	return true;
-}
-
-bool orch_strategy_prefer(orch_pool *p, const char *id)
-{
-	int i = p ? orch_strategy_find(p, id) : -1;
-	if (i < 0) return false;
-	p->s[i].prefer = 1;
 	return true;
 }
