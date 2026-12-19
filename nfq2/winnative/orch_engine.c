@@ -73,6 +73,8 @@ void __real_lua_shutdown(void);
 #define UDP_ROTATE_MAX 0
 /* a call whose server goes silent this long while the program keeps sending: cut mid-call (Discord shows 5000 ms) */
 #define UDP_STALL_MS 4000
+/* ... and that many packets went out unanswered in that time: a voice stream sends 50 a second */
+#define UDP_STALL_PKTS 20
 #define MAX_PROFILES 64
 #define MAX_POOLS 16
 
@@ -155,6 +157,8 @@ typedef struct oconn_s {
 	bool quiet;                  /* a connection of the program itself (its own checks): bypassed, never learned */
 	bool late_check;             /* failed for no answer: a late answer of the server takes the failure back */
 	bool uwatch;                 /* a UDP flow that got its answer (a call): watched until the server goes quiet mid-call */
+	uint32_t u_unans;            /* packets the program sent since the server last spoke (uwatch) */
+	uint64_t t_unans_ms;         /* when the first of them went out */
 	UT_hash_handle hh;
 } oconn;
 
@@ -1298,7 +1302,11 @@ static void purge(time_t now)
 			if (c->done && c->uwatch)
 			{
 				/* the program keeps sending, the server has been silent for UDP_STALL_MS: the call is cut on the way */
-				if (c->t_last_out_ms && ms - c->t_last_out_ms < 1000 && c->t_last_in_ms && ms - c->t_last_in_ms >= UDP_STALL_MS)
+				/* a steady stream unanswered, not one keepalive after a long pause: tailscaled and syncthing ask a STUN server
+				 * once in 20-60 s, the silence before the question is no cut (owner 2026-12-19: 6 of 7 "calls cut" were
+				 * their STUN, the working strategies of those networks were unlocked) */
+				if (c->t_last_out_ms && ms - c->t_last_out_ms < 1000 && c->u_unans >= UDP_STALL_PKTS &&
+				    ms - c->t_unans_ms >= UDP_STALL_MS)
 				{
 					c->uwatch = false;
 					conn_late_fail(c, "udp_stalled_late");
@@ -1592,7 +1600,12 @@ static void orch_packet(oprofile *op, const t_lua_desync_context *ctx)
 	if (c->done && c->uwatch)
 	{
 		uint64_t ms = now_ms();
-		if (in) c->t_last_in_ms = ms; else c->t_last_out_ms = ms;
+		if (in) { c->t_last_in_ms = ms; c->u_unans = 0; }
+		else
+		{
+			c->t_last_out_ms = ms;
+			if (!c->u_unans++) c->t_unans_ms = ms;
+		}
 		purge(time(NULL));
 		return;
 	}
@@ -1605,7 +1618,13 @@ static void orch_packet(oprofile *op, const t_lua_desync_context *ctx)
 		{
 			if (dis->tcp->th_flags & TH_RST)
 			{
-				conn_finish(c, false, "rst");
+				/* no bypass to a Russian service's network, and the server had already answered: the provider's filter does
+				 * not cut these, the server or the program closed it its own way; no strategy would change that (xray.exe
+				 * going "direct" to yandex.net 2026-12-19: pass got 20 resets after a full handshake, Russian sites slow) */
+				if (c->in_data && (nhome4 || nhome6) && c->ip[0] && ip_home(c->ip) &&
+				    c->strat == orch_strategy_find(c->op->pool, "pass"))
+					conn_drop(c);
+				else conn_finish(c, false, "rst");
 				return;
 			}
 			if (dis->len_payload)
