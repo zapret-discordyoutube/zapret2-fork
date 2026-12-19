@@ -829,9 +829,22 @@ static bool addr_silence(oconn *c, bool silent)
 	char key[ORCH_HOST_MAX + 48];
 	if (!c->sni[0] || !c->ip[0] || strchr(c->host, '/') || c->udp) return false;
 	snprintf(key, sizeof(key), "%s|%s", c->sni, c->ip);
-	int i = silent_row(key, silent);
+	if (!silent)
+	{
+		/* an answer from the address under any name proves it open: bt.t-ru.org, bt2, bt3 and bt4 share 104.21.0.111;
+		 * on the owner's PC 2026-12-19 bt3 collected three silent strategies while bt4, bt2 and bt answered on the
+		 * same address in between, "address closed" was said, and bt3 itself answered 5 s later */
+		size_t tail = strlen(c->ip) + 1;
+		for (int k = 0; k < SILENT_ROWS; k++)
+		{
+			size_t kl = strlen(silent_rows[k].key);
+			if (silent_rows[k].t && kl > tail && silent_rows[k].key[kl - tail] == '|' && !strcmp(silent_rows[k].key + kl - tail + 1, c->ip))
+				silent_rows[k].t = 0;
+		}
+		return false;
+	}
+	int i = silent_row(key, true);
 	if (i < 0) return false;
-	if (!silent) { silent_rows[i].t = 0; return false; }
 	silent_rows[i].t = time(NULL);
 	for (int k = 0; k < silent_rows[i].n; k++) if (silent_rows[i].strat[k] == c->strat) return false;
 	if (silent_rows[i].n < 8) silent_rows[i].strat[silent_rows[i].n++] = c->strat;
@@ -878,8 +891,24 @@ static void addr_blocked_check(oconn *c, bool silent)
 
 /* a UDP flow got no answer: the failure is reported, and while rotations are left (rotate=, off by default)
  * the flow takes the next strategy for its next packets */
+/* another address of the same UDP "site" answered a moment ago: this one is an offline peer, not a blocked one.
+ * Peer-to-peer programs try many addresses of a peer and most never answer (tailscaled on the owner's PC 2026-12-19:
+ * of 2a00:1370:8186::/48 one address answered in 3 ms, two others never did, 27 failures for 12 strategies; a filter
+ * that blocks the protocol blocks every address of the peer alike) */
+static bool udp_peer_offline(const oconn *c, uint64_t ms)
+{
+	if (!c->udp || c->quic || c->in_data || !c->ip[0]) return false;
+	oconn *o, *tmp;
+	HASH_ITER(hh, conns, o, tmp)
+		if (o != c && o->udp && o->op == c->op && o->in_data && o->t_last_in_ms + 10000 >= ms &&
+		    strcmp(o->ip, c->ip) && !strcmp(o->host, c->host))
+			return true;
+	return false;
+}
+
 static void udp_fail_rotate(oconn *c, const char *why)
 {
+	if (udp_peer_offline(c, now_ms())) { conn_drop(c); return; }
 	conn_finish(c, false, why);
 	if (c->strat < 0 || !c->op || !c->op->pool || c->rotations >= c->op->rotate) return;
 	int next = orch_choose(c->op->pool, c->host, now_wall());
@@ -1034,7 +1063,9 @@ static void syn_scan(void)
 		if (!s->t0 || s->ok || s->sent || s->n < 2 || ms - s->t0 < UNREACH_MS) continue;
 		s->sent = true;
 		bool dup = false;
-		for (int k = 0; k < 64 && !dup; k++) dup = seen[k].t && now - seen[k].t < 30 && !strcmp(seen[k].ip, s->ip);
+		/* one line per address in 10 minutes, as the GUI's own watch (unanswered_watch.REPEAT_AFTER): every 30 s
+		 * repeated the same two dead addresses 9 times in 20 minutes on the owner's PC 2026-12-19 */
+		for (int k = 0; k < 64 && !dup; k++) dup = seen[k].t && now - seen[k].t < 600 && !strcmp(seen[k].ip, s->ip);
 		if (dup) continue;
 		snprintf(seen[next].ip, sizeof(seen[next].ip), "%s", s->ip);
 		seen[next].t = now;
