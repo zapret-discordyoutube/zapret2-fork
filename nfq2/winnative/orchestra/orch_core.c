@@ -43,6 +43,7 @@ typedef struct host {
 	struct { int idx; double t; } fly[FLY_MAX]; /* strategies handed to connections still without a verdict */
 	int nfly;
 	bool pinned;         /* lock set by the user : never dropped by failures or a DPI change */
+	bool home;           /* seen on a Russian service's network (orch_choose_home): no bypass is the best strategy here */
 	bool dirty;
 	double off_until;    /* until then the pool's "off" strategy is used here (QUIC that gets stuck) */
 	uint8_t off_n;       /* off windows in a row (orch_quic_stuck), reset when the protocol works here */
@@ -602,11 +603,13 @@ int orch_choose_home(orch_pool *p, const char *name, const char *net, double now
 {
 	int pass = orch_strategy_find(p, "pass");
 	host_t *h = pass >= 0 && pass != p->off ? host_get(p, name, true) : NULL;
-	/* a new site on a Russian service's network (owner 2026-12-19: rutube.ru and rambler.ru got bypass tricks they do not
-	 * need, two of them broke it with a reset): its first connection goes without bypass. Only one connection at a time,
-	 * the parallel ones get the usual choice, so a blocked site loses at most one try. A verdict on pass, a lock or a ban
-	 * ends it: from then on the usual learning decides */
-	if (h && host_grow(h, p->n) && h->lock < 0 && !h->banned[pass] && !h->late[pass] &&
+	/* a site on a Russian service's network (owner 2026-12-19: rutube.ru and rambler.ru got bypass tricks they do not
+	 * need, two of them broke it with a reset): until pass has a verdict here its first connection goes without bypass,
+	 * a site learned before too («если это белые адреса нужно переобучить оркестратор пробовать в начале pass»: ya.ru and
+	 * vkvideo.ru kept locks on bypass strategies). Only one connection at a time, the parallel ones get the usual choice,
+	 * so a blocked site loses at most one try. A pass that works takes the lock (orch_report_proof); a user's lock stays */
+	if (h && host_grow(h, p->n)) h->home = true;
+	if (h && h->home && !h->pinned && h->lock != pass && !h->banned[pass] && !h->late[pass] &&
 	    h->ok[pass] < 0.5f && h->fail[pass] < 0.5f && !fly_count(h, pass, now))
 	{
 		fly_add(h, pass, now);
@@ -825,6 +828,14 @@ void orch_report_proof(orch_pool *p, const char *name, int idx, bool success, in
 		{
 			h->lock_fails = 0;
 			lock_hist_push(h, false);
+		}
+		/* no bypass worked on a Russian service's network: that is the best strategy there, it takes the lock at once */
+		else if (h->home && !h->pinned && !h->banned[idx] && idx == orch_strategy_find(p, "pass"))
+		{
+			int old = h->lock;
+			h->lock = idx; h->lock_fails = 0; h->lock_hist = 0; h->lock_n = 0;
+			(void)old;
+			emit(p, ORCH_EV_LOCK, h, idx, 1);
 		}
 		/* a site whose streams were cut by volume is locked only by a strategy that carried a big answer:
 		 * small answers pass under the cut whatever the strategy (challenges.cloudflare.com 2026-12-18:

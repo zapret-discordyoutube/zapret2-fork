@@ -461,7 +461,11 @@ static enum orch_tier tier_of(const char *s)
 typedef struct { uint8_t lo[16], hi[16]; } home_range;
 static home_range *home4, *home6;
 static size_t nhome4, nhome6;
-static bool home_tried;
+/* the file, and when it was last read: an update can put the file in place a moment after the engine starts
+ * (the owner's PC 2026-12-19: the list appeared at 20:20:48.9, the engine read its config at 20:20:48.1, and every
+ * Russian site kept its bypass strategy); while the list is empty it is read again once a minute */
+static char home_path[512];
+static time_t home_read_at;
 
 static int home_cmp(const void *a, const void *b) { return memcmp(((const home_range *)a)->lo, ((const home_range *)b)->lo, 16); }
 
@@ -482,10 +486,10 @@ static void load_home(const char *file)
 {
 	char line[128];
 	size_t cap4 = 0, cap6 = 0;
-	home_tried = true;
+	home_read_at = time(NULL);
 	if (*file == '@') file++;
 	FILE *F = fopen(file, "rt");
-	if (!F) { DLOG_ERR("orchestra: cannot open home ipset '%s'\n", file); return; }
+	if (!F) { DLOG("orchestra: home ipset '%s' is not there yet\n", file); return; }
 	while (fgets(line, sizeof(line), F))
 	{
 		char *s = line, *slash;
@@ -656,7 +660,11 @@ static oprofile *profile_get(const struct desync_profile *dp)
 		const char *sp = arg_get(orch, "skip_pass");
 		if (sp && *sp) load_skip_pass(op->pool, sp);
 		const char *hp = arg_get(orch, "home_ipset");
-		if (hp && *hp && !home_tried) load_home(hp);
+		if (hp && *hp && !home_path[0])
+		{
+			snprintf(home_path, sizeof(home_path), "%s", hp);
+			load_home(home_path);
+		}
 		const char *qa = arg_get(orch, "quiet_apps");
 		if (qa && *qa)
 		{
@@ -1468,6 +1476,7 @@ static void orch_packet(oprofile *op, const t_lua_desync_context *ctx)
 			quiet_now = c->quiet;
 			/* a server on a Russian service's network: a new site tries "no bypass" first (TCP only: QUIC and UDP
 			 * protocols keep the usual choice) */
+			if (home_path[0] && !nhome4 && !nhome6 && time(NULL) - home_read_at >= 60) load_home(home_path);
 			c->strat = dis->tcp && (nhome4 || nhome6) && c->ip[0] && ip_home(c->ip)
 				? orch_choose_home(op->pool, c->host, c->net, now_wall())
 				: orch_choose_net(op->pool, c->host, c->net, now_wall());

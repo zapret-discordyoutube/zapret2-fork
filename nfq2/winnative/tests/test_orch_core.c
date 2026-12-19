@@ -74,11 +74,26 @@ static void test_home_network_tries_pass_first(void)
 	CHECK(orch_choose_home(p, "rambler.ru", "", 4) == pass);
 	orch_report(p, "rambler.ru", pass, true, 5);
 	CHECK(last_choose_n == ORCH_WHY_HOME);
-	(void)orch_choose_home(p, "rambler.ru", "", 6);           /* decided by the usual learning now */
-	CHECK(last_choose_n != ORCH_WHY_HOME);
+	CHECK(orch_host_lock(p, "rambler.ru") == pass);            /* a working pass is locked at once */
+	CHECK(orch_choose_home(p, "rambler.ru", "", 6) == pass);
+	/* a site learned before, locked on a bypass strategy: retrained, pass first, and a working pass takes the lock */
 	int s = orch_strategy_find(p, "s5");
 	for (int i = 0; i < 3; i++) orch_report(p, "locked.ru", s, true, 10 + i);
-	CHECK(orch_choose_home(p, "locked.ru", "", 20) == s);       /* a lock wins */
+	CHECK(orch_host_lock(p, "locked.ru") == s);
+	CHECK(orch_choose_home(p, "locked.ru", "", 20) == pass);
+	CHECK(orch_choose_home(p, "locked.ru", "", 20.1) == s);    /* pass in flight: the lock for the others */
+	orch_report(p, "locked.ru", pass, true, 21);
+	CHECK(orch_host_lock(p, "locked.ru") == pass);
+	CHECK(orch_choose_home(p, "locked.ru", "", 22) == pass);
+	/* pass failed on a locked site: the lock stays, pass is not tried again */
+	for (int i = 0; i < 3; i++) orch_report(p, "bank.ru", s, true, 30 + i);
+	CHECK(orch_choose_home(p, "bank.ru", "", 40) == pass);
+	orch_report(p, "bank.ru", pass, false, 41);
+	CHECK(orch_host_lock(p, "bank.ru") == s && orch_choose_home(p, "bank.ru", "", 42) == s);
+	/* the user's lock is never touched */
+	for (int i = 0; i < 3; i++) orch_report(p, "mine.ru", s, true, 50 + i);
+	CHECK(orch_load_user_lock(p, "mine.ru", s));
+	CHECK(orch_choose_home(p, "mine.ru", "", 60) == s);
 	orch_pool_destroy(p);
 }
 
