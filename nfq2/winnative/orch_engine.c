@@ -18,7 +18,8 @@
  *   lock_successes (3 successes in a row lock a site), unlock_fails (3 fails in a row of a learned lock unlock it),
  *   success_bytes (64 KB: well past the ~16 KB a DPI lets through before cutting a stream), tcp_out (6 outgoing data packets with no answer = silent drop),
  *   retrans (2 retransmissions of the request = drop), udp_out (4), udp_in (1), skip_pass (file of domains
- *   where the 'pass' strategy is never chosen).
+ *   where the 'pass' strategy is never chosen), closed_ips (file "ip until-epoch" per line: addresses the program
+ *   proved closed by IP, they get no strategy; re-read when it changes).
  */
 /* paths relative to this file : a bare "lua.h" would find the header of luajit first */
 #include "../params.h"
@@ -549,6 +550,46 @@ static bool ip_home(const char *ip)
 	return lo > 0 && memcmp(x, r[lo - 1].hi, 16) <= 0;
 }
 
+/* addresses the program proved closed by IP (its layered probe: no answer to a connect twice and again after a pause,
+ * while other addresses answer). No strategy opens them: a connection there gets none and teaches nothing (owner
+ * 2026-12-20: an xray user's DNS checks spent 333 strategies on one closed address). The program writes the file
+ * ("ip until-epoch" per line) and the engine reads it again when it changes; a line past its time is ignored */
+#define CLOSED_MAX 256
+static struct { char ip[48]; time_t until; } closed_ips[CLOSED_MAX];
+static int nclosed;
+static char closed_path[512];
+static time_t closed_mtime, closed_checked;
+
+static void load_closed(void)
+{
+	struct stat st;
+	closed_checked = time(NULL);
+	if (!closed_path[0] || stat(closed_path, &st) || st.st_mtime == closed_mtime) return;
+	closed_mtime = st.st_mtime;
+	FILE *F = fopen(closed_path, "rt");
+	if (!F) return;
+	char line[128], ip[48];
+	long long until;
+	nclosed = 0;
+	while (nclosed < CLOSED_MAX && fgets(line, sizeof(line), F))
+		if (sscanf(line, "%47s %lld", ip, &until) == 2 && until > (long long)time(NULL))
+		{
+			snprintf(closed_ips[nclosed].ip, sizeof(closed_ips[nclosed].ip), "%s", ip);
+			closed_ips[nclosed++].until = (time_t)until;
+		}
+	fclose(F);
+	DLOG("orchestra: %d address(es) closed by IP: no strategies there\n", nclosed);
+}
+
+static bool ip_closed(const char *ip)
+{
+	if (!nclosed || !ip || !*ip) return false;
+	time_t now = time(NULL);
+	for (int i = 0; i < nclosed; i++)
+		if (closed_ips[i].until > now && !strcmp(closed_ips[i].ip, ip)) return true;
+	return false;
+}
+
 static void load_skip_pass(orch_pool *p, const char *file)
 {
 	char line[ORCH_HOST_MAX], *s, *e;
@@ -677,6 +718,12 @@ static oprofile *profile_get(const struct desync_profile *dp)
 	{
 		const char *sp = arg_get(orch, "skip_pass");
 		if (sp && *sp) load_skip_pass(op->pool, sp);
+		const char *cp = arg_get(orch, "closed_ips");
+		if (cp && *cp && !closed_path[0])
+		{
+			snprintf(closed_path, sizeof(closed_path), "%s", *cp == '@' ? cp + 1 : cp);
+			load_closed();
+		}
 		const char *hp = arg_get(orch, "home_ipset");
 		if (hp && *hp && !home_path[0])
 		{
@@ -1257,6 +1304,7 @@ static void syn_scan(void)
 		struct syn_slot *s = &syns[i];
 		if (!s->t0 || s->ok || s->sent || s->n < 2 || ms - s->t0 < UNREACH_MS) continue;
 		s->sent = true;
+		if (ip_closed(s->ip)) continue; /* already proven closed: said once by the program */
 		if (s->syn_pool && s->syn_strat >= 0 && syn_alive_lately(s->ip))
 		{
 			if (app_is_quiet(s->syn_app)) continue; /* the program's own check: never learned, never written */
@@ -1581,9 +1629,17 @@ static void orch_packet(oprofile *op, const t_lua_desync_context *ctx)
 			 * protocols keep the usual choice) */
 			if (home_path[0] && !nhome4 && !nhome6 && time(NULL) - home_read_at >= 60) load_home(home_path);
 			/* TCP and QUIC (vkuserphoto.ru QUIC got a bypass strategy and "no answer", owner PC 2026-12-19) */
-			c->strat = (nhome4 || nhome6) && c->ip[0] && ip_home(c->ip)
-				? orch_choose_home(op->pool, c->host, c->net, now_wall())
-				: orch_choose_net(op->pool, c->host, c->net, now_wall());
+			if (closed_path[0] && time(NULL) - closed_checked >= 2) load_closed();
+			if (c->ip[0] && ip_closed(c->ip))
+			{
+				/* closed by IP, proven by the program: no strategy, no verdict, nothing learned */
+				c->strat = -1;
+				c->done = true;
+			}
+			else
+				c->strat = (nhome4 || nhome6) && c->ip[0] && ip_home(c->ip)
+					? orch_choose_home(op->pool, c->host, c->net, now_wall())
+					: orch_choose_net(op->pool, c->host, c->net, now_wall());
 			quiet_now = false;
 			report_app = NULL;
 			/* QUIC is off for this site: its packets are dropped, there is nothing to judge */
