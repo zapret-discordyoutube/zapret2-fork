@@ -681,6 +681,28 @@ static void conn_drop(oconn *c)
 
 static bool in_cut_zone(const oconn *c);
 
+/* the browser closes a connection whose hello got nothing back once another connection to the same server has
+ * answered: Edge on the owner's PC 2026-12-19 opened 2-6 connections to pic.cdnx365.com at once, the server answered
+ * the others in ~50 ms, and the one with the "best by this PC's experience" strategy was closed after its hello
+ * was resent, before the "retrans" verdict. No verdict meant the same dead strategy was picked first again and
+ * again (8 times in 4 minutes) while the pictures did not load. Same server, same moment: one hello answered in
+ * RTT, this one resent and unanswered for 3 RTT - its packets were dropped, a failure of its strategy */
+static bool sibling_answered(const oconn *c, uint64_t ms)
+{
+	if (c->in_data || !c->out_data || !c->t_out_ms || c->retrans < 1 || c->udp || c->quic || !c->ip[0]) return false;
+	oconn *o, *tmp;
+	HASH_ITER(hh, conns, o, tmp)
+	{
+		if (o == c || o->op != c->op || o->strat == c->strat || o->port != c->port || strcmp(o->ip, c->ip)) continue;
+		if (!o->in_data || !o->t_out_ms || !o->t_in_ms || o->t_in_ms < o->t_out_ms) continue;
+		uint64_t rtt = o->t_in_ms - o->t_out_ms;
+		/* the other hello went out around the same time (not a connection from minutes ago) */
+		if (o->t_out_ms + 2000 < c->t_out_ms || o->t_out_ms > c->t_out_ms + 2000) continue;
+		if (ms - c->t_out_ms >= 3 * rtt + 100) return true;
+	}
+	return false;
+}
+
 /* bytes of this server segment beyond everything the server sent before (0 : a retransmission) */
 static uint32_t in_fresh(oconn *c, uint32_t seq, uint32_t len)
 {
@@ -1395,8 +1417,10 @@ static void orch_packet(oprofile *op, const t_lua_desync_context *ctx)
 		}
 		else if (dis->tcp->th_flags & (TH_RST | TH_FIN))
 		{
+			/* the browser gave up on a hello nobody answered, while the server answered another connection */
+			if (sibling_answered(c, now_ms())) conn_finish(c, false, "retrans");
 			/* the browser closed before a complete answer : no verdict (see conn_drop) */
-			if (!c->in_data || tls_incomplete(c)) conn_drop(c);
+			else if (!c->in_data || tls_incomplete(c)) conn_drop(c);
 		}
 		else if (dis->len_payload)
 		{
