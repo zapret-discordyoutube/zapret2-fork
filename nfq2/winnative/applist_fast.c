@@ -30,6 +30,7 @@
 
 #include "windivert/windivert.h"
 #include "nthacks.h"
+#include "redirect_core.h"
 
 char *__real_app_process_for_conn(uint8_t l3proto, uint8_t l4proto, const void *src_addr, const void *dst_addr, uint16_t src_port, uint16_t dst_port);
 void __real_app_cleanup(void);
@@ -345,7 +346,8 @@ static char *cached_process_name(uint32_t pid, uint64_t now)
 
 bool __wrap_windivert_init(const char *filter, INT16 prio)
 {
-	bool ok = __real_windivert_init(filter, prio);
+	/* redirected addresses need their bare ACKs in the engine too (redirect.c) */
+	bool ok = __real_windivert_init(wn_redirect_filter(filter), prio);
 	if (ok && wn_applist_present()) ensure_started();
 	return ok;
 }

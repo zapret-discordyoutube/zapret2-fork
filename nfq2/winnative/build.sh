@@ -133,6 +133,7 @@ if [ "$WN_ENGINE" = winws2 ]; then
 	WRAP="$WRAP -Wl,--wrap=lua_instance_cutoff_check -Wl,--wrap=lua_shutdown -Wl,--wrap=lua_init -Wl,--wrap=win_sandbox"
 	# a closed server address replaced by a working one of the same operator (redirect.c, WN_REDIRECT)
 	$TRIPLE-clang $CFLAGS -c "$W/redirect.c" -o "$OBJ/winnative_redirect.o"
+	$TRIPLE-clang $CFLAGS -c "$W/redirect_core.c" -o "$OBJ/winnative_redirect_core.o"
 	WRAP="$WRAP -Wl,--wrap=dpi_desync_packet"
 fi
 
