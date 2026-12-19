@@ -71,8 +71,10 @@ void __real_lua_shutdown(void);
  * 2026-12-18: 6 strategies in 4 s on 35.217.3.191:50005, all "no answer", among them the one that passed
  * the voice server's own discovery packet from the first packet). The next call gets the next strategy */
 #define UDP_ROTATE_MAX 0
-/* a call whose server goes silent this long while the program keeps sending: cut mid-call (Discord shows 5000 ms) */
-#define UDP_STALL_MS 4000
+/* a call whose server goes silent this long while the program keeps sending: cut mid-call (Discord shows 5000 ms).
+ * Well above the ~5 s between the voice server's answers to the program's pings when nobody speaks: 4 s caught a
+ * working call whose one ping came 0.5 s late (owner 2026-12-19 23:45, Discord graph showed a 500 ms blip) */
+#define UDP_STALL_MS 12000
 /* ... and that many packets went out unanswered in that time: a voice stream sends 50 a second */
 #define UDP_STALL_PKTS 20
 #define MAX_PROFILES 64
