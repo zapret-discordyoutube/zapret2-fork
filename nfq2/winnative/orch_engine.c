@@ -145,6 +145,7 @@ typedef struct oconn_s {
 	 * site (owner 2026-12-19: sites appeared in the log from nowhere) */
 	char app[48];
 	bool quiet;                  /* a connection of the program itself (its own checks): bypassed, never learned */
+	bool late_check;             /* failed for no answer: a late answer of the server takes the failure back */
 	UT_hash_handle hh;
 } oconn;
 
@@ -345,7 +346,7 @@ static void json_str(char *dst, size_t size, const char *s)
 
 static void on_event(void *ud, const orch_event *ev)
 {
-	static const char *names[] = { "choose", "success", "fail", "lock", "unlock", "dpi_changed", "reset", "faster" };
+	static const char *names[] = { "choose", "success", "fail", "lock", "unlock", "dpi_changed", "reset", "faster", "late" };
 	char host[ORCH_HOST_MAX * 2], strat[ORCH_ID_MAX * 2], line[1000];
 	(void)ud;
 	if (quiet_now) return;
@@ -373,7 +374,7 @@ static void on_event(void *ud, const orch_event *ev)
 		len += snprintf(line + len, sizeof(line) - len, ",\"off\":%.0f", report_off);
 	{
 		const char *app = ev->kind == ORCH_EV_CHOOSE ? report_app
-			: (ev->kind == ORCH_EV_SUCCESS || ev->kind == ORCH_EV_FAIL) && report_conn ? report_conn->app : NULL;
+			: (ev->kind == ORCH_EV_SUCCESS || ev->kind == ORCH_EV_FAIL || ev->kind == ORCH_EV_LATE) && report_conn ? report_conn->app : NULL;
 		if (app && *app && len > 0 && (size_t)len < sizeof(line))
 		{
 			char a[100];
@@ -381,7 +382,7 @@ static void on_event(void *ud, const orch_event *ev)
 			len += snprintf(line + len, sizeof(line) - len, ",\"app\":\"%s\"", a);
 		}
 	}
-	if (report_conn && (ev->kind == ORCH_EV_SUCCESS || ev->kind == ORCH_EV_FAIL) && len > 0 && (size_t)len < sizeof(line))
+	if (report_conn && (ev->kind == ORCH_EV_SUCCESS || ev->kind == ORCH_EV_FAIL || ev->kind == ORCH_EV_LATE) && len > 0 && (size_t)len < sizeof(line))
 	{
 		const oconn *c = report_conn;
 		uint64_t now = now_ms();
@@ -421,6 +422,7 @@ static void on_event(void *ud, const orch_event *ev)
 		case ORCH_EV_UNLOCK: counters.unlocks++; break;
 		case ORCH_EV_DPI_CHANGED: counters.dpi_changes++; break;
 		case ORCH_EV_FASTER: counters.locks++; break; /* a lock moved: counted as a lock */
+		case ORCH_EV_LATE: if (counters.fails) counters.fails--; break; /* a failure taken back */
 		case ORCH_EV_RESET:
 			for (int i = 0; i < npools; i++)
 				if (!strcmp(orch_pool_key(pools[i]), ev->pool)) orch_store_forget(pools[i], ev->host);
@@ -452,6 +454,89 @@ static enum orch_tier tier_of(const char *s)
 		case 'e': case '3': return ORCH_TIER_EXPERIMENTAL;
 		default: return ORCH_TIER_STOCK;
 	}
+}
+
+/* networks of Russian services (lists/ipset-ru-white.txt, refreshed at every build; owner 2026-12-19 «айпсеты точнее»):
+ * a new site there tries "no bypass" first (orch_choose_home). Sorted, merged ranges: one binary search per new connection */
+typedef struct { uint8_t lo[16], hi[16]; } home_range;
+static home_range *home4, *home6;
+static size_t nhome4, nhome6;
+static bool home_tried;
+
+static int home_cmp(const void *a, const void *b) { return memcmp(((const home_range *)a)->lo, ((const home_range *)b)->lo, 16); }
+
+static size_t home_merge(home_range *r, size_t n)
+{
+	if (!n) return 0;
+	qsort(r, n, sizeof(*r), home_cmp);
+	size_t j = 0;
+	for (size_t i = 1; i < n; i++)
+	{
+		if (memcmp(r[i].lo, r[j].hi, 16) <= 0) { if (memcmp(r[i].hi, r[j].hi, 16) > 0) memcpy(r[j].hi, r[i].hi, 16); }
+		else r[++j] = r[i];
+	}
+	return j + 1;
+}
+
+static void load_home(const char *file)
+{
+	char line[128];
+	size_t cap4 = 0, cap6 = 0;
+	home_tried = true;
+	if (*file == '@') file++;
+	FILE *F = fopen(file, "rt");
+	if (!F) { DLOG_ERR("orchestra: cannot open home ipset '%s'\n", file); return; }
+	while (fgets(line, sizeof(line), F))
+	{
+		char *s = line, *slash;
+		while (isspace((unsigned char)*s)) s++;
+		s[strcspn(s, " \t\r\n#")] = 0;
+		if (!*s) continue;
+		int bits = -1;
+		if ((slash = strchr(s, '/'))) { *slash = 0; bits = atoi(slash + 1); }
+		home_range r;
+		memset(&r, 0, sizeof(r));
+		bool v6 = strchr(s, ':') != NULL;
+		int len = v6 ? 16 : 4;
+		if (inet_pton(v6 ? AF_INET6 : AF_INET, s, r.lo + (v6 ? 0 : 12)) != 1) continue;
+		if (bits < 0 || bits > len * 8) bits = len * 8;
+		memcpy(r.hi, r.lo, 16);
+		for (int b = bits; b < len * 8; b++)
+		{
+			int byte = (v6 ? 0 : 12) + b / 8;
+			r.lo[byte] &= (uint8_t)~(0x80 >> (b % 8));
+			r.hi[byte] |= (uint8_t)(0x80 >> (b % 8));
+		}
+		home_range **arr = v6 ? &home6 : &home4;
+		size_t *n = v6 ? &nhome6 : &nhome4, *cap = v6 ? &cap6 : &cap4;
+		if (*n == *cap)
+		{
+			size_t nc = *cap ? *cap * 2 : 4096;
+			home_range *g = realloc(*arr, nc * sizeof(**arr));
+			if (!g) break;
+			*arr = g; *cap = nc;
+		}
+		(*arr)[(*n)++] = r;
+	}
+	fclose(F);
+	nhome4 = home_merge(home4, nhome4);
+	nhome6 = home_merge(home6, nhome6);
+	DLOG("orchestra: home ipset: %zu IPv4 and %zu IPv6 ranges\n", nhome4, nhome6);
+}
+
+static bool ip_home(const char *ip)
+{
+	uint8_t x[16] = { 0 };
+	bool v6 = strchr(ip, ':') != NULL;
+	if (inet_pton(v6 ? AF_INET6 : AF_INET, ip, x + (v6 ? 0 : 12)) != 1) return false;
+	const home_range *r = v6 ? home6 : home4;
+	size_t lo = 0, hi = v6 ? nhome6 : nhome4;
+	while (lo < hi) /* the last range starting at or before x */
+	{
+		size_t mid = (lo + hi) / 2;
+		if (memcmp(r[mid].lo, x, 16) <= 0) lo = mid + 1; else hi = mid;
+	}
+	return lo > 0 && memcmp(x, r[lo - 1].hi, 16) <= 0;
 }
 
 static void load_skip_pass(orch_pool *p, const char *file)
@@ -570,6 +655,8 @@ static oprofile *profile_get(const struct desync_profile *dp)
 	{
 		const char *sp = arg_get(orch, "skip_pass");
 		if (sp && *sp) load_skip_pass(op->pool, sp);
+		const char *hp = arg_get(orch, "home_ipset");
+		if (hp && *hp && !home_tried) load_home(hp);
 		const char *qa = arg_get(orch, "quiet_apps");
 		if (qa && *qa)
 		{
@@ -725,6 +812,17 @@ static bool client_fatal_alert(const uint8_t *p, size_t len)
 
 static void addr_blocked_check(oconn *c, bool silent);
 static bool addr_silence(oconn *c, bool silent);
+
+/* the server answered a connection already judged "no answer": the failure is taken back, and the address is open */
+static void late_answer(oconn *c)
+{
+	c->late_check = false;
+	if (!c->op || !c->op->pool) return;
+	report_conn = c;
+	orch_report_late(c->op->pool, c->host, c->strat, now_wall());
+	report_conn = NULL;
+	addr_silence(c, false);
+}
 static bool addr_down(const oconn *c);
 static void conn_finish(oconn *c, bool success, const char *why)
 {
@@ -771,6 +869,11 @@ static void conn_finish(oconn *c, bool success, const char *why)
 		orch_note_block(c->op->pool, c->host, kind, now_wall());
 	}
 	orch_report_proof(c->op->pool, c->host, c->strat, success, proof, now_wall());
+	/* "no answer" is said after QUIET_S, but a slow server may still answer: keep listening, and if it does, the failure
+	 * is taken back (owner 2026-12-19 «если сервер всё же ответил позже, неудача снимается»: a torrent tracker answered in
+	 * 0.5-0.9 s most times and stayed silent past 4.5 s now and then, four such silences unlocked the fastest strategy) */
+	c->late_check = !success && !down && proof == ORCH_PROOF_NONE && !c->udp &&
+		(!strcmp(why, "silent") || !strcmp(why, "stalled") || !strcmp(why, "retrans") || !strcmp(why, "no_answer"));
 	/* how fast it was (owner 2026-12-19: open as fast as possible): the first answer time, and the download speed
 	 * over a big answer; the core prefers the fastest strategy that works here and moves a lock to a faster one */
 	if (success && (!c->udp || c->quic))
@@ -1363,7 +1466,11 @@ static void orch_packet(oprofile *op, const t_lua_desync_context *ctx)
 			report_app = c->app;
 			c->quiet = app_is_quiet(c->app);
 			quiet_now = c->quiet;
-			c->strat = orch_choose_net(op->pool, c->host, c->net, now_wall());
+			/* a server on a Russian service's network: a new site tries "no bypass" first (TCP only: QUIC and UDP
+			 * protocols keep the usual choice) */
+			c->strat = dis->tcp && (nhome4 || nhome6) && c->ip[0] && ip_home(c->ip)
+				? orch_choose_home(op->pool, c->host, c->net, now_wall())
+				: orch_choose_net(op->pool, c->host, c->net, now_wall());
 			quiet_now = false;
 			report_app = NULL;
 			/* QUIC is off for this site: its packets are dropped, there is nothing to judge */
@@ -1371,6 +1478,7 @@ static void orch_packet(oprofile *op, const t_lua_desync_context *ctx)
 		}
 	}
 	if (c->done && c->watch && c->strat >= 0) { watch_packet(c, dis, in); purge(time(NULL)); return; }
+	if (c->done && c->late_check && in && dis->tcp && dis->len_payload && c->strat >= 0) late_answer(c);
 	if (c->done || c->strat < 0) { purge(time(NULL)); return; }
 
 	if (dis->tcp)

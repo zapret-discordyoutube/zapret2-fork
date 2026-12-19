@@ -598,6 +598,24 @@ int orch_choose(orch_pool *p, const char *name, double now)
 	return orch_choose_net(p, name, NULL, now);
 }
 
+int orch_choose_home(orch_pool *p, const char *name, const char *net, double now)
+{
+	int pass = orch_strategy_find(p, "pass");
+	host_t *h = pass >= 0 && pass != p->off ? host_get(p, name, true) : NULL;
+	/* a new site on a Russian service's network (owner 2026-12-19: rutube.ru and rambler.ru got bypass tricks they do not
+	 * need, two of them broke it with a reset): its first connection goes without bypass. Only one connection at a time,
+	 * the parallel ones get the usual choice, so a blocked site loses at most one try. A verdict on pass, a lock or a ban
+	 * ends it: from then on the usual learning decides */
+	if (h && host_grow(h, p->n) && h->lock < 0 && !h->banned[pass] && !h->late[pass] &&
+	    h->ok[pass] < 0.5f && h->fail[pass] < 0.5f && !fly_count(h, pass, now))
+	{
+		fly_add(h, pass, now);
+		emit(p, ORCH_EV_CHOOSE, h, pass, ORCH_WHY_HOME);
+		return pass;
+	}
+	return orch_choose_net(p, name, net, now);
+}
+
 int orch_choose_net(orch_pool *p, const char *name, const char *net, double now)
 {
 	if (!p->n) return -1;
@@ -858,6 +876,29 @@ void orch_report_proof(orch_pool *p, const char *name, int idx, bool success, in
 			dpi_change_check(p, h, now);
 		}
 	}
+}
+
+bool orch_report_late(orch_pool *p, const char *name, int idx, double now)
+{
+	if (idx < 0 || idx >= p->n) return false;
+	host_t *h = host_get(p, name, false);
+	if (!h || !host_grow(h, p->n)) return false;
+	host_decay(p, h, now);
+	pool_decay(p, now);
+	if (h->fail[idx] < 0.5f) return false; /* decayed away already */
+	h->fail[idx] -= 1; if (h->fail[idx] < 0) h->fail[idx] = 0;
+	p->gfail[idx] -= 1; if (p->gfail[idx] < 0) p->gfail[idx] = 0;
+	if (h->block > 0 && h->block < ORCH_BLOCK_N && p->s[idx].kfail[h->block] >= 1) p->s[idx].kfail[h->block] -= 1;
+	if (h->miss[idx]) h->miss[idx]--;
+	if (h->lock == idx && h->lock_fails > 0)
+	{
+		h->lock_fails--;
+		h->lock_hist &= (uint16_t)~1u; /* the newest mark of the lock's window was this failure */
+	}
+	h->dirty = true;
+	p->changed = true;
+	emit(p, ORCH_EV_LATE, h, idx, 0);
+	return true;
 }
 
 int orch_host_lock(orch_pool *p, const char *name)

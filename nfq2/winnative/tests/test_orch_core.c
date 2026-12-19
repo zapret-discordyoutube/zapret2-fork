@@ -37,6 +37,51 @@ static orch_pool *pool_new(int n, double explore)
 	return p;
 }
 
+/* the server answered after the "no answer" verdict: the failure is taken back and the lock holds (a slow tracker) */
+static void test_late_answer_takes_the_failure_back(void)
+{
+	orch_pool *p = pool_new(30, 0);
+	int s = orch_strategy_find(p, "s7");
+	for (int i = 0; i < 3; i++) orch_report(p, "t.org", s, true, i);
+	CHECK(orch_host_lock(p, "t.org") == s);
+	double ok = 0, fail = 0;
+	for (int i = 0; i < 4; i++)
+	{
+		orch_report(p, "t.org", s, false, 10 + i);
+		CHECK(orch_report_late(p, "t.org", s, 10.5 + i));
+	}
+	CHECK(orch_host_lock(p, "t.org") == s);            /* four late answers: no unlock */
+	CHECK(ev_count[ORCH_EV_LATE] == 4);
+	CHECK(orch_host_stat(p, "t.org", s, 20, &ok, &fail) && fail < 0.01);
+	CHECK(!orch_report_late(p, "t.org", s, 21));       /* nothing left to take back */
+	CHECK(!orch_report_late(p, "unknown.org", s, 21));
+	for (int i = 0; i < 4; i++) orch_report(p, "t.org", s, false, 30 + i);
+	CHECK(orch_host_lock(p, "t.org") == -1);           /* real failures still unlock */
+	orch_pool_destroy(p);
+}
+
+/* a new site on a Russian service's network: its first connection goes without bypass, the parallel ones as usual */
+static void test_home_network_tries_pass_first(void)
+{
+	orch_pool *p = pool_new(30, 0);
+	int pass = orch_strategy_find(p, "pass");
+	CHECK(orch_choose_home(p, "rutube.ru", "", 1) == pass);
+	CHECK(last_choose_n == ORCH_WHY_HOME);
+	CHECK(orch_choose_home(p, "rutube.ru", "", 1.1) != pass);   /* pass already in flight: the usual choice */
+	orch_report(p, "rutube.ru", pass, false, 2);
+	CHECK(orch_choose_home(p, "rutube.ru", "", 3) != pass);     /* pass failed here: the usual learning */
+	CHECK(last_choose_n != ORCH_WHY_HOME);
+	CHECK(orch_choose_home(p, "rambler.ru", "", 4) == pass);
+	orch_report(p, "rambler.ru", pass, true, 5);
+	CHECK(last_choose_n == ORCH_WHY_HOME);
+	(void)orch_choose_home(p, "rambler.ru", "", 6);           /* decided by the usual learning now */
+	CHECK(last_choose_n != ORCH_WHY_HOME);
+	int s = orch_strategy_find(p, "s5");
+	for (int i = 0; i < 3; i++) orch_report(p, "locked.ru", s, true, 10 + i);
+	CHECK(orch_choose_home(p, "locked.ru", "", 20) == s);       /* a lock wins */
+	orch_pool_destroy(p);
+}
+
 static void test_basics(void)
 {
 	orch_config c; orch_config_default(&c);
@@ -909,6 +954,8 @@ int main(void)
 	test_browser_refused_answer();
 	test_cut_is_a_proof();
 	test_basics();
+	test_late_answer_takes_the_failure_back();
+	test_home_network_tries_pass_first();
 	test_order_without_knowledge();
 	test_host_learning();
 	test_machine_knowledge();

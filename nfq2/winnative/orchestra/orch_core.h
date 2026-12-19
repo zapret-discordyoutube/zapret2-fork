@@ -29,7 +29,8 @@ enum orch_event_kind {
 	ORCH_EV_UNLOCK,        /* lock dropped after consecutive fails */
 	ORCH_EV_DPI_CHANGED,   /* many locks failed at once */
 	ORCH_EV_RESET,         /* host forgotten by a command */
-	ORCH_EV_FASTER         /* the lock moved to a faster strategy (from: the old lock, n: how much faster, %) */
+	ORCH_EV_FASTER,        /* the lock moved to a faster strategy (from: the old lock, n: how much faster, %) */
+	ORCH_EV_LATE           /* a failure taken back: the server answered after the verdict (orch_report_late) */
 };
 
 typedef struct {
@@ -81,6 +82,8 @@ int orch_choose(orch_pool *p, const char *host, double now);
 /* the same, for a named site whose server address is in the network net ("92.123.0.0/16", "2a02:26f0::/32"):
  * what worked or failed for other sites on that network goes into the choice (orch_note_net) */
 int orch_choose_net(orch_pool *p, const char *host, const char *net, double now);
+/* the same for a server on a Russian service's network: a new site tries "pass" (no bypass) first, one connection at a time */
+int orch_choose_home(orch_pool *p, const char *host, const char *net, double now);
 /* a verdict of a named site on a server of the network net: counted for the network, not kept on disk */
 void orch_note_net(orch_pool *p, const char *net, int idx, bool success, double now);
 /* the engine itself locks a site to a strategy (a DNS server that forges answers -> the pool's drop): saved
@@ -110,6 +113,9 @@ enum { ORCH_PROOF_NONE = 0, ORCH_PROOF_BIG = 1, ORCH_PROOF_CUT = 2,
 	 * (go.porno365x.fun 2026-12-19: the address went down and up, 20 strategies got failures meanwhile) */
 	ORCH_PROOF_HOLD = 5 };
 void orch_report_proof(orch_pool *p, const char *host, int idx, bool success, int proof, double now);
+/* the server answered after a "no answer" verdict: that failure is taken back (its count, the miss in a row, the lock's
+ * failure). An unlock already made stays: the next successes lock again. false: nothing to take back */
+bool orch_report_late(orch_pool *p, const char *host, int idx, double now);
 /* a connection judged on a small answer carried a big one later: the strategy passes the cut here */
 void orch_note_big(orch_pool *p, const char *host, int idx);
 /* how fast a successful connection of strategy idx was here: first answer time (ms, 0 unknown) and download speed
@@ -164,6 +170,7 @@ enum {
 	ORCH_WHY_NET_LOCK = 11,   /* the locked one fails on servers of this network: here another one is chosen */
 	ORCH_WHY_PROBE = 12,      /* a probe of a locked site: this one may be faster than the lock (from) */
 	ORCH_WHY_FASTEST = 13,    /* it works here and is the fastest of the strategies that do */
+	ORCH_WHY_HOME = 14,       /* a new site on a Russian service's network: first without bypass (orch_choose_home) */
 };
 
 /* A named site reached over IPv6 is learned apart from the same site over IPv4: its key is the name + this tag.
