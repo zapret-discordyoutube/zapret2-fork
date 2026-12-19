@@ -1383,9 +1383,12 @@ static void orch_packet(oprofile *op, const t_lua_desync_context *ctx)
 				 * a fake of the strategy broke the request, or the filter closed it (ei.phncdn.com on another user's PC
 				 * 2026-12-19: 28 "successes" of 5 KB in 0.1 s, the session tickets passed for an answer, the styles and
 				 * images of rt.pornhub.org never loaded) */
+				/* ... and the same bytes are an API's short answer and close: workers.dev for Telegram 2026-12-19 gave
+				 * ↑2 KB ↓4 KB both as "complete" (kept open) and as closed at once, 72 false failures. Such an exchange
+				 * proves nothing either way: no verdict */
 				if (answered(c) && !c->tls_off && c->in_after_req < EARLY_CLOSE_BYTES && c->t_req_ms &&
 				    now_ms() - c->t_req_ms < EARLY_CLOSE_MS)
-					conn_finish(c, false, "closed_early");
+					conn_drop(c);
 				else if (answered(c)) conn_finish(c, true, "closed");
 				else conn_drop(c); /* closed right after the handshake: nothing was asked, nothing proven */
 			}
