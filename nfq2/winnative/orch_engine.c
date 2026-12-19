@@ -71,6 +71,8 @@ void __real_lua_shutdown(void);
  * 2026-12-18: 6 strategies in 4 s on 35.217.3.191:50005, all "no answer", among them the one that passed
  * the voice server's own discovery packet from the first packet). The next call gets the next strategy */
 #define UDP_ROTATE_MAX 0
+/* a call whose server goes silent this long while the program keeps sending: cut mid-call (Discord shows 5000 ms) */
+#define UDP_STALL_MS 4000
 #define MAX_PROFILES 64
 #define MAX_POOLS 16
 
@@ -152,6 +154,7 @@ typedef struct oconn_s {
 	char app[48];
 	bool quiet;                  /* a connection of the program itself (its own checks): bypassed, never learned */
 	bool late_check;             /* failed for no answer: a late answer of the server takes the failure back */
+	bool uwatch;                 /* a UDP flow that got its answer (a call): watched until the server goes quiet mid-call */
 	UT_hash_handle hh;
 } oconn;
 
@@ -1292,6 +1295,17 @@ static void purge(time_t now)
 		{
 			if (c->strat < 0 || !c->op) continue;
 			uint64_t ms = now_ms();
+			if (c->done && c->uwatch)
+			{
+				/* the program keeps sending, the server has been silent for UDP_STALL_MS: the call is cut on the way */
+				if (c->t_last_out_ms && ms - c->t_last_out_ms < 1000 && c->t_last_in_ms && ms - c->t_last_in_ms >= UDP_STALL_MS)
+				{
+					c->uwatch = false;
+					conn_late_fail(c, "udp_stalled_late");
+				}
+				else if (c->t_last_out_ms && ms - c->t_last_out_ms >= 60000) c->uwatch = false; /* the call ended */
+				continue;
+			}
 			if (c->done)
 			{
 				if (!c->watch || !c->t_last_in_ms || ms - c->t_last_in_ms < QUIET_MS) continue;
@@ -1575,6 +1589,13 @@ static void orch_packet(oprofile *op, const t_lua_desync_context *ctx)
 		}
 	}
 	if (c->done && c->watch && c->strat >= 0) { watch_packet(c, dis, in); purge(time(NULL)); return; }
+	if (c->done && c->uwatch)
+	{
+		uint64_t ms = now_ms();
+		if (in) c->t_last_in_ms = ms; else c->t_last_out_ms = ms;
+		purge(time(NULL));
+		return;
+	}
 	if (c->done && c->late_check && in && dis->tcp && dis->len_payload && c->strat >= 0) late_answer(c);
 	if (c->done || c->strat < 0) { purge(time(NULL)); return; }
 
@@ -1706,7 +1727,14 @@ static void orch_packet(oprofile *op, const t_lua_desync_context *ctx)
 			else if (!c->in_data && c->out_data >= op->udp_out && ms - c->t_out_ms >= UDP_ANSWER_MS)
 				conn_finish(c, false, "udp_no_answer");
 		}
-		else if (c->in_data >= op->udp_in) conn_finish(c, true, "udp_answer");
+		else if (c->in_data >= op->udp_in)
+		{
+			conn_finish(c, true, "udp_answer");
+			/* a call (Discord voice, STUN): the server answered; watch it for going quiet mid-call (owner 2026-12-19: Discord
+			 * often shows 5000 ms ping) */
+			c->uwatch = !c->quiet;
+			c->t_last_in_ms = c->t_last_out_ms = now_ms();
+		}
 		else if (c->out_data >= op->udp_out && ms - c->t_out_ms >= UDP_ANSWER_MS) udp_fail_rotate(c, "udp_no_answer");
 	}
 	purge(time(NULL));

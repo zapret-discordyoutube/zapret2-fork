@@ -156,7 +156,8 @@ static bool copy_needed(const uint8_t *p, UINT len)
 	if (!h) h = 1;
 	unsigned slot = h % FLOW_SLOTS;
 	if (flows[slot].key != h) { flows[slot].key = h; flows[slot].n = 0; }
-	return ++flows[slot].n <= FLOW_COPIES;
+	/* past the first copies one in 64 still goes: a call is watched for going silent mid-call (orch_engine uwatch) */
+	return ++flows[slot].n <= FLOW_COPIES || !(flows[slot].n & 63);
 }
 
 /* copy queued sniffed packets into the caller's buffer; 0 when the queue is empty */
