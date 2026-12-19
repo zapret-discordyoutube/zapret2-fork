@@ -28,7 +28,8 @@ enum orch_event_kind {
 	ORCH_EV_LOCK,
 	ORCH_EV_UNLOCK,        /* lock dropped after consecutive fails */
 	ORCH_EV_DPI_CHANGED,   /* many locks failed at once */
-	ORCH_EV_RESET          /* host forgotten by a command */
+	ORCH_EV_RESET,         /* host forgotten by a command */
+	ORCH_EV_FASTER         /* the lock moved to a faster strategy (from: the old lock, n: how much faster, %) */
 };
 
 typedef struct {
@@ -38,6 +39,9 @@ typedef struct {
 	const char *strategy;  /* strategy id or NULL */
 	double ok, fail;       /* host counts of that strategy after the event (decayed) */
 	int n;                 /* LOCK: tests, UNLOCK: fails in a row, DPI_CHANGED: locks dropped */
+	const char *from;      /* FASTER: the old lock; CHOOSE of a probe: the lock it may beat */
+	double ms_old, ms_new;   /* FASTER / probe CHOOSE: first answer time here, ms (0 unknown) */
+	double kbs_old, kbs_new; /* FASTER: download speed here, KB/s (0 unknown) */
 } orch_event;
 
 typedef void (*orch_event_cb)(void *ud, const orch_event *ev);
@@ -104,6 +108,13 @@ enum { ORCH_PROOF_NONE = 0, ORCH_PROOF_BIG = 1, ORCH_PROOF_CUT = 2,
 void orch_report_proof(orch_pool *p, const char *host, int idx, bool success, int proof, double now);
 /* a connection judged on a small answer carried a big one later: the strategy passes the cut here */
 void orch_note_big(orch_pool *p, const char *host, int idx);
+/* how fast a successful connection of strategy idx was here: first answer time (ms, 0 unknown) and download speed
+ * (KB/s over a big answer, 0 unknown). The chooser prefers the fastest of the strategies that work on a site, and a
+ * lock moves to a strategy that proved 20 % faster (ORCH_EV_FASTER). Call it after the success is reported */
+void orch_report_speed(orch_pool *p, const char *host, int idx, double ttfb_ms, double kbs, double now);
+/* the running means of strategy idx here: ms of the first answer, KB/s, sample counts. False when nothing measured */
+bool orch_host_speed(orch_pool *p, const char *host, int idx, double *ms, int *nms, double *kbs, int *nkbs);
+bool orch_load_host_speed(orch_pool *p, const char *host, int idx, double ms, int nms, double kbs, int nkbs);
 
 /* state, for the store and the gui */
 int orch_host_lock(orch_pool *p, const char *host);  /* -1 : not locked */
@@ -125,7 +136,12 @@ orch_config *orch_pool_config(orch_pool *p);
 void orch_load_pool_stat(orch_pool *p, int idx, double ok, double fail, double t);
 
 /* iteration for the store : hosts touched since the last call (dirty) */
-typedef void (*orch_host_visitor)(void *ud, const char *host, int lock, const float *ok, const float *fail, int n, double t, const uint8_t *banned);
+typedef struct {
+	const float *lat, *rate;     /* log2 of ms / KB/s (orch_report_speed) */
+	const uint8_t *nlat, *nrate;
+} orch_speed_view;
+typedef void (*orch_host_visitor)(void *ud, const char *host, int lock, const float *ok, const float *fail, int n, double t,
+	const uint8_t *banned, const orch_speed_view *speed);
 void orch_visit_dirty(orch_pool *p, orch_host_visitor v, void *ud);
 bool orch_pool_take_changed(orch_pool *p);
 
@@ -142,6 +158,8 @@ enum {
 	ORCH_WHY_NEIGHBOUR = 9,   /* not tried here yet, but it works on neighbouring addresses of the same network */
 	ORCH_WHY_NET = 10,        /* not tried here yet, but it works for other sites on servers of the same network */
 	ORCH_WHY_NET_LOCK = 11,   /* the locked one fails on servers of this network: here another one is chosen */
+	ORCH_WHY_PROBE = 12,      /* a probe of a locked site: this one may be faster than the lock (from) */
+	ORCH_WHY_FASTEST = 13,    /* it works here and is the fastest of the strategies that do */
 };
 
 /* A named site reached over IPv6 is learned apart from the same site over IPv4: its key is the name + this tag.

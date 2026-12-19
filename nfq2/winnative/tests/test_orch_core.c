@@ -316,9 +316,10 @@ static void test_dpi_change(void)
 typedef struct { const char *host; int lock; int n; float ok[400], fail[400]; double t; } saved_host;
 static saved_host saved[400];
 static int nsaved;
-static void save_visitor(void *ud, const char *host, int lock, const float *ok, const float *fail, int n, double t, const uint8_t *banned)
+static void save_visitor(void *ud, const char *host, int lock, const float *ok, const float *fail, int n, double t, const uint8_t *banned,
+	const orch_speed_view *speed)
 {
-	(void)ud; (void)banned;
+	(void)ud; (void)banned; (void)speed;
 	saved_host *s = &saved[nsaved++];
 	s->host = strdup(host); s->lock = lock; s->n = n; s->t = t;
 	memcpy(s->ok, ok, n * sizeof(float)); memcpy(s->fail, fail, n * sizeof(float));
@@ -700,6 +701,137 @@ static void test_http_dpi_redirect(void)
 	orch_pool_destroy(p);
 }
 
+/* ---- speed (owner 2026-12-19: not just open, open as fast as possible) ---- */
+static int ev_faster, ev_probe, ev_fastest;
+static char faster_from[64], faster_to[64];
+static void speed_cb(void *ud, const orch_event *ev)
+{
+	(void)ud;
+	if (ev->kind == ORCH_EV_FASTER) { ev_faster++; snprintf(faster_from, 64, "%s", ev->from); snprintf(faster_to, 64, "%s", ev->strategy); }
+	if (ev->kind == ORCH_EV_CHOOSE && ev->n == ORCH_WHY_PROBE) ev_probe++;
+	if (ev->kind == ORCH_EV_CHOOSE && ev->n == ORCH_WHY_FASTEST) ev_fastest++;
+}
+
+static orch_pool *speed_pool(void)
+{
+	orch_pool *p = orch_pool_create("tls", NULL, 11);
+	orch_strategy_add(p, "slow", ORCH_TIER_RECOMMENDED);
+	orch_strategy_add(p, "fast", ORCH_TIER_STOCK);
+	orch_strategy_add(p, "broken", ORCH_TIER_STOCK);
+	orch_pool_config(p)->explore = 0;
+	orch_pool_set_event_cb(p, speed_cb, NULL);
+	ev_faster = ev_probe = ev_fastest = 0;
+	return p;
+}
+
+/* a page of two connections at once: the second may be a probe */
+static void page(orch_pool *p, const char *site, double now, const double *ms, const bool *works)
+{
+	int a = orch_choose(p, site, now), b = orch_choose(p, site, now);
+	int idx[2] = { a, b };
+	for (int k = 0; k < 2; k++)
+	{
+		orch_report(p, site, idx[k], works[idx[k]], now + 0.5);
+		if (works[idx[k]]) orch_report_speed(p, site, idx[k], ms[idx[k]], 0, now + 0.5);
+	}
+}
+
+static void test_lock_moves_to_a_faster_strategy(void)
+{
+	orch_pool *p = speed_pool();
+	const double ms[3] = { 400, 100, 50 };
+	const bool works[3] = { true, true, false };
+	/* "fast" works almost everywhere on this computer: a reliable candidate */
+	for (int s = 0; s < 6; s++) { char n[32]; snprintf(n, sizeof(n), "other%d.com", s); orch_report(p, n, 1, true, 10); }
+	/* the site locks the slow one first (it is tried first by its tier) */
+	double t = 100;
+	for (int i = 0; i < 3; i++, t += 10) { orch_report(p, "site.com", 0, true, t); orch_report_speed(p, "site.com", 0, 400, 0, t); }
+	CHECK(orch_host_lock(p, "site.com") == 0);
+	int pages = 0;
+	for (; pages < 200 && orch_host_lock(p, "site.com") == 0; pages++, t += 20) page(p, "site.com", t, ms, works);
+	CHECK(orch_host_lock(p, "site.com") == 1);
+	CHECK(ev_faster == 1 && !strcmp(faster_from, "slow") && !strcmp(faster_to, "fast"));
+	CHECK(pages <= 60);       /* found within a few dozen pages */
+	CHECK(ev_probe >= 3);     /* three measured successes at least */
+	/* about one connection of ten was a probe, never the first one of a page */
+	CHECK(ev_probe * 10 <= pages * 2 + 10);
+	double m, k; int nm, nk;
+	CHECK(orch_host_speed(p, "site.com", 1, &m, &nm, &k, &nk) && m > 90 && m < 110 && nm >= 3 && nk == 0);
+	orch_pool_destroy(p);
+}
+
+static void test_failed_probes_leave_the_site_alone(void)
+{
+	orch_pool *p = speed_pool();
+	const double ms[3] = { 400, 100, 50 };
+	const bool works[3] = { true, false, false }; /* the candidate does not work on this site */
+	for (int s = 0; s < 6; s++) { char n[32]; snprintf(n, sizeof(n), "other%d.com", s); orch_report(p, n, 1, true, 10); }
+	double t = 100;
+	for (int i = 0; i < 3; i++, t += 10) { orch_report(p, "site.com", 0, true, t); orch_report_speed(p, "site.com", 0, 400, 0, t); }
+	for (int i = 0; i < 100; i++, t += 20) page(p, "site.com", t, ms, works);
+	CHECK(ev_probe == 1);   /* it failed, it is not tried again here; the second candidate is broken everywhere */
+	CHECK(orch_host_lock(p, "site.com") == 0);
+	orch_pool_destroy(p);
+
+	/* two failed candidates: no probes for a day */
+	p = speed_pool();
+	for (int s = 0; s < 6; s++) { char n[32]; snprintf(n, sizeof(n), "other%d.com", s); orch_report(p, n, 1, true, 10); orch_report(p, n, 2, true, 10); }
+	t = 100;
+	for (int i = 0; i < 3; i++, t += 10) { orch_report(p, "site.com", 0, true, t); orch_report_speed(p, "site.com", 0, 400, 0, t); }
+	for (int i = 0; i < 100; i++, t += 20) page(p, "site.com", t, ms, works);
+	CHECK(ev_probe == 2);
+	int before = ev_probe;
+	orch_host_reset(p, "nothing");
+	for (int i = 0; i < 50; i++, t += 20) page(p, "site.com", t, ms, works);
+	CHECK(ev_probe == before);
+	orch_pool_destroy(p);
+}
+
+static void test_chooser_prefers_the_faster_of_working_ones(void)
+{
+	orch_pool *p = speed_pool();
+	/* both work here equally well (not locked: loaded counts), one is four times slower */
+	orch_load_host_stat(p, "site.com", 0, 4, 0, 100);
+	orch_load_host_stat(p, "site.com", 1, 4, 0, 100);
+	orch_load_host_speed(p, "site.com", 0, 400, 5, 0, 0);
+	orch_load_host_speed(p, "site.com", 1, 100, 5, 0, 0);
+	CHECK(orch_choose(p, "site.com", 100) == 1);
+	CHECK(ev_fastest == 1);
+	/* a flaky fast one does not beat a reliable slow one */
+	orch_load_host_stat(p, "flaky.com", 0, 6, 0, 100);
+	orch_load_host_stat(p, "flaky.com", 1, 2, 2, 100);
+	orch_load_host_speed(p, "flaky.com", 0, 400, 5, 0, 0);
+	orch_load_host_speed(p, "flaky.com", 1, 100, 5, 0, 0);
+	CHECK(orch_choose(p, "flaky.com", 100) == 0);
+	/* download speed counts too: the same first answer, eight times the KB/s */
+	orch_load_host_stat(p, "video.com", 0, 4, 0, 100);
+	orch_load_host_stat(p, "video.com", 1, 4, 0, 100);
+	orch_load_host_speed(p, "video.com", 0, 100, 5, 100, 5);
+	orch_load_host_speed(p, "video.com", 1, 100, 5, 800, 5);
+	CHECK(orch_choose(p, "video.com", 100) == 1);
+	orch_pool_destroy(p);
+}
+
+static void test_no_probe_for_pinned_or_address_sites(void)
+{
+	orch_pool *p = speed_pool();
+	const double ms[3] = { 400, 100, 50 };
+	const bool works[3] = { true, true, false };
+	for (int s = 0; s < 6; s++) { char n[32]; snprintf(n, sizeof(n), "other%d.com", s); orch_report(p, n, 1, true, 10); }
+	orch_load_user_lock(p, "pinned.com", 0);
+	orch_load_user_lock(p, "35.217.0.0/24", 0);
+	double t = 100;
+	for (int i = 0; i < 3; i++, t += 10)
+	{
+		orch_report(p, "pinned.com", 0, true, t); orch_report_speed(p, "pinned.com", 0, 400, 0, t);
+		orch_report(p, "35.217.0.0/24", 0, true, t); orch_report_speed(p, "35.217.0.0/24", 0, 400, 0, t);
+	}
+	for (int i = 0; i < 100; i++, t += 20) { page(p, "pinned.com", t, ms, works); page(p, "35.217.0.0/24", t, ms, works); }
+	CHECK(ev_probe == 0 && ev_faster == 0);
+	CHECK(orch_host_lock(p, "pinned.com") == 0 && orch_host_lock(p, "35.217.0.0/24") == 0);
+	orch_pool_destroy(p);
+}
+
 int main(void)
 {
 	test_quic_packets();
@@ -711,6 +843,10 @@ int main(void)
 	test_lock_fails_on_one_network();
 	test_block_kind_learning();
 	test_http_dpi_redirect();
+	test_lock_moves_to_a_faster_strategy();
+	test_failed_probes_leave_the_site_alone();
+	test_chooser_prefers_the_faster_of_working_ones();
+	test_no_probe_for_pinned_or_address_sites();
 	test_engine_mark();
 	test_host_failed();
 	test_browser_refused_answer();

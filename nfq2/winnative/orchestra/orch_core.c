@@ -46,6 +46,17 @@ typedef struct host {
 	bool dirty;
 	double off_until;    /* until then the pool's "off" strategy is used here (QUIC that gets stuck) */
 	uint8_t off_n;       /* off windows in a row (orch_quic_stuck), reset when the protocol works here */
+	/* how fast each strategy is here (owner 2026-12-19: «не просто открывать, а открывать максимально быстро»):
+	 * running means of log2 of the first answer time (ms) and of the download speed (KB/s), with their sample
+	 * counts. Logarithms: 90 vs 180 ms and 1 vs 2 s are the same "twice slower" whatever the site */
+	float *lat, *rate;
+	uint8_t *nlat, *nrate;
+	/* the probe of a locked site (orch_choose_net): a parallel connection now and then tries a strategy that may be
+	 * faster than the lock; two failed probes leave the site alone for a day */
+	int ch_idx;
+	double ch_t, ch_off_until;
+	uint8_t ch_fail;
+	uint16_t ch_tick;
 	UT_hash_handle hh;
 } host_t;
 
@@ -154,7 +165,8 @@ orch_pool *orch_pool_create(const char *key, const orch_config *cfg, uint64_t se
 
 static void host_free(host_t *h)
 {
-	free(h->ok); free(h->fail); free(h->banned); free(h->miss); free(h->late); free(h->big); free(h);
+	free(h->ok); free(h->fail); free(h->banned); free(h->miss); free(h->late); free(h->big);
+	free(h->lat); free(h->rate); free(h->nlat); free(h->nrate); free(h);
 }
 
 void orch_pool_destroy(orch_pool *p)
@@ -267,7 +279,23 @@ static bool host_grow(host_t *h, int n)
 	uint8_t *big = realloc(h->big, n);
 	if (!big) return false;
 	h->big = big;
-	for (int i = h->cap; i < n; i++) { h->ok[i] = h->fail[i] = 0; h->banned[i] = 0; h->miss[i] = 0; h->late[i] = 0; h->big[i] = 0; }
+	float *lat = realloc(h->lat, n * sizeof(float));
+	if (!lat) return false;
+	h->lat = lat;
+	float *rate = realloc(h->rate, n * sizeof(float));
+	if (!rate) return false;
+	h->rate = rate;
+	uint8_t *nlat = realloc(h->nlat, n);
+	if (!nlat) return false;
+	h->nlat = nlat;
+	uint8_t *nrate = realloc(h->nrate, n);
+	if (!nrate) return false;
+	h->nrate = nrate;
+	for (int i = h->cap; i < n; i++)
+	{
+		h->ok[i] = h->fail[i] = 0; h->banned[i] = 0; h->miss[i] = 0; h->late[i] = 0; h->big[i] = 0;
+		h->lat[i] = h->rate[i] = 0; h->nlat[i] = h->nrate[i] = 0;
+	}
 	h->cap = n;
 	return true;
 }
@@ -280,7 +308,7 @@ static host_t *host_get(orch_pool *p, const char *name, bool create)
 	if (h || !create || strlen(name) >= ORCH_HOST_MAX) return h;
 	if (!(h = calloc(1, sizeof(*h)))) return NULL;
 	strcpy(h->name, name);
-	h->lock = h->streak_idx = -1;
+	h->lock = h->streak_idx = h->ch_idx = -1;
 	h->t = -1;
 	if (!host_grow(h, p->n ? p->n : 1)) { host_free(h); return NULL; }
 	for (excl_t *e = p->ex; e; e = e->next)
@@ -364,12 +392,79 @@ static void pool_decay(orch_pool *p, double now)
 	if (now > p->gt) p->gt = now;
 }
 
+static void emit_ev(orch_pool *p, orch_event *ev, const host_t *h, int idx)
+{
+	if (h && idx >= 0 && idx < h->cap) { ev->ok = h->ok[idx]; ev->fail = h->fail[idx]; }
+	p->cb(p->ud, ev);
+}
+
 static void emit(orch_pool *p, enum orch_event_kind kind, const host_t *h, int idx, int n)
 {
 	if (!p->cb) return;
-	orch_event ev = { kind, p->key, h ? h->name : NULL, orch_strategy_id(p, idx), 0, 0, n };
-	if (h && idx >= 0 && idx < h->cap) { ev.ok = h->ok[idx]; ev.fail = h->fail[idx]; }
-	p->cb(p->ud, &ev);
+	orch_event ev = { kind, p->key, h ? h->name : NULL, orch_strategy_id(p, idx), 0, 0, n, NULL, 0, 0, 0, 0 };
+	emit_ev(p, &ev, h, idx);
+}
+
+/* ---- speed ---- */
+#define SPEED_A 0.3f       /* weight of a new sample in the running mean */
+#define SPEED_W 0.2        /* a strategy twice slower than the fastest working one here loses this much */
+#define FASTER_LOG2 0.263  /* log2(1.2): a lock moves to a strategy at least 20 % faster */
+#define CH_EVERY 10        /* one probe per this many connections of a locked site (owner 2026-12-19: 1 of 10) */
+#define CH_OFF_S 86400.0   /* two failed probes: the site is left alone for a day */
+
+static double ms_of(float l) { return exp2(l); }
+
+/* it reliably opens this site: the lock, or clearly more successes than failures and none failed lately */
+static bool works_here(const host_t *h, int i)
+{
+	if (h->banned[i]) return false;
+	return h->lock == i || (h->ok[i] >= 1.5f && !h->miss[i] && h->ok[i] >= 2 * h->fail[i]);
+}
+
+/* the best first answer time and download speed among the strategies that work here (log2), -1/+inf none */
+static void speed_best(const orch_pool *p, const host_t *h, float *bl, float *br)
+{
+	*bl = INFINITY; *br = -INFINITY;
+	for (int i = 0; i < p->n && i < h->cap; i++)
+	{
+		if (!works_here(h, i)) continue;
+		if (h->nlat[i] >= 2 && h->lat[i] < *bl) *bl = h->lat[i];
+		if (h->nrate[i] >= 2 && h->rate[i] > *br) *br = h->rate[i];
+	}
+}
+
+/* how much slower than the best here: 0 the fastest (or unknown), 1 twice slower, at most 1.5 */
+static double slowness(const host_t *h, int i, float bl, float br)
+{
+	double s = 0;
+	if (h->nlat[i] >= 2 && isfinite(bl)) s += fmax(0.0, h->lat[i] - bl);
+	if (h->nrate[i] >= 2 && isfinite(br)) s += fmax(0.0, br - h->rate[i]);
+	return fmin(1.5, s);
+}
+
+/* strategy i is clearly faster here than the lock l: by 20 % on the first answer without a worse download, or
+ * by 20 % on the download without a worse first answer; three measured successes of each at least */
+static int faster_pct(const host_t *h, int i, int l)
+{
+	if (!works_here(h, i) || h->ok[i] < 2.5f || h->nlat[i] < 3 || h->nlat[l] < 3) return 0;
+	bool rates = h->nrate[i] >= 2 && h->nrate[l] >= 2;
+	if (h->lat[i] <= h->lat[l] - FASTER_LOG2 && (!rates || h->rate[i] >= h->rate[l] - FASTER_LOG2))
+		return (int)lround((1.0 - exp2(h->lat[i] - h->lat[l])) * 100);
+	if (rates && h->rate[i] >= h->rate[l] + FASTER_LOG2 && h->lat[i] <= h->lat[l] + FASTER_LOG2)
+		return (int)lround((exp2(h->rate[i] - h->rate[l]) - 1.0) * 100);
+	return 0;
+}
+
+static void speed_add(float *v, uint8_t *n, double x)
+{
+	if (!*n) *v = (float)x;
+	else
+	{
+		/* one odd connection (a cold cache, a busy server) moves the mean at most fourfold */
+		double d = fmax(-2.0, fmin(2.0, x - *v));
+		*v += SPEED_A * (float)d;
+	}
+	if (*n < 255) (*n)++;
 }
 
 /* what the whole network says about strategy i, as a success rate */
@@ -424,7 +519,7 @@ static host_t *net_get(orch_pool *p, const char *net, bool create)
 	if (!h && create && strlen(net) < ORCH_HOST_MAX && (h = calloc(1, sizeof(*h))))
 	{
 		strcpy(h->name, net);
-		h->lock = h->streak_idx = -1;
+		h->lock = h->streak_idx = h->ch_idx = -1;
 		h->t = -1;
 		if (!host_grow(h, p->n ? p->n : 1)) { host_free(h); return NULL; }
 		HASH_ADD_STR(p->nets, name, h);
@@ -439,6 +534,58 @@ void orch_note_net(orch_pool *p, const char *net, int idx, bool success, double 
 	if (!h) return;
 	host_decay(p, h, now);
 	if (success) h->ok[idx] += 1; else h->fail[idx] += 1;
+}
+
+/* A probe of a locked site: now and then a parallel connection (another one of the page is under way, so the page
+ * itself goes by the lock) tries a strategy that may be faster than the lock. Only reliable candidates: proven here
+ * and not known to be slower, or not tried here yet but working on this site over the other IP family, on other sites
+ * of the same server network, on sites blocked the same way, or almost everywhere on this computer. Sites known by
+ * address (voice and game servers) are never probed. -1: this connection goes by the lock */
+static int probe_choose(orch_pool *p, host_t *h, int l, const char *net, double now)
+{
+	if (h->pinned || h->ch_off_until > now || l < 0 || l >= h->cap || h->nlat[l] < 3 || p->n < 2 || strchr(h->name, '/'))
+		return -1;
+	fly_count(h, -1, now);
+	if (!h->nfly) return -1;              /* the first connection of a page always goes by the lock */
+	if (++h->ch_tick % CH_EVERY) return -1;
+	if (h->ch_idx >= 0 && now - h->ch_t < 60) return -1; /* one probe at a time */
+	host_t *sib = host_sibling(p, h), *nh = net_get(p, net, false);
+	int best = -1;
+	double bestv = -1e9;
+	for (int i = 0; i < p->n; i++)
+	{
+		if (i == l || i == p->off || h->banned[i] || h->late[i] || h->miss[i]) continue;
+		double v;
+		if (works_here(h, i) || (h->ok[i] >= 0.5f && h->ok[i] > 2 * h->fail[i])) /* proven here, or worked here before */
+		{
+			bool rates = h->nrate[i] >= 2 && h->nrate[l] >= 2;
+			/* measured here and not faster: nothing to find out */
+			if (h->nlat[i] >= 3 && h->lat[i] > h->lat[l] - 0.1f && !(rates && h->rate[i] > h->rate[l] + 0.1f)) continue;
+			v = 2.0 + (h->nlat[i] ? h->lat[l] - h->lat[i] : 0.5);
+		}
+		else
+		{
+			if (h->ok[i] >= 0.5f || h->fail[i] >= 0.5f) continue;
+			int k = h->block;
+			bool promising = sibling_works(sib, i) || (nh && nh->ok[i] >= 0.9f && nh->ok[i] > nh->fail[i]) ||
+				(k > 0 && k < ORCH_BLOCK_N && p->s[i].kok[k] >= 2 && p->s[i].kok[k] > 2 * p->s[i].kfail[k]) ||
+				(p->gok[i] >= 5 && p->gok[i] >= 4 * p->gfail[i]);
+			if (!promising) continue;
+			v = pool_mean(p, i);
+		}
+		if (v > bestv) { bestv = v; best = i; }
+	}
+	if (best < 0) return -1;
+	h->ch_idx = best;
+	h->ch_t = now;
+	fly_add(h, best, now);
+	if (p->cb)
+	{
+		orch_event ev = { ORCH_EV_CHOOSE, p->key, h->name, orch_strategy_id(p, best), 0, 0, ORCH_WHY_PROBE,
+			orch_strategy_id(p, l), ms_of(h->lat[l]), h->nlat[best] ? ms_of(h->lat[best]) : 0, 0, 0 };
+		emit_ev(p, &ev, h, best);
+	}
+	return best;
 }
 
 int orch_choose(orch_pool *p, const char *name, double now)
@@ -468,7 +615,13 @@ int orch_choose_net(orch_pool *p, const char *name, const char *net, double now)
 		int l = h->lock;
 		host_t *ln = !h->pinned && !strchr(name, '/') ? net_get(p, net, false) : NULL;
 		if (ln) host_decay(p, ln, now);
-		if (!(ln && ln->fail[l] >= 0.9f && ln->ok[l] < 0.5f && h->ok[l] >= 2.5f)) return l;
+		if (!(ln && ln->fail[l] >= 0.9f && ln->ok[l] < 0.5f && h->ok[l] >= 2.5f))
+		{
+			int probe = probe_choose(p, h, l, net, now);
+			if (probe >= 0) return probe;
+			fly_add(h, l, now); /* the next connection of the page sees this one under way */
+			return l;
+		}
 		avoid = l;
 	}
 	host_decay(p, h, now);
@@ -492,6 +645,8 @@ int orch_choose_net(orch_pool *p, const char *name, const char *net, double now)
 	host_t *nh = !strchr(name, '/') ? net_get(p, net, false) : NULL;
 	if (nh) host_decay(p, nh, now);
 	fly_count(h, -1, now); /* drop the expired ones */
+	float bl, br;
+	speed_best(p, h, &bl, &br);
 	double w = p->cfg.prior_weight, best = -1;
 	int besti = -1;
 	for (int i = 0; i < p->n; i++)
@@ -528,6 +683,9 @@ int orch_choose_net(orch_pool *p, const char *name, const char *net, double now)
 		else if (fresh && nh && nh->fail[i] >= 1.8f && nh->ok[i] < 0.5f) v -= 0.6; /* (counts decay: 0.9, 1.8) */
 		if ((h->fail[i] > 0.5f && h->ok[i] < 0.5f) || h->miss[i] >= 2) v -= 1.0;
 		else if (h->late[i] && h->ok[i] < 0.5f) v -= 0.9;
+		/* of the strategies that work here the faster goes first: twice slower loses SPEED_W, which reorders
+		 * strategies that work about as reliably and never puts a flaky fast one before a reliable one */
+		if (works_here(h, i)) v -= SPEED_W * slowness(h, i, bl, br);
 		if (v > best_nofly || besti_nofly < 0) { best_nofly = v; besti_nofly = i; }
 		/* already being tried by a parallel connection : the next one tries the next candidate */
 		if (!known) { int f = 0; for (int k = 0; k < h->nfly; k++) f += h->fly[k].idx == i; v -= 0.5 * f; }
@@ -539,7 +697,14 @@ int orch_choose_net(orch_pool *p, const char *name, const char *net, double now)
 	if (besti < 0) why = 0;
 	else if (explore) why = ORCH_WHY_EXPLORE;
 	else if (besti != besti_nofly) why = ORCH_WHY_SPREAD;
-	else if (h->ok[besti] >= 0.5f && h->miss[besti] < 2) why = ORCH_WHY_WORKED_HERE;
+	else if (h->ok[besti] >= 0.5f && h->miss[besti] < 2)
+	{
+		why = ORCH_WHY_WORKED_HERE;
+		/* the fastest of several that work here */
+		if (works_here(h, besti) && slowness(h, besti, bl, br) < 0.05)
+			for (int i = 0; i < p->n; i++)
+				if (i != besti && works_here(h, i) && slowness(h, i, bl, br) >= 0.15) { why = ORCH_WHY_FASTEST; break; }
+	}
 	else if (h->ok[besti] < 0.5f && h->fail[besti] < 0.5f && !h->miss[besti] && sibling_works(sib, besti)) why = ORCH_WHY_SIBLING;
 	else if (h->ok[besti] < 0.5f && h->fail[besti] < 0.5f && !h->miss[besti] && has_nb && nb[besti] > 0) why = ORCH_WHY_NEIGHBOUR;
 	else if (h->ok[besti] < 0.5f && h->fail[besti] < 0.5f && !h->miss[besti] && nh && nh->ok[besti] >= 0.9f && nh->ok[besti] > nh->fail[besti]) why = ORCH_WHY_NET;
@@ -608,6 +773,11 @@ void orch_report_proof(orch_pool *p, const char *name, int idx, bool success, in
 	h->dirty = true;
 	p->changed = true;
 	fly_done(h, idx);
+	/* the outcome of a probe of a locked site (probe_choose): two failures leave the site alone for a day */
+	bool probe = h->ch_idx == idx && h->lock >= 0 && h->lock != idx;
+	if (h->ch_idx == idx) h->ch_idx = -1;
+	if (probe && success) h->ch_fail = 0;
+	else if (probe && ++h->ch_fail >= 2) { h->ch_off_until = now + CH_OFF_S; h->ch_fail = 0; }
 	if (success)
 	{
 		h->ok[idx] += 1; p->gok[idx] += 1;
@@ -834,7 +1004,8 @@ void orch_visit_dirty(orch_pool *p, orch_host_visitor v, void *ud)
 	{
 		if (!h->dirty) continue;
 		h->dirty = false;
-		v(ud, h->name, h->lock, h->ok, h->fail, h->cap < p->n ? h->cap : p->n, h->t, h->banned);
+		orch_speed_view sv = { h->lat, h->rate, h->nlat, h->nrate };
+		v(ud, h->name, h->lock, h->ok, h->fail, h->cap < p->n ? h->cap : p->n, h->t, h->banned, &sv);
 	}
 }
 
@@ -965,4 +1136,48 @@ bool orch_http_dpi_redirect(const uint8_t *data, size_t len, const char *host, c
 		loc[n] = 0;
 	}
 	return stub;
+}
+
+void orch_report_speed(orch_pool *p, const char *name, int idx, double ttfb_ms, double kbs, double now)
+{
+	(void)now;
+	if (!p || idx < 0 || idx >= p->n || idx == p->off || (ttfb_ms <= 0 && kbs <= 0)) return;
+	host_t *h = host_get(p, name, false);
+	if (!h || !host_grow(h, p->n)) return;
+	if (ttfb_ms > 0) speed_add(&h->lat[idx], &h->nlat[idx], log2(fmax(1.0, ttfb_ms)));
+	if (kbs > 0) speed_add(&h->rate[idx], &h->nrate[idx], log2(fmax(1.0, kbs)));
+	h->dirty = true;
+	p->changed = true;
+	/* proven faster than the lock: the lock moves to it (a lock the user set stays) */
+	int l = h->lock;
+	if (l < 0 || l == idx || h->pinned || l >= h->cap) return;
+	int pct = faster_pct(h, idx, l);
+	if (pct <= 0) return;
+	h->lock = idx; h->lock_fails = 0; h->lock_hist = 0; h->lock_n = 0;
+	h->streak_idx = idx; h->streak = 0;
+	if (p->cb)
+	{
+		orch_event ev = { ORCH_EV_FASTER, p->key, h->name, orch_strategy_id(p, idx), 0, 0, pct, orch_strategy_id(p, l),
+			ms_of(h->lat[l]), ms_of(h->lat[idx]), h->nrate[l] ? ms_of(h->rate[l]) : 0, h->nrate[idx] ? ms_of(h->rate[idx]) : 0 };
+		emit_ev(p, &ev, h, idx);
+	}
+}
+
+bool orch_host_speed(orch_pool *p, const char *name, int idx, double *ms, int *nms, double *kbs, int *nkbs)
+{
+	host_t *h = p ? host_get(p, name, false) : NULL;
+	if (!h || idx < 0 || idx >= h->cap || (!h->nlat[idx] && !h->nrate[idx])) return false;
+	*ms = h->nlat[idx] ? ms_of(h->lat[idx]) : 0; *nms = h->nlat[idx];
+	*kbs = h->nrate[idx] ? ms_of(h->rate[idx]) : 0; *nkbs = h->nrate[idx];
+	return true;
+}
+
+bool orch_load_host_speed(orch_pool *p, const char *name, int idx, double ms, int nms, double kbs, int nkbs)
+{
+	if (!p || idx < 0 || idx >= p->n) return false;
+	host_t *h = host_get(p, name, true);
+	if (!h || !host_grow(h, p->n)) return false;
+	if (ms > 0 && nms > 0) { h->lat[idx] = (float)log2(ms); h->nlat[idx] = (uint8_t)(nms > 255 ? 255 : nms); }
+	if (kbs > 0 && nkbs > 0) { h->rate[idx] = (float)log2(kbs); h->nrate[idx] = (uint8_t)(nkbs > 255 ? 255 : nkbs); }
+	return true;
 }

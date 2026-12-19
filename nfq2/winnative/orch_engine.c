@@ -57,6 +57,8 @@ void __real_lua_shutdown(void);
 /* a policer often lets the first ~16 KB go at full speed and caps the rest: from 16 KB to 64 KB (48 KB)
  * slower than THROTTLE_TAIL_MS (= under 24 KB/s) is throttling too */
 #define THROTTLE_HEAD 16384
+/* a download speed is measured only over this much of an answer: a small one says more about the server than the path */
+#define SPEED_BYTES (48 * 1024)
 #define THROTTLE_TAIL_MS 2000
 #define QUIC_HANDSHAKE_MS 3000 /* a QUIC answer with no short header packet after this : the handshake is stuck */
 /* a UDP flow (STUN, Discord voice, other) is judged "no answer" only after this long: a browser sends its STUN
@@ -95,6 +97,7 @@ typedef struct oconn_s {
 	bool out_end_set;
 	int out_data, in_data, retrans;
 	uint64_t in_bytes;
+	uint64_t in_new;             /* server bytes without its retransmissions: the download speed counts only these */
 	time_t seen;
 	time_t first_out, last_in;   /* first data sent, last data received */
 	/* details for the log : where, how fast, how it ended (owner 2026-12-17: logs that show how a site is blocked) */
@@ -326,7 +329,7 @@ static void json_str(char *dst, size_t size, const char *s)
 
 static void on_event(void *ud, const orch_event *ev)
 {
-	static const char *names[] = { "choose", "success", "fail", "lock", "unlock", "dpi_changed", "reset" };
+	static const char *names[] = { "choose", "success", "fail", "lock", "unlock", "dpi_changed", "reset", "faster" };
 	char host[ORCH_HOST_MAX * 2], strat[ORCH_ID_MAX * 2], line[1000];
 	(void)ud;
 	if (quiet_now) return;
@@ -334,6 +337,14 @@ static void on_event(void *ud, const orch_event *ev)
 	json_str(strat, sizeof(strat), ev->strategy ? ev->strategy : "");
 	int len = snprintf(line, sizeof(line), "{\"t\":%.0f,\"ev\":\"%s\",\"pool\":\"%s\",\"host\":\"%s\",\"strategy\":\"%s\",\"ok\":%.2f,\"fail\":%.2f,\"n\":%d",
 		now_wall(), names[ev->kind], ev->pool, host, strat, ev->ok, ev->fail, ev->n);
+	/* the lock moved to a faster strategy, or a probe tries one: which one it beats and how fast both are here */
+	if (ev->from && len > 0 && (size_t)len < sizeof(line))
+	{
+		char f[ORCH_ID_MAX * 2];
+		json_str(f, sizeof(f), ev->from);
+		len += snprintf(line + len, sizeof(line) - len, ",\"from\":\"%s\",\"ms_old\":%.0f,\"ms_new\":%.0f,\"kbs_old\":%.0f,\"kbs_new\":%.0f",
+			f, ev->ms_old, ev->ms_new, ev->kbs_old, ev->kbs_new);
+	}
 	if (report_why && (ev->kind == ORCH_EV_SUCCESS || ev->kind == ORCH_EV_FAIL) && len > 0 && (size_t)len < sizeof(line))
 		len += snprintf(line + len, sizeof(line) - len, ",\"why\":\"%s\",\"in\":%llu", report_why, (unsigned long long)report_in);
 	if (report_loc[0] && ev->kind == ORCH_EV_FAIL && len > 0 && (size_t)len < sizeof(line))
@@ -393,6 +404,7 @@ static void on_event(void *ud, const orch_event *ev)
 		case ORCH_EV_LOCK: counters.locks++; break;
 		case ORCH_EV_UNLOCK: counters.unlocks++; break;
 		case ORCH_EV_DPI_CHANGED: counters.dpi_changes++; break;
+		case ORCH_EV_FASTER: counters.locks++; break; /* a lock moved: counted as a lock */
 		case ORCH_EV_RESET:
 			for (int i = 0; i < npools; i++)
 				if (!strcmp(orch_pool_key(pools[i]), ev->pool)) orch_store_forget(pools[i], ev->host);
@@ -710,6 +722,15 @@ static void conn_finish(oconn *c, bool success, const char *why)
 		orch_note_block(c->op->pool, c->host, kind, now_wall());
 	}
 	orch_report_proof(c->op->pool, c->host, c->strat, success, proof, now_wall());
+	/* how fast it was (owner 2026-12-19: open as fast as possible): the first answer time, and the download speed
+	 * over a big answer; the core prefers the fastest strategy that works here and moves a lock to a faster one */
+	if (success && (!c->udp || c->quic))
+	{
+		double ttfb = c->t_in_ms && c->t_out_ms && c->t_in_ms >= c->t_out_ms ? (double)(c->t_in_ms - c->t_out_ms) : 0;
+		uint64_t span = c->t_last_in_ms > c->t_in_ms ? c->t_last_in_ms - c->t_in_ms : 0;
+		double kbs = c->in_new >= SPEED_BYTES && span >= 300 ? (double)c->in_new * 1000.0 / 1024.0 / (double)span : 0;
+		orch_report_speed(c->op->pool, c->host, c->strat, ttfb, kbs, now_wall());
+	}
 	if (c->net[0]) orch_note_net(c->op->pool, c->net, c->strat, success, now_wall());
 	if (!success && !c->in_data) addr_blocked_check(c);
 	/* a small answer passes under the volume cut whatever the strategy, and the browser goes on using the
@@ -1215,6 +1236,7 @@ static void orch_packet(oprofile *op, const t_lua_desync_context *ctx)
 				if (!c->t_16k_ms && c->in_bytes >= THROTTLE_HEAD) c->t_16k_ms = ms;
 				/* a retransmission of the server is no answer to a request */
 				uint32_t fresh = in_fresh(c, ntohl(dis->tcp->th_seq), (uint32_t)dis->len_payload);
+				c->in_new += fresh;
 				if (fresh)
 				{
 					c->t_wait_ms = 0;

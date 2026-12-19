@@ -1,6 +1,7 @@
 /* SQLite store of the native orchestrator. See orch_store.h */
 #include "orch_store.h"
 #include "sqlite3.h"
+#include <math.h>
 #include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -11,6 +12,8 @@ typedef struct {
 	int lock, n;
 	float *ok, *fail;
 	uint8_t *banned;
+	float *lat, *rate;          /* speed here, log2 of ms / KB/s, with sample counts (orch_report_speed) */
+	uint8_t *nlat, *nrate;
 	double t;
 } hrec;
 
@@ -49,11 +52,19 @@ static const char *schema =
 	"CREATE TABLE IF NOT EXISTS run(id INTEGER PRIMARY KEY, started REAL, ended REAL, chooses INTEGER, successes INTEGER,"
 	" fails INTEGER, locks INTEGER, unlocks INTEGER, dpi_changes INTEGER);"
 	"INSERT OR IGNORE INTO meta VALUES('schema_version', '1');";
+/* speed of a strategy on a site (2026-12-19): added to existing databases, an error means the columns are there */
+static const char *speed_columns[] = {
+	"ALTER TABLE host_stat ADD COLUMN ms REAL", "ALTER TABLE host_stat ADD COLUMN nms INTEGER",
+	"ALTER TABLE host_stat ADD COLUMN kbs REAL", "ALTER TABLE host_stat ADD COLUMN nkbs INTEGER" };
 
 static void batch_free(batch *b)
 {
 	if (!b) return;
-	for (int i = 0; i < b->nhosts; i++) { free(b->hosts[i].ok); free(b->hosts[i].fail); free(b->hosts[i].banned); }
+	for (int i = 0; i < b->nhosts; i++)
+	{
+		hrec *r = &b->hosts[i];
+		free(r->ok); free(r->fail); free(r->banned); free(r->lat); free(r->rate); free(r->nlat); free(r->nrate);
+	}
 	free(b->hosts); free(b->ids); free(b->gok); free(b->gfail); free(b);
 }
 
@@ -92,7 +103,8 @@ static void write_batch(batch *b)
 		return;
 	}
 	sqlite3_prepare_v2(db, "INSERT OR REPLACE INTO strategy_stat VALUES(?1, ?2, ?3, ?4, ?5)", -1, &ss, NULL);
-	sqlite3_prepare_v2(db, "INSERT OR REPLACE INTO host_stat VALUES(?1, ?2, ?3, ?4, ?5, ?6)", -1, &hs, NULL);
+	sqlite3_prepare_v2(db, "INSERT OR REPLACE INTO host_stat(pool, host, id, ok, fail, t, ms, nms, kbs, nkbs) "
+		"VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)", -1, &hs, NULL);
 	/* a host's rows : cleared once, then only the strategies tried there are written
 	 * (before : one statement for every strategy of the pool, ~50, per changed host) */
 	sqlite3_prepare_v2(db, "DELETE FROM host_stat WHERE pool=?1 AND host=?2", -1, &hd, NULL);
@@ -120,7 +132,7 @@ static void write_batch(batch *b)
 		}
 		for (int i = 0; i < r->n && i < b->nstrat; i++)
 		{
-			if (hs && (r->ok[i] >= 1e-3 || r->fail[i] >= 1e-3))
+			if (hs && (r->ok[i] >= 1e-3 || r->fail[i] >= 1e-3 || r->nlat[i] || r->nrate[i]))
 			{
 				sqlite3_bind_text(hs, 1, b->pool, -1, SQLITE_STATIC);
 				sqlite3_bind_text(hs, 2, r->host, -1, SQLITE_STATIC);
@@ -128,6 +140,10 @@ static void write_batch(batch *b)
 				sqlite3_bind_double(hs, 4, r->ok[i]);
 				sqlite3_bind_double(hs, 5, r->fail[i]);
 				sqlite3_bind_double(hs, 6, r->t);
+				if (r->nlat[i]) { sqlite3_bind_double(hs, 7, exp2(r->lat[i])); sqlite3_bind_int(hs, 8, r->nlat[i]); }
+				else { sqlite3_bind_null(hs, 7); sqlite3_bind_null(hs, 8); }
+				if (r->nrate[i]) { sqlite3_bind_double(hs, 9, exp2(r->rate[i])); sqlite3_bind_int(hs, 10, r->nrate[i]); }
+				else { sqlite3_bind_null(hs, 9); sqlite3_bind_null(hs, 10); }
 				sqlite3_step(hs); sqlite3_reset(hs);
 			}
 			if (r->banned[i] && bs)
@@ -203,6 +219,8 @@ bool orch_store_open(const char *path, double now)
 	}
 	sqlite3_busy_timeout(db, 5000);
 	if (!exec_sql(schema)) { sqlite3_close(db); db = NULL; return false; }
+	for (size_t i = 0; i < sizeof(speed_columns) / sizeof(speed_columns[0]); i++)
+		sqlite3_exec(db, speed_columns[i], NULL, NULL, NULL); /* already there: an error, nothing to do */
 	sqlite3_stmt *st;
 	if (sqlite3_prepare_v2(db, "INSERT INTO run(started) VALUES(?1)", -1, &st, NULL) == SQLITE_OK)
 	{
@@ -244,12 +262,18 @@ bool orch_store_load(orch_pool *p)
 				sqlite3_column_double(st, 1), sqlite3_column_double(st, 2), sqlite3_column_double(st, 3));
 		sqlite3_finalize(st);
 	}
-	if (sqlite3_prepare_v2(db, "SELECT host, id, ok, fail, t FROM host_stat WHERE pool=?1", -1, &st, NULL) == SQLITE_OK)
+	if (sqlite3_prepare_v2(db, "SELECT host, id, ok, fail, t, ms, nms, kbs, nkbs FROM host_stat WHERE pool=?1", -1, &st, NULL) == SQLITE_OK)
 	{
 		sqlite3_bind_text(st, 1, key, -1, SQLITE_STATIC);
 		while (sqlite3_step(st) == SQLITE_ROW)
-			orch_load_host_stat(p, (const char*)sqlite3_column_text(st, 0), orch_strategy_find(p, (const char*)sqlite3_column_text(st, 1)),
-				sqlite3_column_double(st, 2), sqlite3_column_double(st, 3), sqlite3_column_double(st, 4));
+		{
+			const char *host = (const char*)sqlite3_column_text(st, 0);
+			int idx = orch_strategy_find(p, (const char*)sqlite3_column_text(st, 1));
+			orch_load_host_stat(p, host, idx, sqlite3_column_double(st, 2), sqlite3_column_double(st, 3), sqlite3_column_double(st, 4));
+			if (sqlite3_column_type(st, 6) != SQLITE_NULL || sqlite3_column_type(st, 8) != SQLITE_NULL)
+				orch_load_host_speed(p, host, idx, sqlite3_column_double(st, 5), sqlite3_column_int(st, 6),
+					sqlite3_column_double(st, 7), sqlite3_column_int(st, 8));
+		}
 		sqlite3_finalize(st);
 	}
 	if (sqlite3_prepare_v2(db, "SELECT host, id FROM user_block WHERE pool=?1", -1, &st, NULL) == SQLITE_OK)
@@ -281,7 +305,8 @@ bool orch_store_load(orch_pool *p)
 }
 
 typedef struct { batch *b; bool fail; } snapctx;
-static void snap_host(void *ud, const char *host, int lock, const float *ok, const float *fail, int n, double t, const uint8_t *banned)
+static void snap_host(void *ud, const char *host, int lock, const float *ok, const float *fail, int n, double t, const uint8_t *banned,
+	const orch_speed_view *sv)
 {
 	snapctx *c = ud;
 	batch *b = c->b;
@@ -297,9 +322,21 @@ static void snap_host(void *ud, const char *host, int lock, const float *ok, con
 	memset(r, 0, sizeof(*r));
 	snprintf(r->host, sizeof(r->host), "%s", host);
 	r->lock = lock; r->n = n; r->t = t;
-	r->ok = malloc(n * sizeof(float)); r->fail = malloc(n * sizeof(float)); r->banned = malloc(n ? n : 1);
-	if (!r->ok || !r->fail || !r->banned) { free(r->ok); free(r->fail); free(r->banned); c->fail = true; return; }
+	size_t m = n ? (size_t)n : 1;
+	r->ok = malloc(m * sizeof(float)); r->fail = malloc(m * sizeof(float)); r->banned = malloc(m);
+	r->lat = calloc(m, sizeof(float)); r->rate = calloc(m, sizeof(float)); r->nlat = calloc(m, 1); r->nrate = calloc(m, 1);
+	if (!r->ok || !r->fail || !r->banned || !r->lat || !r->rate || !r->nlat || !r->nrate)
+	{
+		free(r->ok); free(r->fail); free(r->banned); free(r->lat); free(r->rate); free(r->nlat); free(r->nrate);
+		c->fail = true;
+		return;
+	}
 	memcpy(r->ok, ok, n * sizeof(float)); memcpy(r->fail, fail, n * sizeof(float)); memcpy(r->banned, banned, n);
+	if (sv)
+	{
+		memcpy(r->lat, sv->lat, n * sizeof(float)); memcpy(r->rate, sv->rate, n * sizeof(float));
+		memcpy(r->nlat, sv->nlat, n); memcpy(r->nrate, sv->nrate, n);
+	}
 	b->nhosts++;
 }
 

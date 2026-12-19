@@ -39,7 +39,7 @@ int main(void)
 	orch_pool *p = mk();
 	CHECK(orch_store_load(p));
 	int s = orch_strategy_find(p, "split2");
-	for (int i = 0; i < 3; i++) orch_report(p, "rutracker.org", s, true, 1000 + i);
+	for (int i = 0; i < 3; i++) { orch_report(p, "rutracker.org", s, true, 1000 + i); orch_report_speed(p, "rutracker.org", s, 160, i ? 900 : 0, 1000 + i); }
 	orch_report(p, "ntc.party", orch_strategy_find(p, "fake2"), false, 1005);
 	orch_host_ban(p, "youtube.com", orch_strategy_find(p, "pass"));
 	CHECK(orch_host_lock(p, "rutracker.org") == s);
@@ -74,6 +74,12 @@ int main(void)
 	CHECK(orch_store_load(p));
 	CHECK(orch_host_lock(p, "ntc.party") == orch_strategy_find(p, "fake2") && orch_host_pinned(p, "ntc.party"));
 	CHECK(orch_host_lock(p, "rutracker.org") == s);
+	/* the speed learned in run 1 is back (ms of the first answer, KB/s, sample counts) */
+	{
+		double ms = 0, kbs = 0; int nms = 0, nkbs = 0;
+		CHECK(orch_host_speed(p, "rutracker.org", s, &ms, &nms, &kbs, &nkbs));
+		CHECK(ms > 159 && ms < 161 && nms == 3 && kbs > 899 && kbs < 901 && nkbs == 2);
+	}
 	CHECK(orch_choose(p, "rutracker.org", 2001) == s);
 	/* the machine level remembers split2 : a new site starts from it although it is experimental */
 	CHECK(orch_choose(p, "new-site.org", 2002) == s);
