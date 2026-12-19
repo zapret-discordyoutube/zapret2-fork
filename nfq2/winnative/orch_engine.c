@@ -88,6 +88,12 @@ typedef struct {
 	 * connection long and the server is quiet while nothing goes through it: judged like a page, every quiet spell
 	 * was a "volume cut" (175 in half an hour), the lock never held and the strategies churned without end */
 	bool start_only;
+	/* by strategy index: the strategy puts data into the SYN (syndata). A server or a filter that drops such a SYN
+	 * leaves the connection unanswered at the very first packet, the same picture as a closed address: toldot.com and
+	 * ru.wikipedia.org on the owner's PC 2026-12-19 were "closed" right after syndata strategies, moved to other
+	 * addresses for a day, while their addresses answered a plain connection at once */
+	uint8_t *syn_touch;
+	int nsyn_touch;
 } oprofile;
 
 typedef struct oconn_s {
@@ -624,6 +630,18 @@ static oprofile *profile_get(const struct desync_profile *dp)
 			op->strat_of[n] = idx;
 		}
 	}
+	if (orch && op->pool)
+	{
+		op->nsyn_touch = orch_strategy_count(op->pool);
+		op->syn_touch = calloc(op->nsyn_touch > 0 ? op->nsyn_touch : 1, 1);
+		unsigned k = 0;
+		LIST_FOREACH(f, &dp->lua_desync, next)
+		{
+			k++;
+			int idx = op->strat_of[k];
+			if (op->syn_touch && idx >= 0 && idx < op->nsyn_touch && !strcmp(f->func, "syndata")) op->syn_touch[idx] = 1;
+		}
+	}
 	/* a QUIC pool with a strategy that is only "drop": the way to turn QUIC off for a site whose handshake
 	 * gets stuck (rutracker.org/meduza.io 2026-12-17: the browser waited ~10 s each time) */
 	if (orch && op->pool && !strcmp(orch_pool_key(op->pool), "quic"))
@@ -1114,7 +1132,27 @@ static void watch_packet(oconn *c, const struct dissect *dis, bool in)
  * a SYN only when no SYN-ACK came. Written to the log once per address and half a minute, with no learning
  * (owner 2026-12-18: gql.twitch.tv sat on three dead relays and the log said nothing) */
 #define SYN_SLOTS 256
-static struct syn_slot { char key[72]; char ip[48]; uint16_t port; char pool[32]; uint64_t t0, tl; int n; bool ok, sent; } syns[SYN_SLOTS];
+static void syn_key(char *dst, size_t size, const struct dissect *dis, bool in, char *ip, size_t ipsize, uint16_t *port);
+static struct syn_slot { char key[72]; char ip[48]; uint16_t port; char pool[32]; uint64_t t0, tl; int n; bool ok, sent;
+	/* the connection got a strategy that puts data into the SYN: no answer is its failure, not a closed address */
+	orch_pool *syn_pool; int syn_strat; char syn_host[ORCH_HOST_MAX]; char syn_app[48]; } syns[SYN_SLOTS];
+
+/* the strategy chosen for this SYN puts data into it: mark its record */
+static void syn_mark(const struct dissect *dis, const oconn *c)
+{
+	char key[72];
+	if (!dis->tcp || !(dis->ip || dis->ip6)) return;
+	syn_key(key, sizeof(key), dis, false, NULL, 0, NULL);
+	for (int i = 0; i < SYN_SLOTS; i++)
+		if (syns[i].t0 && !strcmp(syns[i].key, key))
+		{
+			syns[i].syn_pool = c->op->pool;
+			syns[i].syn_strat = c->strat;
+			snprintf(syns[i].syn_host, sizeof(syns[i].syn_host), "%s", c->host);
+			snprintf(syns[i].syn_app, sizeof(syns[i].syn_app), "%s", c->app);
+			return;
+		}
+}
 
 static void syn_key(char *dst, size_t size, const struct dissect *dis, bool in, char *ip, size_t ipsize, uint16_t *port)
 {
@@ -1173,6 +1211,24 @@ static void syn_scan(void)
 		struct syn_slot *s = &syns[i];
 		if (!s->t0 || s->ok || s->sent || s->n < 2 || ms - s->t0 < UNREACH_MS) continue;
 		s->sent = true;
+		if (s->syn_pool && s->syn_strat >= 0)
+		{
+			/* the SYN carried the strategy's data and got nothing: the strategy broke the connection here. Its
+			 * failure, with the proof that sends it behind the others; the address says nothing (the GUI's own watch
+			 * learns it from this line and does not look for another address either) */
+			report_why = "syn_broken";
+			report_in = 0;
+			orch_report_proof(s->syn_pool, s->syn_host, s->syn_strat, false, ORCH_PROOF_BROKEN, now_wall());
+			report_why = NULL;
+			char host[ORCH_HOST_MAX * 2], app[100], line[400];
+			json_str(host, sizeof(host), s->syn_host);
+			json_str(app, sizeof(app), s->syn_app);
+			snprintf(line, sizeof(line), "{\"t\":%.0f,\"ev\":\"syn_broken\",\"pool\":\"%s\",\"host\":\"%s\",\"strategy\":\"%s\",\"ok\":0,\"fail\":0,\"n\":%d,\"ip\":\"%s\",\"port\":%u,\"app\":\"%s\"}",
+				now_wall(), s->pool, host, orch_strategy_id(s->syn_pool, s->syn_strat), s->n, s->ip, (unsigned)s->port, app);
+			DLOG("orchestra: %s\n", line);
+			orch_events_put(line);
+			continue;
+		}
 		bool dup = false;
 		/* one line per address in 10 minutes, as the GUI's own watch (unanswered_watch.REPEAT_AFTER): every 30 s
 		 * repeated the same two dead addresses 9 times in 20 minutes on the owner's PC 2026-12-19 */
@@ -1484,6 +1540,7 @@ static void orch_packet(oprofile *op, const t_lua_desync_context *ctx)
 			report_app = NULL;
 			/* QUIC is off for this site: its packets are dropped, there is nothing to judge */
 			if (c->strat >= 0 && c->strat == orch_pool_off(op->pool)) c->done = true;
+			else if (syn_only && c->strat >= 0 && op->syn_touch && c->strat < op->nsyn_touch && op->syn_touch[c->strat]) syn_mark(dis, c);
 		}
 	}
 	if (c->done && c->watch && c->strat >= 0) { watch_packet(c, dis, in); purge(time(NULL)); return; }
