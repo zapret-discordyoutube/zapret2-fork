@@ -71,12 +71,6 @@ void __real_lua_shutdown(void);
  * 2026-12-18: 6 strategies in 4 s on 35.217.3.191:50005, all "no answer", among them the one that passed
  * the voice server's own discovery packet from the first packet). The next call gets the next strategy */
 #define UDP_ROTATE_MAX 0
-/* a call whose server goes silent this long while the program keeps sending: cut mid-call (Discord shows 5000 ms).
- * Well above the ~5 s between the voice server's answers to the program's pings when nobody speaks: 4 s caught a
- * working call whose one ping came 0.5 s late (owner 2026-12-19 23:45, Discord graph showed a 500 ms blip) */
-#define UDP_STALL_MS 12000
-/* ... and that many packets went out unanswered in that time: a voice stream sends 50 a second */
-#define UDP_STALL_PKTS 20
 #define MAX_PROFILES 64
 #define MAX_POOLS 16
 
@@ -158,9 +152,6 @@ typedef struct oconn_s {
 	char app[48];
 	bool quiet;                  /* a connection of the program itself (its own checks): bypassed, never learned */
 	bool late_check;             /* failed for no answer: a late answer of the server takes the failure back */
-	bool uwatch;                 /* a UDP flow that got its answer (a call): watched until the server goes quiet mid-call */
-	uint32_t u_unans;            /* packets the program sent since the server last spoke (uwatch) */
-	uint64_t t_unans_ms;         /* when the first of them went out */
 	UT_hash_handle hh;
 } oconn;
 
@@ -801,6 +792,13 @@ static void conn_drop(oconn *c)
 	c->done = true;
 }
 
+/* no bypass to a Russian service's network (the home ipset): the provider's filter does not touch these */
+static bool home_pass(const oconn *c)
+{
+	return (nhome4 || nhome6) && c->ip[0] && ip_home(c->ip) && c->op && c->op->pool &&
+		c->strat == orch_strategy_find(c->op->pool, "pass");
+}
+
 static bool in_cut_zone(const oconn *c);
 
 /* the browser closes a connection whose hello got nothing back once another connection to the same server has
@@ -862,6 +860,15 @@ static bool addr_down(const oconn *c);
 static void conn_finish(oconn *c, bool success, const char *why)
 {
 	if (c->done || c->strat < 0 || !c->op || !c->op->pool) return;
+	/* a frozen, cut or slow answer on a Russian service with no bypass is the service's own way, not the filter's:
+	 * queuev4.vk.ru is VK's long polling, it holds the request open on purpose (xray and Brave on another user's PC
+	 * 2026-12-20: 8 "frozen" failures of pass in 30 s, vk.ru lost "no bypass" and went to strategies). No strategy
+	 * would change it: no verdict. Silence and resets before any answer still count */
+	if (!success && home_pass(c) && (!strcmp(why, "stalled") || !strcmp(why, "cut") || !strcmp(why, "throttled")))
+	{
+		conn_drop(c);
+		return;
+	}
 	c->done = true;
 	if (c->quiet) return;
 	/* no answer at all from an address that is down now: logged, not counted against the strategy */
@@ -1065,6 +1072,7 @@ static void conn_late_fail(oconn *c, const char *why)
 {
 	c->watch = false;
 	if (c->strat < 0 || !c->op || !c->op->pool || c->quiet) return;
+	if (home_pass(c)) return; /* a Russian service with no bypass: its own long polls, not the filter (see conn_finish) */
 	report_why = why;
 	report_in = c->in_bytes;
 	report_conn = c;
@@ -1301,21 +1309,6 @@ static void purge(time_t now)
 		{
 			if (c->strat < 0 || !c->op) continue;
 			uint64_t ms = now_ms();
-			if (c->done && c->uwatch)
-			{
-				/* the program keeps sending, the server has been silent for UDP_STALL_MS: the call is cut on the way */
-				/* a steady stream unanswered, not one keepalive after a long pause: tailscaled and syncthing ask a STUN server
-				 * once in 20-60 s, the silence before the question is no cut (owner 2026-12-19: 6 of 7 "calls cut" were
-				 * their STUN, the working strategies of those networks were unlocked) */
-				if (c->t_last_out_ms && ms - c->t_last_out_ms < 1000 && c->u_unans >= UDP_STALL_PKTS &&
-				    ms - c->t_unans_ms >= UDP_STALL_MS)
-				{
-					c->uwatch = false;
-					conn_late_fail(c, "udp_stalled_late");
-				}
-				else if (c->t_last_out_ms && ms - c->t_last_out_ms >= 60000) c->uwatch = false; /* the call ended */
-				continue;
-			}
 			if (c->done)
 			{
 				if (!c->watch || !c->t_last_in_ms || ms - c->t_last_in_ms < QUIET_MS) continue;
@@ -1599,18 +1592,6 @@ static void orch_packet(oprofile *op, const t_lua_desync_context *ctx)
 		}
 	}
 	if (c->done && c->watch && c->strat >= 0) { watch_packet(c, dis, in); purge(time(NULL)); return; }
-	if (c->done && c->uwatch)
-	{
-		uint64_t ms = now_ms();
-		if (in) { c->t_last_in_ms = ms; c->u_unans = 0; }
-		else
-		{
-			c->t_last_out_ms = ms;
-			if (!c->u_unans++) c->t_unans_ms = ms;
-		}
-		purge(time(NULL));
-		return;
-	}
 	if (c->done && c->late_check && in && dis->tcp && dis->len_payload && c->strat >= 0) late_answer(c);
 	if (c->done || c->strat < 0) { purge(time(NULL)); return; }
 
@@ -1623,9 +1604,7 @@ static void orch_packet(oprofile *op, const t_lua_desync_context *ctx)
 				/* no bypass to a Russian service's network, and the server had already answered: the provider's filter does
 				 * not cut these, the server or the program closed it its own way; no strategy would change that (xray.exe
 				 * going "direct" to yandex.net 2026-12-19: pass got 20 resets after a full handshake, Russian sites slow) */
-				if (c->in_data && (nhome4 || nhome6) && c->ip[0] && ip_home(c->ip) &&
-				    c->strat == orch_strategy_find(c->op->pool, "pass"))
-					conn_drop(c);
+				if (c->in_data && home_pass(c)) conn_drop(c);
 				else conn_finish(c, false, "rst");
 				return;
 			}
@@ -1750,11 +1729,10 @@ static void orch_packet(oprofile *op, const t_lua_desync_context *ctx)
 		}
 		else if (c->in_data >= op->udp_in)
 		{
+			/* judged once, by the first answer. No watch for a call "going quiet" later: the voice server says nothing
+			 * while nobody else speaks, 12 s of silence came in a call whose ping stayed at 40 ms (owner 2026-12-19,
+			 * 22.0.1.31-32 "call cut" lines were all false) */
 			conn_finish(c, true, "udp_answer");
-			/* a call (Discord voice, STUN): the server answered; watch it for going quiet mid-call (owner 2026-12-19: Discord
-			 * often shows 5000 ms ping) */
-			c->uwatch = !c->quiet;
-			c->t_last_in_ms = c->t_last_out_ms = now_ms();
 		}
 		else if (c->out_data >= op->udp_out && ms - c->t_out_ms >= UDP_ANSWER_MS) udp_fail_rotate(c, "udp_no_answer");
 	}
