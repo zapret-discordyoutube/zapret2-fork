@@ -123,6 +123,7 @@ typedef struct oconn_s {
 	uint64_t in_after_req;       /* server bytes after the browser's first request (TLS: after the handshake) */
 	bool spoke_last;             /* the server sent the last data: the next client data is a new request */
 	uint64_t t_wait_ms;
+	uint64_t t_req_ms;           /* when the browser's first request went out (closed_early) */
 	/* the highest end of the server's data: a retransmission brings nothing new. It neither answers a
 	 * request nor counts as one (google.com over IPv6 2026-12-18: a fake that reached the server broke the
 	 * handshake, the browser showed ERR_SSL_PROTOCOL_ERROR, and 5-6 retransmissions of the server's
@@ -162,6 +163,9 @@ static bool tls_incomplete(const oconn *c)
  * and preconnects the browser never used made rutracker.org look locked by 11 such "successes");
  * plain HTTP - any answer */
 #define ANSWER_MIN 1024
+/* a server that closes this soon after the request, having sent less than this, did not answer it (closed_early) */
+#define EARLY_CLOSE_BYTES 4096
+#define EARLY_CLOSE_MS 1500
 static bool answered(const oconn *c)
 {
 	return c->tls_off || c->in_after_req >= ANSWER_MIN;
@@ -456,6 +460,25 @@ static void load_skip_pass(orch_pool *p, const char *file)
 	fclose(F);
 }
 
+/* strategies of the user's own presets, one id per line (prefer=@file) */
+static void load_prefer(orch_pool *p, const char *file)
+{
+	char line[ORCH_ID_MAX + 8], *s, *e;
+	int n = 0;
+	if (*file == '@') file++;
+	FILE *F = fopen(file, "rt");
+	if (!F) { DLOG_ERR("orchestra: cannot open prefer file '%s'\n", file); return; }
+	while (fgets(line, sizeof(line), F))
+	{
+		for (s = line; isspace((unsigned char)*s); s++);
+		for (e = s + strlen(s); e > s && isspace((unsigned char)e[-1]); e--);
+		*e = 0;
+		if (*s && *s != '#' && orch_strategy_prefer(p, s)) n++;
+	}
+	fclose(F);
+	if (n) DLOG_CONDUP("orchestra %s: %d strategies of the user's presets go first where others fail\n", orch_pool_key(p), n);
+}
+
 /* profile description, built on the first packet of the profile */
 static oprofile *profile_get(const struct desync_profile *dp)
 {
@@ -550,6 +573,8 @@ static oprofile *profile_get(const struct desync_profile *dp)
 	{
 		const char *sp = arg_get(orch, "skip_pass");
 		if (sp && *sp) load_skip_pass(op->pool, sp);
+		const char *pf = arg_get(orch, "prefer");
+		if (pf && *pf) load_prefer(op->pool, pf);
 		const char *qa = arg_get(orch, "quiet_apps");
 		if (qa && *qa)
 		{
@@ -837,7 +862,7 @@ static void watch_packet(oconn *c, const struct dissect *dis, bool in)
 			c->out_end = end;
 			c->out_end_set = true;
 			c->t_last_out_ms = ms;
-			if (c->spoke_last) { c->reqs++; c->spoke_last = false; }
+			if (c->spoke_last) { if (!c->reqs) c->t_req_ms = now_ms(); c->reqs++; c->spoke_last = false; }
 			if (!c->t_wait_ms) c->t_wait_ms = ms;
 		}
 	}
@@ -1268,7 +1293,14 @@ static void orch_packet(oprofile *op, const t_lua_desync_context *ctx)
 			/* the server closed after a complete answer */
 			if ((dis->tcp->th_flags & TH_FIN) && c->in_data && !tls_incomplete(c))
 			{
-				if (answered(c)) conn_finish(c, true, "closed");
+				/* closed at once after the request with next to nothing: no server does that to a browser request;
+				 * a fake of the strategy broke the request, or the filter closed it (ei.phncdn.com on another user's PC
+				 * 2026-12-19: 28 "successes" of 5 KB in 0.1 s, the session tickets passed for an answer, the styles and
+				 * images of rt.pornhub.org never loaded) */
+				if (answered(c) && !c->tls_off && c->in_after_req < EARLY_CLOSE_BYTES && c->t_req_ms &&
+				    now_ms() - c->t_req_ms < EARLY_CLOSE_MS)
+					conn_finish(c, false, "closed_early");
+				else if (answered(c)) conn_finish(c, true, "closed");
 				else conn_drop(c); /* closed right after the handshake: nothing was asked, nothing proven */
 			}
 		}
@@ -1296,7 +1328,7 @@ static void orch_packet(oprofile *op, const t_lua_desync_context *ctx)
 				if (!c->first_out) c->first_out = time(NULL);
 				if (!c->t_out_ms) c->t_out_ms = now_ms();
 				c->t_last_out_ms = now_ms();
-				if (c->spoke_last) { c->reqs++; c->spoke_last = false; }
+				if (c->spoke_last) { if (!c->reqs) c->t_req_ms = now_ms(); c->reqs++; c->spoke_last = false; }
 				if (!c->t_wait_ms) c->t_wait_ms = c->t_last_out_ms;
 			}
 			if (!c->in_data && (c->retrans >= op->retrans || c->out_data >= op->tcp_out))

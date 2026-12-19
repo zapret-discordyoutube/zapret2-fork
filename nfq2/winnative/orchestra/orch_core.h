@@ -73,6 +73,9 @@ int orch_strategy_add(orch_pool *p, const char *id, enum orch_tier tier);
 int orch_strategy_count(const orch_pool *p);
 int orch_strategy_find(const orch_pool *p, const char *id);
 const char *orch_strategy_id(const orch_pool *p, int idx);
+/* a strategy of the user's own presets: on a site where two or more strategies failed it goes before the others not
+ * tried there yet. False when the pool has no such strategy */
+bool orch_strategy_prefer(orch_pool *p, const char *id);
 /* this strategy is never chosen for this host or its subdomains (the "pass" strategy for sites that are surely blocked) */
 bool orch_exclude_add(orch_pool *p, const char *host_suffix, const char *strategy_id);
 

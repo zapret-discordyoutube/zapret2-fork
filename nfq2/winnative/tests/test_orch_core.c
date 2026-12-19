@@ -838,6 +838,36 @@ static void test_no_probe_for_pinned_or_address_sites(void)
 	orch_pool_destroy(p);
 }
 
+static void test_stale_success_does_not_stop_the_spread(void)
+{
+	orch_pool *p = orch_pool_create("tls", NULL, 3);
+	for (int i = 0; i < 8; i++) { char id[16]; snprintf(id, sizeof(id), "s%d", i); orch_strategy_add(p, id, ORCH_TIER_STOCK); }
+	orch_pool_config(p)->explore = 0;
+	/* s0 worked here once, then failed twice in a row */
+	orch_report(p, "cdnx365.com", 0, true, 100);
+	orch_report(p, "cdnx365.com", 0, false, 110);
+	orch_report(p, "cdnx365.com", 0, false, 120);
+	/* a page opens four connections at once: four different strategies, not four times the same */
+	int a = orch_choose(p, "cdnx365.com", 130), b = orch_choose(p, "cdnx365.com", 130);
+	int c = orch_choose(p, "cdnx365.com", 130), d = orch_choose(p, "cdnx365.com", 130);
+	CHECK(a != b && a != c && a != d && b != c && b != d && c != d);
+	orch_pool_destroy(p);
+}
+
+static void test_user_preset_strategies_go_first_where_others_fail(void)
+{
+	orch_pool *p = orch_pool_create("tls", NULL, 5);
+	for (int i = 0; i < 12; i++) { char id[16]; snprintf(id, sizeof(id), "s%d", i); orch_strategy_add(p, id, i < 4 ? ORCH_TIER_RECOMMENDED : ORCH_TIER_EXPERIMENTAL); }
+	orch_pool_config(p)->explore = 0;
+	CHECK(orch_strategy_prefer(p, "s11") && !orch_strategy_prefer(p, "nope"));
+	/* the proven ones fail here */
+	for (int i = 0; i < 3; i++) { orch_report(p, "cdnx365.com", i, false, 100 + i); orch_report(p, "cdnx365.com", i, false, 110 + i); }
+	CHECK(orch_choose(p, "cdnx365.com", 200) == 11);
+	/* on a fresh site the proven tier still goes first (s0-s2 failed on this computer, s3 is the best left) */
+	CHECK(orch_choose(p, "fresh.com", 200) == 3);
+	orch_pool_destroy(p);
+}
+
 int main(void)
 {
 	test_quic_packets();
@@ -849,6 +879,8 @@ int main(void)
 	test_lock_fails_on_one_network();
 	test_block_kind_learning();
 	test_http_dpi_redirect();
+	test_user_preset_strategies_go_first_where_others_fail();
+	test_stale_success_does_not_stop_the_spread();
 	test_lock_moves_to_a_faster_strategy();
 	test_failed_probes_leave_the_site_alone();
 	test_chooser_prefers_the_faster_of_working_ones();
