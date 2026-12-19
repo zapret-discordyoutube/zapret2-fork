@@ -415,6 +415,10 @@ static void emit(orch_pool *p, enum orch_event_kind kind, const host_t *h, int i
 #define SPEED_A 0.3f       /* weight of a new sample in the running mean */
 #define SPEED_W 0.2        /* a strategy twice slower than the fastest working one here loses this much */
 #define FASTER_LOG2 0.263  /* log2(1.2): a lock moves to a strategy at least 20 % faster */
+/* and by this much in absolute terms: at 10-20 ms a 20 % difference is the noise of one measurement (ebally.co.uk 212 vs
+ * 222 ms, yandex.net 10 vs 12 ms on the owner's PC 2026-12-19) */
+#define FASTER_MIN_MS 25.0
+#define FASTER_MIN_KBS 200.0
 #define CH_EVERY 10        /* one probe per this many connections of a locked site (owner 2026-12-19: 1 of 10) */
 #define CH_OFF_S 86400.0   /* two failed probes: the site is left alone for a day */
 
@@ -454,9 +458,11 @@ static int faster_pct(const host_t *h, int i, int l)
 {
 	if (!works_here(h, i) || h->ok[i] < 2.5f || h->nlat[i] < 3 || h->nlat[l] < 3) return 0;
 	bool rates = h->nrate[i] >= 2 && h->nrate[l] >= 2;
-	if (h->lat[i] <= h->lat[l] - FASTER_LOG2 && (!rates || h->rate[i] >= h->rate[l] - FASTER_LOG2))
+	if (h->lat[i] <= h->lat[l] - FASTER_LOG2 && exp2(h->lat[l]) - exp2(h->lat[i]) >= FASTER_MIN_MS &&
+	    (!rates || h->rate[i] >= h->rate[l] - FASTER_LOG2))
 		return (int)lround((1.0 - exp2(h->lat[i] - h->lat[l])) * 100);
-	if (rates && h->rate[i] >= h->rate[l] + FASTER_LOG2 && h->lat[i] <= h->lat[l] + FASTER_LOG2)
+	if (rates && h->rate[i] >= h->rate[l] + FASTER_LOG2 && exp2(h->rate[i]) - exp2(h->rate[l]) >= FASTER_MIN_KBS &&
+	    h->lat[i] <= h->lat[l] + FASTER_LOG2)
 		return (int)lround((exp2(h->rate[i] - h->rate[l]) - 1.0) * 100);
 	return 0;
 }
@@ -551,6 +557,9 @@ static int probe_choose(orch_pool *p, host_t *h, int l, const char *net, double 
 {
 	if (h->pinned || h->ch_off_until > now || l < 0 || l >= h->cap || h->nlat[l] < 3 || p->n < 2 || strchr(h->name, '/'))
 		return -1;
+	/* a lock on "no bypass" is the best a site can have: a trick adds only risk (owner PC 2026-12-19: yandex.ru on pass at
+	 * 10 ms was probed with three bypass strategies at 23-28 ms) */
+	if (l == orch_strategy_find(p, "pass")) return -1;
 	fly_count(h, -1, now);
 	if (!h->nfly) return -1;              /* the first connection of a page always goes by the lock */
 	if (++h->ch_tick % CH_EVERY) return -1;
@@ -566,7 +575,8 @@ static int probe_choose(orch_pool *p, host_t *h, int l, const char *net, double 
 		{
 			bool rates = h->nrate[i] >= 2 && h->nrate[l] >= 2;
 			/* measured here and not faster: nothing to find out */
-			if (h->nlat[i] >= 3 && h->lat[i] > h->lat[l] - 0.1f && !(rates && h->rate[i] > h->rate[l] + 0.1f)) continue;
+			if (h->nlat[i] >= 3 && (h->lat[i] > h->lat[l] - 0.1f || exp2(h->lat[l]) - exp2(h->lat[i]) < FASTER_MIN_MS) &&
+			    !(rates && h->rate[i] > h->rate[l] + 0.1f)) continue;
 			v = 2.0 + (h->nlat[i] ? h->lat[l] - h->lat[i] : 0.5);
 		}
 		else
