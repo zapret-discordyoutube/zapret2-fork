@@ -83,6 +83,11 @@ typedef struct {
 	int nld, success_bytes, tcp_out, retrans, udp_out, udp_in;
 	int rotate;                /* rotations of a UDP flow without an answer (calls: stun, discord), 0 none */
 	unsigned dns_drop_n;       /* dns pool: func_n of the lone "drop" instance that throws away forged answers, 0 none */
+	/* judge=start: an unknown protocol on any port (the tcp_other pool): only the start of a connection is judged, the
+	 * server answered or not. A VPN tunnel (Throne/VLESS to xmfhlpy.com:11371, another user 2026-12-19) keeps one
+	 * connection long and the server is quiet while nothing goes through it: judged like a page, every quiet spell
+	 * was a "volume cut" (175 in half an hour), the lock never held and the strategies churned without end */
+	bool start_only;
 } oprofile;
 
 typedef struct oconn_s {
@@ -501,6 +506,10 @@ static oprofile *profile_get(const struct desync_profile *dp)
 			op->retrans = arg_int(f, "retrans", 2);
 			op->udp_out = arg_int(f, "udp_out", 4);
 			op->udp_in = arg_int(f, "udp_in", 1);
+			{
+				const char *judge = arg_get(f, "judge");
+				op->start_only = judge && *judge ? !strcmp(judge, "start") : (key && !strcmp(key, "tcp_other"));
+			}
 			{
 				const char *k = key && *key ? key : "tls";
 				op->rotate = arg_int(f, "rotate", UDP_ROTATE_MAX);
@@ -1342,6 +1351,13 @@ static void orch_packet(oprofile *op, const t_lua_desync_context *ctx)
 				/* TLS alert record as the first answer : the server or the DPI refused the hello */
 				if (c->in_data == 1 && dis->data_payload[0] == 0x15 && dis->len_payload >= 7)
 					conn_finish(c, false, "alert");
+				/* an unknown protocol: the server answered the client's first data, the path is open (see start_only);
+				 * what the connection does later is its own business, not the strategy's */
+				else if (op->start_only && c->out_data)
+				{
+					conn_finish(c, true, "answered");
+					c->watch = false;
+				}
 				/* the first answer to a plain HTTP request sends the browser to another site: the provider's stub page
 				 * (http://blocked.mgts.ru/ for porno365.plus 2026-12-19 came in 3-5 ms and was taken for a success) */
 				/* and it looks like the filter, not the server: tiny or instant (the stub of MGTS: 69 bytes in 4-6 ms; a

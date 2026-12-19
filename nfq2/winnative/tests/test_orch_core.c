@@ -865,9 +865,14 @@ static void test_stale_success_does_not_stop_the_spread(void)
 }
 
 
+static int ev_hold_fails;
+static void hold_cb(void *ud, const orch_event *ev) { (void)ud; if (ev->kind == ORCH_EV_FAIL) ev_hold_fails++; }
+
 static void test_failures_while_the_address_is_down_are_not_counted(void)
 {
 	orch_pool *p = orch_pool_create("tls", NULL, 9);
+	orch_pool_set_event_cb(p, hold_cb, NULL);
+	ev_hold_fails = 0;
 	int a = orch_strategy_add(p, "good", ORCH_TIER_STOCK);
 	orch_strategy_add(p, "other", ORCH_TIER_STOCK);
 	orch_pool_config(p)->explore = 0;
@@ -876,6 +881,7 @@ static void test_failures_while_the_address_is_down_are_not_counted(void)
 	for (int i = 0; i < 6; i++) orch_report_proof(p, "porno365x.fun", a, false, ORCH_PROOF_HOLD, 200 + i);
 	double ok = 0, fail = 0;
 	CHECK(orch_host_stat(p, "porno365x.fun", a, 210, &ok, &fail) && fail < 0.01 && ok > 4.9);
+	CHECK(ev_hold_fails == 0); /* nothing written for a held failure */
 	CHECK(orch_host_lock(p, "porno365x.fun") == a);
 	CHECK(orch_choose(p, "porno365x.fun", 220) == a);
 	orch_pool_destroy(p);

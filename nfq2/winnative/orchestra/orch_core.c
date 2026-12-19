@@ -784,9 +784,9 @@ void orch_report_proof(orch_pool *p, const char *name, int idx, bool success, in
 	fly_done(h, idx);
 	if (!success && proof == ORCH_PROOF_HOLD)
 	{
-		/* the address is down, not the trick: nothing is counted against the strategy */
+		/* the address is down, not the trick: nothing is counted against the strategy, and nothing is written either:
+		 * the "address closed" event already said it (374 such lines in half an hour of a VPN client, 2026-12-19) */
 		if (h->ch_idx == idx) h->ch_idx = -1;
-		emit(p, ORCH_EV_FAIL, h, idx, 0);
 		return;
 	}
 	/* the outcome of a probe of a locked site (probe_choose): two failures leave the site alone for a day */
