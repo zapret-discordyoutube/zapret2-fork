@@ -124,6 +124,8 @@ typedef struct oconn_s {
 	bool spoke_last;             /* the server sent the last data: the next client data is a new request */
 	uint64_t t_wait_ms;
 	uint64_t t_req_ms;           /* when the browser's first request went out (closed_early) */
+	uint32_t burst;              /* client bytes since the server last spoke: a request only from REQ_MIN on */
+	bool burst_open;             /* that burst is not counted as a request yet */
 	/* the highest end of the server's data: a retransmission brings nothing new. It neither answers a
 	 * request nor counts as one (google.com over IPv6 2026-12-18: a fake that reached the server broke the
 	 * handshake, the browser showed ERR_SSL_PROTOCOL_ERROR, and 5-6 retransmissions of the server's
@@ -166,6 +168,11 @@ static bool tls_incomplete(const oconn *c)
 /* a server that closes this soon after the request, having sent less than this, did not answer it (closed_early) */
 #define EARLY_CLOSE_BYTES 4096
 #define EARLY_CLOSE_MS 1500
+/* client data after the server spoke is a request only from this size: the TLS finish with the HTTP/2 preface and
+ * settings of a connection the browser opened in advance is ~156 bytes and asks nothing (www.google.com preconnects
+ * "stalled" dozens of times on the owner's PC 2026-12-19, ↑1 KB ↓5 KB, and kept unlocking google.com over IPv6);
+ * the shortest real request (curl) is ~220 bytes, a browser's 400+ */
+#define REQ_MIN 180
 static bool answered(const oconn *c)
 {
 	return c->tls_off || c->in_after_req >= ANSWER_MIN;
@@ -833,6 +840,26 @@ static bool in_cut_zone(const oconn *c)
 	return c->in_bytes >= THROTTLE_HEAD * 3 / 4 && c->in_bytes <= THROTTLE_HEAD + 8192;
 }
 
+/* new client data: a request once a burst after the server's words reaches REQ_MIN. Before the server said anything
+ * the client's data is waited for as before (the hello, a plain HTTP request) */
+static void client_burst(oconn *c, uint32_t len, uint64_t ms)
+{
+	if (!c->in_data)
+	{
+		if (!c->t_wait_ms) c->t_wait_ms = ms;
+		return;
+	}
+	if (c->spoke_last) { c->burst = 0; c->spoke_last = false; c->burst_open = true; }
+	c->burst += len;
+	if (c->burst_open && c->burst >= REQ_MIN)
+	{
+		c->burst_open = false;
+		if (!c->reqs) c->t_req_ms = ms;
+		c->reqs++;
+		if (!c->t_wait_ms) c->t_wait_ms = ms;
+	}
+}
+
 /* a packet of a watched connection (judged, still observed) */
 static void watch_packet(oconn *c, const struct dissect *dis, bool in)
 {
@@ -862,8 +889,7 @@ static void watch_packet(oconn *c, const struct dissect *dis, bool in)
 			c->out_end = end;
 			c->out_end_set = true;
 			c->t_last_out_ms = ms;
-			if (c->spoke_last) { if (!c->reqs) c->t_req_ms = now_ms(); c->reqs++; c->spoke_last = false; }
-			if (!c->t_wait_ms) c->t_wait_ms = ms;
+			client_burst(c, (uint32_t)dis->len_payload, ms);
 		}
 	}
 }
@@ -1328,8 +1354,7 @@ static void orch_packet(oprofile *op, const t_lua_desync_context *ctx)
 				if (!c->first_out) c->first_out = time(NULL);
 				if (!c->t_out_ms) c->t_out_ms = now_ms();
 				c->t_last_out_ms = now_ms();
-				if (c->spoke_last) { if (!c->reqs) c->t_req_ms = now_ms(); c->reqs++; c->spoke_last = false; }
-				if (!c->t_wait_ms) c->t_wait_ms = c->t_last_out_ms;
+				client_burst(c, (uint32_t)dis->len_payload, c->t_last_out_ms);
 			}
 			if (!c->in_data && (c->retrans >= op->retrans || c->out_data >= op->tcp_out))
 				conn_finish(c, false, c->retrans >= op->retrans ? "retrans" : "no_answer");
