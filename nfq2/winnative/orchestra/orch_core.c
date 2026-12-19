@@ -376,9 +376,13 @@ static bool neighbours_scan(orch_pool *p, const host_t *h, signed char *nb)
 	return any;
 }
 
+/* counts lose half their weight in 7 days: decaying them more often than once a minute changes nothing but costs a pass
+ * over all strategies on every connection; the next decay uses the whole time since, so nothing is lost */
+#define DECAY_EVERY_S 60.0
 static void host_decay(orch_pool *p, host_t *h, double now)
 {
 	if (h->t < 0) { h->t = now; return; }
+	if (now - h->t < DECAY_EVERY_S) return;
 	double f = decay_factor(p, h->t, now);
 	if (f < 1.0)
 		for (int i = 0; i < h->cap; i++) { h->ok[i] *= (float)f; h->fail[i] *= (float)f; }
@@ -386,6 +390,7 @@ static void host_decay(orch_pool *p, host_t *h, double now)
 }
 static void pool_decay(orch_pool *p, double now)
 {
+	if (p->gt > 0 && now - p->gt < DECAY_EVERY_S) return;
 	double f = decay_factor(p, p->gt, now);
 	if (f < 1.0)
 		for (int i = 0; i < p->n; i++) { p->gok[i] *= f; p->gfail[i] *= f; }
@@ -641,7 +646,7 @@ int orch_choose_net(orch_pool *p, const char *name, const char *net, double now)
 	/* a site known by address learns from its neighbours: a voice server the call has not reached yet
 	 * starts with what worked on another server of the same network, not with what works on unblocked
 	 * servers elsewhere, and skips what already failed next door */
-	signed char nbs[256], *nb = p->n <= (int)sizeof(nbs) ? nbs : malloc((size_t)p->n);
+	signed char nbs[1024], *nb = p->n <= (int)sizeof(nbs) ? nbs : malloc((size_t)p->n);
 	bool has_nb = nb && neighbours_scan(p, h, nb);
 	/* a named site learns from the other sites on servers of the same network: a CDN answers a trick the same
 	 * way whatever the site (dw.com and krymr.com on Akamai 2026-12-18: the same strategy failed on both and
@@ -692,7 +697,7 @@ int orch_choose_net(orch_pool *p, const char *name, const char *net, double now)
 		if (works_here(h, i)) v -= SPEED_W * slowness(h, i, bl, br);
 		if (v > best_nofly || besti_nofly < 0) { best_nofly = v; besti_nofly = i; }
 		/* already being tried by a parallel connection : the next one tries the next candidate */
-		if (!known) { int f = 0; for (int k = 0; k < h->nfly; k++) f += h->fly[k].idx == i; v -= 0.5 * f; }
+		if (!known && h->nfly) { int f = 0; for (int k = 0; k < h->nfly; k++) f += h->fly[k].idx == i; v -= 0.5 * f; }
 		if (v > best || besti < 0) { best = v; besti = i; }
 	}
 	if (besti >= 0) fly_add(h, besti, now);

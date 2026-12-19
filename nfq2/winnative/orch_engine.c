@@ -1253,7 +1253,9 @@ static void orch_packet(oprofile *op, const t_lua_desync_context *ctx)
 	if (!ct || !dis) return;
 	if (dns_drop_dis && dns_drop_dis != dis) dns_drop_dis = NULL;
 	if (op->dns_drop_n && dis->udp) dns_packet(op, dis, in);
-	if (dis->tcp) syn_note(op, dis, in);
+	/* the SYN and the SYN-ACK only: the records of new connections (a scan of 256 slots on every packet, twice, cost the
+	 * most of the engine's own time per packet) */
+	if (dis->tcp && (dis->tcp->th_flags & TH_SYN)) syn_note(op, dis, in);
 	oconn *c = conn_get(ct, op);
 	if (!c) return;
 

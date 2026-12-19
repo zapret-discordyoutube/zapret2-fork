@@ -9,7 +9,9 @@
 /* lines are written in batches every FLUSH_MS, so a short ring is enough (was 4096 x 512 B = 2 MB) */
 #define RING_LINES 1024
 #define FLUSH_MS 250
-#define LINE_MAX_LEN 512
+/* an event line is built up to 1000 bytes (orch_engine.c on_event: sni, loc, from, app): a shorter slot cut it into
+ * invalid JSON and the program lost the event */
+#define LINE_MAX_LEN 1200
 
 static char ring[RING_LINES][LINE_MAX_LEN];
 static unsigned head, tail;   /* head : next to write by the producer, tail : next to read */
