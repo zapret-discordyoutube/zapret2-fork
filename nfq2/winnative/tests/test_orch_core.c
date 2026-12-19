@@ -90,6 +90,12 @@ static void test_home_network_tries_pass_first(void)
 	CHECK(orch_choose_home(p, "bank.ru", "", 40) == pass);
 	orch_report(p, "bank.ru", pass, false, 41);
 	CHECK(orch_host_lock(p, "bank.ru") == s && orch_choose_home(p, "bank.ru", "", 42) == s);
+	/* a cut by volume on a Russian network with no bypass is not a proof: the lock on pass stays */
+	CHECK(orch_choose_home(p, "photo.ru", "", 70) == pass);
+	orch_report(p, "photo.ru", pass, true, 71);
+	CHECK(orch_host_lock(p, "photo.ru") == pass);
+	orch_report_proof(p, "photo.ru", pass, false, ORCH_PROOF_CUT, 72);
+	CHECK(orch_host_lock(p, "photo.ru") == pass);
 	/* the user's lock is never touched */
 	for (int i = 0; i < 3; i++) orch_report(p, "mine.ru", s, true, 50 + i);
 	CHECK(orch_load_user_lock(p, "mine.ru", s));

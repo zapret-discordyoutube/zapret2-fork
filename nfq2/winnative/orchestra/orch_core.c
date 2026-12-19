@@ -853,6 +853,10 @@ void orch_report_proof(orch_pool *p, const char *name, int idx, bool success, in
 	}
 	else
 	{
+		/* a Russian service's own server is not cut by volume on its way here: with no bypass a slow or stopped picture
+		 * is the server or the line (VK thumbnails 14-21 KB/s with dozens loading at once, owner 2026-12-19), not a block
+		 * a trick would pass. A normal failure then, the lock on "no bypass" goes only by failures in a row */
+		if (h->home && proof == ORCH_PROOF_CUT && idx == orch_strategy_find(p, "pass")) proof = ORCH_PROOF_NONE;
 		h->fail[idx] += 1; p->gfail[idx] += 1;
 		if (h->block > 0 && h->block < ORCH_BLOCK_N) p->s[idx].kfail[h->block] += 1;
 		if (h->miss[idx] < 255) h->miss[idx]++;

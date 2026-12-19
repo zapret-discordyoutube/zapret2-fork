@@ -1137,6 +1137,31 @@ static struct syn_slot { char key[72]; char ip[48]; uint16_t port; char pool[32]
 	/* the connection got a strategy that puts data into the SYN: no answer is its failure, not a closed address */
 	orch_pool *syn_pool; int syn_strat; char syn_host[ORCH_HOST_MAX]; char syn_app[48]; } syns[SYN_SLOTS];
 
+/* addresses that answered a SYN lately: only on an address known to be alive is a SYN with the strategy's data that got
+ * no answer the strategy's fault (the hosts relays 31.25.239.132 and others were dead for real, 2026-12-19) */
+#define SYN_ALIVE_N 128
+#define SYN_ALIVE_S 900
+static struct { char ip[48]; time_t t; } syn_alive[SYN_ALIVE_N];
+static int syn_alive_next;
+
+static void syn_alive_note(const char *ip)
+{
+	time_t now = time(NULL);
+	for (int i = 0; i < SYN_ALIVE_N; i++)
+		if (syn_alive[i].t && !strcmp(syn_alive[i].ip, ip)) { syn_alive[i].t = now; return; }
+	snprintf(syn_alive[syn_alive_next].ip, sizeof(syn_alive[0].ip), "%s", ip);
+	syn_alive[syn_alive_next].t = now;
+	syn_alive_next = (syn_alive_next + 1) % SYN_ALIVE_N;
+}
+
+static bool syn_alive_lately(const char *ip)
+{
+	time_t now = time(NULL);
+	for (int i = 0; i < SYN_ALIVE_N; i++)
+		if (syn_alive[i].t && now - syn_alive[i].t < SYN_ALIVE_S && !strcmp(syn_alive[i].ip, ip)) return true;
+	return false;
+}
+
 /* the strategy chosen for this SYN puts data into it: mark its record */
 static void syn_mark(const struct dissect *dis, const oconn *c)
 {
@@ -1180,7 +1205,7 @@ static void syn_note(const oprofile *op, const struct dissect *dis, bool in)
 		struct syn_slot *s = &syns[i];
 		if (s->t0 && !strcmp(s->key, key))
 		{
-			if (in || dis->len_payload) s->ok = true; /* an answer, or the client sends data: connected */
+			if (in || dis->len_payload) { s->ok = true; if (in) syn_alive_note(s->ip); } /* an answer, or the client sends data: connected */
 			/* the engine asks twice per packet: a repeat counts only after a pause */
 			else if ((dis->tcp->th_flags & TH_SYN) && ms - s->tl >= 300) { s->n++; s->tl = ms; }
 			return;
@@ -1211,8 +1236,9 @@ static void syn_scan(void)
 		struct syn_slot *s = &syns[i];
 		if (!s->t0 || s->ok || s->sent || s->n < 2 || ms - s->t0 < UNREACH_MS) continue;
 		s->sent = true;
-		if (s->syn_pool && s->syn_strat >= 0)
+		if (s->syn_pool && s->syn_strat >= 0 && syn_alive_lately(s->ip))
 		{
+			if (app_is_quiet(s->syn_app)) continue; /* the program's own check: never learned, never written */
 			/* the SYN carried the strategy's data and got nothing: the strategy broke the connection here. Its
 			 * failure, with the proof that sends it behind the others; the address says nothing (the GUI's own watch
 			 * learns it from this line and does not look for another address either) */
