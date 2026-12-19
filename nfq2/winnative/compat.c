@@ -846,9 +846,10 @@ void wn_control_poll(void)
 				exit(0); // default action of the signal. zapret1 has no handler for it
 		}
 }
+DWORD wn_split_wait(HANDLE h, DWORD ms); /* split.c: the sniffed incoming data wakes the upstream's wait too */
 DWORD wn_WaitForSingleObject(HANDLE h, DWORD ms)
 {
-	DWORD r = WaitForSingleObject(h, ms);
+	DWORD r = wn_split_wait(h, ms);
 	wn_control_poll();
 	return r;
 }

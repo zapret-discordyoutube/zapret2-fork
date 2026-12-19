@@ -69,7 +69,9 @@ static void test_home_network_tries_pass_first(void)
 	CHECK(last_choose_n == ORCH_WHY_HOME);
 	CHECK(orch_choose_home(p, "rutube.ru", "", 1.1) != pass);   /* pass already in flight: the usual choice */
 	orch_report(p, "rutube.ru", pass, false, 2);
-	CHECK(orch_choose_home(p, "rutube.ru", "", 3) != pass);     /* pass failed here: the usual learning */
+	CHECK(orch_choose_home(p, "rutube.ru", "", 3) == pass);     /* one failure: pass is tried again */
+	orch_report(p, "rutube.ru", pass, false, 4);
+	CHECK(orch_choose_home(p, "rutube.ru", "", 5) != pass);     /* two in a row: the usual learning */
 	CHECK(last_choose_n != ORCH_WHY_HOME);
 	CHECK(orch_choose_home(p, "rambler.ru", "", 4) == pass);
 	orch_report(p, "rambler.ru", pass, true, 5);
@@ -89,6 +91,7 @@ static void test_home_network_tries_pass_first(void)
 	for (int i = 0; i < 3; i++) orch_report(p, "bank.ru", s, true, 30 + i);
 	CHECK(orch_choose_home(p, "bank.ru", "", 40) == pass);
 	orch_report(p, "bank.ru", pass, false, 41);
+	orch_report(p, "bank.ru", pass, false, 41.5);
 	CHECK(orch_host_lock(p, "bank.ru") == s && orch_choose_home(p, "bank.ru", "", 42) == s);
 	/* a cut by volume on a Russian network with no bypass is not a proof: the lock on pass stays */
 	CHECK(orch_choose_home(p, "photo.ru", "", 70) == pass);

@@ -9,3 +9,5 @@ size_t wn_redirect_widen(const char *filter, const uint32_t *bad, const uint32_t
 void wn_redirect_rewrite(uint8_t *pkt, size_t len, int at, uint32_t to);
 /* windows side (redirect.c): the filter winws2 opens WinDivert with, widened when redirects are set */
 const char *wn_redirect_filter(const char *filter);
+/* " or ip.SrcAddr==…" for the working addresses of the redirects (split.c keeps them diverted) */
+const char *wn_redirect_keep(void);

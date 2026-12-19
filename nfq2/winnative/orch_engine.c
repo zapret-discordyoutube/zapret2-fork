@@ -1116,7 +1116,11 @@ static void watch_packet(oconn *c, const struct dissect *dis, bool in)
 		uint32_t end = ntohl(dis->tcp->th_seq) + (uint32_t)dis->len_payload;
 		if (!(c->out_end_set && (int32_t)(end - c->out_end) <= 0))
 		{
-			if (client_fatal_alert(dis->data_payload, dis->len_payload)) { conn_late_fail(c, "client_alert_late"); return; }
+			if (client_fatal_alert(dis->data_payload, dis->len_payload))
+			{
+				if (c->strat != orch_strategy_find(c->op->pool, "pass")) conn_late_fail(c, "client_alert_late");
+				return;
+			}
 			c->out_end = end;
 			c->out_end_set = true;
 			c->t_last_out_ms = ms;
@@ -1615,7 +1619,9 @@ static void orch_packet(oprofile *op, const t_lua_desync_context *ctx)
 				 * (http://blocked.mgts.ru/ for porno365.plus 2026-12-19 came in 3-5 ms and was taken for a success) */
 				/* and it looks like the filter, not the server: tiny or instant (the stub of MGTS: 69 bytes in 4-6 ms; a
 				 * site's own redirect came in 51-417 ms with 343-441 bytes) */
+				/* not on a Russian service's network: its own redirect (http://vtb.ru to втб.рф, 2026-12-19) is no stub */
 				else if (c->in_data == 1 && (dis->len_payload < 300 || (c->t_out_ms && ms - c->t_out_ms <= 30)) &&
+					!((nhome4 || nhome6) && c->ip[0] && ip_home(c->ip)) &&
 					orch_http_dpi_redirect(dis->data_payload, dis->len_payload, c->sni[0] ? c->sni : c->host, report_loc, sizeof(report_loc)))
 				{
 					conn_finish(c, false, "dpi_redirect");
@@ -1660,7 +1666,10 @@ static void orch_packet(oprofile *op, const t_lua_desync_context *ctx)
 				c->retrans++;
 			else if (c->in_data && client_fatal_alert(dis->data_payload, dis->len_payload))
 			{
-				conn_finish(c, false, "client_alert");
+				/* with no bypass there is no fake that could reach the server: the browser refused for its own reasons
+				 * (mdd.yandex.net, vtb.ru 2026-12-19 got "a fake broke the connection" on pass) - no verdict */
+				if (c->strat == orch_strategy_find(c->op->pool, "pass")) conn_drop(c);
+				else conn_finish(c, false, "client_alert");
 				return;
 			}
 			else

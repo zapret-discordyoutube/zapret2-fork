@@ -344,10 +344,21 @@ static char *cached_process_name(uint32_t pid, uint64_t now)
 // ---------------------------------------------------------------------------------------------------------
 // wrapped upstream entry points
 
+char *wn_split_filters(const char *filter, const char *keep, char **sniff);
+void wn_split_start(const char *sniff_filter, INT16 prio);
+void wn_split_close(HANDLE handle);
+
 bool __wrap_windivert_init(const char *filter, INT16 prio)
 {
 	/* redirected addresses need their bare ACKs in the engine too (redirect.c) */
-	bool ok = __real_windivert_init(wn_redirect_filter(filter), prio);
+	const char *f = wn_redirect_filter(filter);
+	/* the incoming data of downloads is sniffed by a second handle, not diverted (split.c) */
+	char *sniff = NULL, *main_filter = wn_split_filters(f, wn_redirect_keep(), &sniff);
+	wn_split_close(NULL);
+	bool ok = __real_windivert_init(main_filter ? main_filter : f, prio);
+	if (ok && sniff) wn_split_start(sniff, prio);
+	free(main_filter);
+	free(sniff);
 	if (ok && wn_applist_present()) ensure_started();
 	return ok;
 }

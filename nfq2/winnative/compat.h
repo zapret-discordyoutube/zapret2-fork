@@ -271,6 +271,11 @@ int wn_usleep(useconds_t us);
 #define WinDivertSend wn_WinDivertSend
 #define WinDivertClose wn_WinDivertClose
 #define usleep wn_usleep
+/* split.c: the upstream waits for its one overlapped read; the sniffed incoming data must wake it too */
+BOOL wn_GetOverlappedResult(HANDLE h, LPOVERLAPPED ovl, LPDWORD rd, BOOL wait);
+BOOL wn_CancelIoEx(HANDLE h, LPOVERLAPPED ovl);
+#define GetOverlappedResult wn_GetOverlappedResult
+#define CancelIoEx wn_CancelIoEx
 #define pipe wn_pipe
 #define read wn_read
 

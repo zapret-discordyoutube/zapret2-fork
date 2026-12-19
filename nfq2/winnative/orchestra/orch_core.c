@@ -609,8 +609,11 @@ int orch_choose_home(orch_pool *p, const char *name, const char *net, double now
 	 * vkvideo.ru kept locks on bypass strategies). Only one connection at a time, the parallel ones get the usual choice,
 	 * so a blocked site loses at most one try. A pass that works takes the lock (orch_report_proof); a user's lock stays */
 	if (h && host_grow(h, p->n)) h->home = true;
-	if (h && h->home && !h->pinned && h->lock != pass && !h->banned[pass] && !h->late[pass] &&
-	    h->ok[pass] < 0.5f && h->fail[pass] < 0.5f && !fly_count(h, pass, now))
+	/* pass stays the choice while it has not failed twice in a row here: one cut picture or one lost answer among dozens
+	 * of thumbnails loading at once must not hand a Russian site back to bypass tricks (vkuserphoto.ru 2026-12-19 22:08
+	 * went to a syndata strategy after three old failures of pass, and that strategy broke the pictures at 40-57 KB) */
+	if (h && h->home && !h->pinned && h->lock != pass && !h->banned[pass] && !h->late[pass] && h->miss[pass] < 2 &&
+	    (h->ok[pass] >= 0.5f || !fly_count(h, pass, now)))
 	{
 		fly_add(h, pass, now);
 		emit(p, ORCH_EV_CHOOSE, h, pass, ORCH_WHY_HOME);
@@ -856,7 +859,7 @@ void orch_report_proof(orch_pool *p, const char *name, int idx, bool success, in
 		/* a Russian service's own server is not cut by volume on its way here: with no bypass a slow or stopped picture
 		 * is the server or the line (VK thumbnails 14-21 KB/s with dozens loading at once, owner 2026-12-19), not a block
 		 * a trick would pass. A normal failure then, the lock on "no bypass" goes only by failures in a row */
-		if (h->home && proof == ORCH_PROOF_CUT && idx == orch_strategy_find(p, "pass")) proof = ORCH_PROOF_NONE;
+		if (h->home && proof == ORCH_PROOF_CUT) proof = ORCH_PROOF_NONE;
 		h->fail[idx] += 1; p->gfail[idx] += 1;
 		if (h->block > 0 && h->block < ORCH_BLOCK_N) p->s[idx].kfail[h->block] += 1;
 		if (h->miss[idx] < 255) h->miss[idx]++;

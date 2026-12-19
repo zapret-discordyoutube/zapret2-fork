@@ -134,6 +134,8 @@ if [ "$WN_ENGINE" = winws2 ]; then
 	# a closed server address replaced by a working one of the same operator (redirect.c, WN_REDIRECT)
 	$TRIPLE-clang $CFLAGS -c "$W/redirect.c" -o "$OBJ/winnative_redirect.o"
 	$TRIPLE-clang $CFLAGS -c "$W/redirect_core.c" -o "$OBJ/winnative_redirect_core.o"
+	# the incoming data of downloads sniffed by a second handle, not diverted (split.c)
+	$TRIPLE-clang $CFLAGS -Iwindows -c "$W/split.c" -o "$OBJ/winnative_split.o"
 	WRAP="$WRAP -Wl,--wrap=dpi_desync_packet"
 fi
 

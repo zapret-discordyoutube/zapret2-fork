@@ -147,3 +147,20 @@ const char *wn_redirect_filter(const char *filter)
 	fflush(stdout);
 	return widened;
 }
+
+/* " or ip.SrcAddr==…" for every working address of a redirect: their answers are rewritten, never only sniffed (split.c) */
+const char *wn_redirect_keep(void)
+{
+	static char keep[PAIRS_MAX * 32 + 1];
+	if (npairs < 0) load_pairs();
+	keep[0] = 0;
+	size_t used = 0;
+	for (int k = 0; k < npairs; k++)
+	{
+		const uint8_t *b = (const uint8_t *)&pairs[k].good;
+		int w = snprintf(keep + used, sizeof(keep) - used, " or ip.SrcAddr==%u.%u.%u.%u", b[0], b[1], b[2], b[3]);
+		if (w < 0 || (size_t)w >= sizeof(keep) - used) break;
+		used += (size_t)w;
+	}
+	return keep;
+}

@@ -18,6 +18,11 @@
 #undef WinDivertClose
 #undef usleep
 
+/* split.c: the incoming data of downloads comes from a sniffing handle */
+BOOL wn_split_recv(HANDLE handle, VOID *pPacket, UINT packetLen, UINT *pRecvLen, UINT64 flags, WINDIVERT_ADDRESS *pAddr, UINT *pAddrLen, LPOVERLAPPED lpOverlapped);
+bool wn_split_is_sniffed(const WINDIVERT_ADDRESS *a);
+void wn_split_close(HANDLE handle);
+
 static const uint8_t *rcv_buf = NULL;	// last receive buffer
 static size_t rcv_size = 0;
 static const WINDIVERT_ADDRESS *rcv_addr = NULL;	// last receive address array
@@ -50,12 +55,19 @@ BOOL wn_WinDivertRecvEx(HANDLE handle, VOID *pPacket, UINT packetLen, UINT *pRec
 	rcv_size = packetLen;
 	rcv_addr = pAddr;
 	rcv_addr_count = (pAddr && pAddrLen) ? *pAddrLen / sizeof(WINDIVERT_ADDRESS) : 0;
-	return WinDivertRecvEx(handle, pPacket, packetLen, pRecvLen, flags, pAddr, pAddrLen, lpOverlapped);
+	return wn_split_recv(handle, pPacket, packetLen, pRecvLen, flags, pAddr, pAddrLen, lpOverlapped);
 }
 
 BOOL wn_WinDivertSend(HANDLE handle, const VOID *pPacket, UINT packetLen, UINT *pSendLen, const WINDIVERT_ADDRESS *pAddr)
 {
 	const uint8_t *pkt = (const uint8_t*)pPacket;
+
+	// a sniffed copy: Windows delivered the original already, nothing goes back (split.c)
+	if (wn_split_is_sniffed(pAddr))
+	{
+		if (pSendLen) *pSendLen = packetLen;
+		return TRUE;
+	}
 
 	// packet that lives inside the receive buffer and has its original address is a reinject of unmodified packet.
 	// both buffers stay valid until the next receive
@@ -91,6 +103,7 @@ BOOL wn_WinDivertClose(HANDLE handle)
 	rcv_buf = NULL;
 	rcv_addr = NULL;
 	rcv_addr_count = 0;
+	wn_split_close(handle);
 	return WinDivertClose(handle);
 }
 
