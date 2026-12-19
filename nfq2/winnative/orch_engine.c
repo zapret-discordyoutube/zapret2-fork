@@ -223,6 +223,7 @@ static bool app_is_quiet(const char *app)
 		if ((p == quiet_apps || p[-1] == ',') && (p[n] == ',' || !p[n])) return true;
 	return false;
 }
+static char report_loc[ORCH_HOST_MAX]; /* where a provider's redirect sent the browser (orch_http_dpi_redirect) */
 static double report_off;       /* seconds QUIC of the site is off after this failure (orch_quic_stuck), 0 none */
 
 static const char *arg_get(const struct func_list *f, const char *name)
@@ -335,6 +336,12 @@ static void on_event(void *ud, const orch_event *ev)
 		now_wall(), names[ev->kind], ev->pool, host, strat, ev->ok, ev->fail, ev->n);
 	if (report_why && (ev->kind == ORCH_EV_SUCCESS || ev->kind == ORCH_EV_FAIL) && len > 0 && (size_t)len < sizeof(line))
 		len += snprintf(line + len, sizeof(line) - len, ",\"why\":\"%s\",\"in\":%llu", report_why, (unsigned long long)report_in);
+	if (report_loc[0] && ev->kind == ORCH_EV_FAIL && len > 0 && (size_t)len < sizeof(line))
+	{
+		char l[ORCH_HOST_MAX * 2];
+		json_str(l, sizeof(l), report_loc);
+		len += snprintf(line + len, sizeof(line) - len, ",\"loc\":\"%s\"", l);
+	}
 	if (report_off > 0 && ev->kind == ORCH_EV_FAIL && len > 0 && (size_t)len < sizeof(line))
 		len += snprintf(line + len, sizeof(line) - len, ",\"off\":%.0f", report_off);
 	{
@@ -693,10 +700,12 @@ static void conn_finish(oconn *c, bool success, const char *why)
 	}
 	else if (!success && (!strcmp(why, "client_alert") || !strcmp(why, "client_alert_late")))
 		proof = ORCH_PROOF_BROKEN;
+	else if (!success && !strcmp(why, "dpi_redirect"))
+		proof = ORCH_PROOF_REDIRECT;
 	/* how the site is blocked: the pool learns strategies per kind of block, not only per site */
 	if (!success)
 	{
-		int kind = !strcmp(why, "retrans") || !strcmp(why, "no_answer") || !strcmp(why, "silent") ? ORCH_BLOCK_NAME
+		int kind = !strcmp(why, "retrans") || !strcmp(why, "no_answer") || !strcmp(why, "silent") || !strcmp(why, "dpi_redirect") ? ORCH_BLOCK_NAME
 			: !strcmp(why, "rst") ? ORCH_BLOCK_RST : ORCH_BLOCK_NONE;
 		orch_note_block(c->op->pool, c->host, kind, now_wall());
 	}
@@ -1216,6 +1225,14 @@ static void orch_packet(oprofile *op, const t_lua_desync_context *ctx)
 				/* TLS alert record as the first answer : the server or the DPI refused the hello */
 				if (c->in_data == 1 && dis->data_payload[0] == 0x15 && dis->len_payload >= 7)
 					conn_finish(c, false, "alert");
+				/* the first answer to a plain HTTP request sends the browser to another site: the provider's stub page
+				 * (http://blocked.mgts.ru/ for porno365.plus 2026-12-19 came in 3-5 ms and was taken for a success) */
+				else if (c->in_data == 1 && orch_http_dpi_redirect(dis->data_payload, dis->len_payload,
+					c->sni[0] ? c->sni : c->host, report_loc, sizeof(report_loc)))
+				{
+					conn_finish(c, false, "dpi_redirect");
+					report_loc[0] = 0;
+				}
 				/* much more than a DPI lets through before it cuts the stream; unless it came at a crawl */
 				else if (c->in_bytes >= (uint64_t)op->success_bytes)
 				{

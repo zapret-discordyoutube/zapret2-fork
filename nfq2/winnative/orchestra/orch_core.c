@@ -641,7 +641,7 @@ void orch_report_proof(orch_pool *p, const char *name, int idx, bool success, in
 		h->fail[idx] += 1; p->gfail[idx] += 1;
 		if (h->block > 0 && h->block < ORCH_BLOCK_N) p->s[idx].kfail[h->block] += 1;
 		if (h->miss[idx] < 255) h->miss[idx]++;
-		if (proof == ORCH_PROOF_CUT || proof == ORCH_PROOF_BROKEN)
+		if (proof == ORCH_PROOF_CUT || proof == ORCH_PROOF_BROKEN || proof == ORCH_PROOF_REDIRECT)
 		{
 			/* a cut by volume is a proof, not bad luck: the strategy does not pass the block here.
 			 * It goes behind the others at once, and a lock made of it goes now. The same for a strategy
@@ -661,7 +661,8 @@ void orch_report_proof(orch_pool *p, const char *name, int idx, bool success, in
 			{
 				/* n of the event: failures in a row, -1 when one cut by volume was the proof, -3 when the browser
 				 * refused the answer */
-				int n = proof == ORCH_PROOF_CUT ? -1 : proof == ORCH_PROOF_BROKEN ? -3 : flaky ? popcount16(h->lock_hist) : h->lock_fails;
+				int n = proof == ORCH_PROOF_CUT ? -1 : proof == ORCH_PROOF_BROKEN ? -3 : proof == ORCH_PROOF_REDIRECT ? -4
+					: flaky ? popcount16(h->lock_hist) : h->lock_fails;
 				h->lock = -1; h->lock_fails = 0; h->lock_hist = 0; h->lock_n = 0;
 				/* the successes that made the lock are stale now : keep at most as many as the
 				 * failures, so after a restart too it does not win over strategies not tried yet */
@@ -910,4 +911,58 @@ void orch_note_big(orch_pool *p, const char *host, int idx)
 	if (!h || !host_grow(h, p->n)) return;
 	if (!h->big[idx]) p->s[idx].gbig += 1;
 	h->big[idx] = 1;
+}
+
+/* the site of a name: its last two labels ("blocked.mgts.ru" -> "mgts.ru"); an address stays whole */
+static void site_of(const char *name, size_t len, char *out, size_t cap)
+{
+	while (len && name[len - 1] == '.') len--;
+	size_t start = 0;
+	int dots = 0;
+	bool digits = true;
+	for (size_t i = 0; i < len; i++) if (!(name[i] == '.' || (name[i] >= '0' && name[i] <= '9'))) digits = false;
+	if (!digits && !memchr(name, ':', len))
+		for (size_t i = len; i > 0; i--)
+			if (name[i - 1] == '.' && ++dots == 2) { start = i; break; }
+	size_t n = len - start < cap - 1 ? len - start : cap - 1;
+	for (size_t i = 0; i < n; i++) out[i] = (char)((name[start + i] >= 'A' && name[start + i] <= 'Z') ? name[start + i] + 32 : name[start + i]);
+	out[n] = 0;
+}
+
+bool orch_http_dpi_redirect(const uint8_t *data, size_t len, const char *host, char *loc, size_t loc_cap)
+{
+	if (loc && loc_cap) *loc = 0;
+	if (!data || !host || !*host || len < 12 || memcmp(data, "HTTP/1.", 7) || data[8] != ' ' || data[9] != '3') return false;
+	int code = (data[9] - '0') * 100 + (data[10] - '0') * 10 + (data[11] - '0');
+	if (code != 301 && code != 302 && code != 303 && code != 307 && code != 308) return false;
+	/* the Location header, at the start of a line, any case */
+	const char *p = (const char *)data, *end = p + len, *v = NULL;
+	for (const char *q = p; q + 10 < end; q++)
+		if (q[0] == '\n' && (q[1] | 32) == 'l' && (q[2] | 32) == 'o' && (q[3] | 32) == 'c' && (q[4] | 32) == 'a' &&
+		    (q[5] | 32) == 't' && (q[6] | 32) == 'i' && (q[7] | 32) == 'o' && (q[8] | 32) == 'n' && q[9] == ':')
+		{ v = q + 10; break; }
+	if (!v) return false;
+	while (v < end && (*v == ' ' || *v == '\t')) v++;
+	/* an absolute url: scheme://host...; a relative one stays on the site */
+	const char *s = v;
+	while (s < end && s[0] != '\r' && s[0] != '\n' && s[0] != ':' && s[0] != '/') s++;
+	if (!(s + 2 < end && s[0] == ':' && s[1] == '/' && s[2] == '/')) { if (!(v + 1 < end && v[0] == '/' && v[1] == '/')) return false; s = v - 1; }
+	const char *h = s + 3, *he = h;
+	if (h < end && *h == '[') { h++; he = h; while (he < end && *he != ']') he++; }
+	else while (he < end && *he != '/' && *he != ':' && *he != '?' && *he != '#' && *he != '\r' && *he != '\n' && *he != ' ') he++;
+	if (he == h) return false;
+	/* the requested host without the IP family tag */
+	size_t hl = strlen(host), tl = sizeof(ORCH_V6_TAG) - 1;
+	if (hl > tl && !strcmp(host + hl - tl, ORCH_V6_TAG)) hl -= tl;
+	char a[ORCH_HOST_MAX], b[ORCH_HOST_MAX];
+	site_of(host, hl, a, sizeof(a));
+	site_of(h, (size_t)(he - h), b, sizeof(b));
+	bool stub = *a && *b && strcmp(a, b) != 0;
+	if (stub && loc && loc_cap)
+	{
+		size_t n = (size_t)(he - h) < loc_cap - 1 ? (size_t)(he - h) : loc_cap - 1;
+		memcpy(loc, h, n);
+		loc[n] = 0;
+	}
+	return stub;
 }

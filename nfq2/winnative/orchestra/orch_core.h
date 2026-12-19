@@ -97,7 +97,10 @@ void orch_note_block(orch_pool *p, const char *name, int kind, double now);
 enum { ORCH_PROOF_NONE = 0, ORCH_PROOF_BIG = 1, ORCH_PROOF_CUT = 2,
 	/* BROKEN - the browser refused the server's answer (a fatal TLS alert): the strategy damages the connection,
 	 * as final as a cut, but it says nothing about a volume cut (unlock n -3) */
-	ORCH_PROOF_BROKEN = 3 };
+	ORCH_PROOF_BROKEN = 3,
+	/* REDIRECT - the first answer to a plain HTTP request was a redirect to another site (the provider's stub page,
+	 * http://blocked.mgts.ru/ 2026-12-19): the request got to the filter, the strategy does not pass it here (unlock n -4) */
+	ORCH_PROOF_REDIRECT = 4 };
 void orch_report_proof(orch_pool *p, const char *host, int idx, bool success, int proof, double now);
 /* a connection judged on a small answer carried a big one later: the strategy passes the cut here */
 void orch_note_big(orch_pool *p, const char *host, int idx);
@@ -170,3 +173,10 @@ void orch_clear_dirty(orch_pool *p);
  * (rutracker.org/meduza.io 2026-12-17: "answer" in 0.2 s, the browser waited ~10 s, then went to TCP) */
 bool orch_quic_initial(const uint8_t *data, size_t len); /* a client Initial of QUIC v1 or v2 */
 bool orch_quic_short(const uint8_t *data, size_t len);   /* a 1-RTT (short header) packet */
+
+/* The first answer to a plain HTTP request is a redirect (301/302/303/307/308) whose Location leads to another site than
+ * host: a provider's stub page ("blocked.mgts.ru" for porno365.plus on the owner's PC 2026-12-19, answered in 3-5 ms,
+ * 69 bytes, which the engine took for a success and locked). Sites are compared by their last two labels, as the
+ * original zapret2 does (is_dpi_redirect): http -> https of the same site and www. are not a stub. The host of the
+ * Location goes to loc (may be NULL) */
+bool orch_http_dpi_redirect(const uint8_t *data, size_t len, const char *host, char *loc, size_t loc_cap);

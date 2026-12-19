@@ -661,6 +661,45 @@ static void test_quic_packets(void)
 	CHECK(!orch_quic_short(shortp, sizeof(shortp)));
 }
 
+static bool redir(const char *reply, const char *host, char *loc)
+{
+	return orch_http_dpi_redirect((const uint8_t *)reply, strlen(reply), host, loc, 64);
+}
+
+static void test_http_dpi_redirect(void)
+{
+	char loc[64];
+	/* the provider's stub (porno365.plus -> blocked.mgts.ru, owner PC 2026-12-19) */
+	CHECK(redir("HTTP/1.1 302 Moved Temporarily\r\nLocation: http://blocked.mgts.ru/\r\nConnection: close\r\n\r\n", "porno365.plus", loc));
+	CHECK(!strcmp(loc, "blocked.mgts.ru"));
+	CHECK(redir("HTTP/1.1 307 Temporary Redirect\r\nlocation: https://warning.rt.ru/?id=1\r\n\r\n", "rutracker.org#6", loc));
+	CHECK(redir("HTTP/1.0 302 Found\r\nLOCATION:http://95.167.13.50:80/\r\n\r\n", "porno365.plus", loc));
+	/* the site's own redirects are no stub */
+	CHECK(!redir("HTTP/1.1 301 Moved Permanently\r\nLocation: https://porno365.plus/categories\r\n\r\n", "porno365.plus", loc));
+	CHECK(!*loc);
+	CHECK(!redir("HTTP/1.1 301 Moved\r\nLocation: https://www.example.com/\r\n\r\n", "example.com", loc));
+	CHECK(!redir("HTTP/1.1 302 Found\r\nLocation: /login\r\n\r\n", "example.com", loc));
+	CHECK(!redir("HTTP/1.1 302 Found\r\nLocation: https://cdn.example.com/a\r\n\r\n", "static.example.com", loc));
+	/* not a redirect, not HTTP, no host */
+	CHECK(!redir("HTTP/1.1 200 OK\r\nLocation: http://other.org/\r\n\r\n", "example.com", loc));
+	CHECK(!redir("\x16\x03\x03\x00\x10", "example.com", loc));
+	CHECK(!redir("HTTP/1.1 302 Found\r\nLocation: http://other.org/\r\n\r\n", "", loc));
+	CHECK(redir("HTTP/1.1 302 Found\r\nLocation: //stub.provider.net/x\r\n\r\n", "site.org", loc));
+	CHECK(!strcmp(loc, "stub.provider.net"));
+
+	/* a redirect is a proof: the lock made of it goes at once (unlock n -4) */
+	orch_pool *p = orch_pool_create("http", NULL, 7);
+	int a = orch_strategy_add(p, "split", ORCH_TIER_STOCK);
+	orch_strategy_add(p, "fake", ORCH_TIER_STOCK);
+	for (int i = 0; i < 3; i++) orch_report(p, "porno365.plus", a, true, 100 + i);
+	CHECK(orch_host_lock(p, "porno365.plus") == a);
+	orch_report_proof(p, "porno365.plus", a, false, ORCH_PROOF_REDIRECT, 110);
+	orch_report_proof(p, "porno365.plus", a, false, ORCH_PROOF_REDIRECT, 111);
+	CHECK(orch_host_lock(p, "porno365.plus") < 0);
+	CHECK(orch_choose(p, "porno365.plus", 112) != a);
+	orch_pool_destroy(p);
+}
+
 int main(void)
 {
 	test_quic_packets();
@@ -671,6 +710,7 @@ int main(void)
 	test_server_network();
 	test_lock_fails_on_one_network();
 	test_block_kind_learning();
+	test_http_dpi_redirect();
 	test_engine_mark();
 	test_host_failed();
 	test_browser_refused_answer();
