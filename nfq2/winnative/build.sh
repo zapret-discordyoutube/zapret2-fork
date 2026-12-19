@@ -108,6 +108,9 @@ done
 $TRIPLE-clang $CFLAGS -c "$W/compat.c" -o "$OBJ/winnative_compat.o"
 $TRIPLE-clang $CFLAGS -c "$W/args.c" -o "$OBJ/winnative_args.o"
 $TRIPLE-clang $CFLAGS -include "$W/compat.h" -I"$W/include" -Iwindows -c "$W/batch.c" -o "$OBJ/winnative_batch.o"
+# the incoming data of downloads sniffed by a second handle, not diverted (split.c; started by winws2 only, batch.c of
+# both engines calls into it)
+$TRIPLE-clang $CFLAGS -Iwindows -c "$W/split.c" -o "$OBJ/winnative_split.o"
 # built-in Lua modules of --interpreter mode (luaposix, linenoise) over the posix layer of compat.c; winws2 only
 if [ "$WN_ENGINE" = winws2 ]; then
 	for f in lua_posix/ext/posix.c lua_linenoise/*.c lua_linenoise/encodings/*.c; do
@@ -134,8 +137,6 @@ if [ "$WN_ENGINE" = winws2 ]; then
 	# a closed server address replaced by a working one of the same operator (redirect.c, WN_REDIRECT)
 	$TRIPLE-clang $CFLAGS -c "$W/redirect.c" -o "$OBJ/winnative_redirect.o"
 	$TRIPLE-clang $CFLAGS -c "$W/redirect_core.c" -o "$OBJ/winnative_redirect_core.o"
-	# the incoming data of downloads sniffed by a second handle, not diverted (split.c)
-	$TRIPLE-clang $CFLAGS -Iwindows -c "$W/split.c" -o "$OBJ/winnative_split.o"
 	WRAP="$WRAP -Wl,--wrap=dpi_desync_packet"
 fi
 

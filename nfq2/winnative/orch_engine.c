@@ -1563,7 +1563,8 @@ static void orch_packet(oprofile *op, const t_lua_desync_context *ctx)
 			/* a server on a Russian service's network: a new site tries "no bypass" first (TCP only: QUIC and UDP
 			 * protocols keep the usual choice) */
 			if (home_path[0] && !nhome4 && !nhome6 && time(NULL) - home_read_at >= 60) load_home(home_path);
-			c->strat = dis->tcp && (nhome4 || nhome6) && c->ip[0] && ip_home(c->ip)
+			/* TCP and QUIC (vkuserphoto.ru QUIC got a bypass strategy and "no answer", owner PC 2026-12-19) */
+			c->strat = (nhome4 || nhome6) && c->ip[0] && ip_home(c->ip)
 				? orch_choose_home(op->pool, c->host, c->net, now_wall())
 				: orch_choose_net(op->pool, c->host, c->net, now_wall());
 			quiet_now = false;
