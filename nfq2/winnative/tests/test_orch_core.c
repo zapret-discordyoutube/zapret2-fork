@@ -687,6 +687,12 @@ static void test_http_dpi_redirect(void)
 	CHECK(!redir("HTTP/1.1 302 Found\r\nLocation: http://other.org/\r\n\r\n", "", loc));
 	CHECK(redir("HTTP/1.1 302 Found\r\nLocation: //stub.provider.net/x\r\n\r\n", "site.org", loc));
 	CHECK(!strcmp(loc, "stub.provider.net"));
+	/* the site's own mirror (owner PC 2026-12-19): the name of the site is in the new host */
+	CHECK(!redir("HTTP/1.1 302 Found\r\nLocation: https://2porno365.vip/\r\n\r\n", "porno365.plus", loc));
+	CHECK(!redir("HTTP/1.1 301 Moved\r\nLocation: http://go.porno365x.fun/\r\n\r\n", "porno365.sexy", loc));
+	CHECK(!redir("HTTP/1.1 302 Found\r\nLocation: https://rutracker.net/forum/\r\n\r\n", "rutracker.org", loc));
+	/* a short name is no proof of a mirror */
+	CHECK(redir("HTTP/1.1 302 Found\r\nLocation: http://blocked.vk.ru/\r\n\r\n", "vk.com", loc));
 
 	/* a redirect is a proof: the lock made of it goes at once (unlock n -4) */
 	orch_pool *p = orch_pool_create("http", NULL, 7);

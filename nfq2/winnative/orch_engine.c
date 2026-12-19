@@ -1249,8 +1249,10 @@ static void orch_packet(oprofile *op, const t_lua_desync_context *ctx)
 					conn_finish(c, false, "alert");
 				/* the first answer to a plain HTTP request sends the browser to another site: the provider's stub page
 				 * (http://blocked.mgts.ru/ for porno365.plus 2026-12-19 came in 3-5 ms and was taken for a success) */
-				else if (c->in_data == 1 && orch_http_dpi_redirect(dis->data_payload, dis->len_payload,
-					c->sni[0] ? c->sni : c->host, report_loc, sizeof(report_loc)))
+				/* and it looks like the filter, not the server: tiny or instant (the stub of MGTS: 69 bytes in 4-6 ms; a
+				 * site's own redirect came in 51-417 ms with 343-441 bytes) */
+				else if (c->in_data == 1 && (dis->len_payload < 300 || (c->t_out_ms && ms - c->t_out_ms <= 30)) &&
+					orch_http_dpi_redirect(dis->data_payload, dis->len_payload, c->sni[0] ? c->sni : c->host, report_loc, sizeof(report_loc)))
 				{
 					conn_finish(c, false, "dpi_redirect");
 					report_loc[0] = 0;

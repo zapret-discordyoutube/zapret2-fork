@@ -1129,6 +1129,23 @@ bool orch_http_dpi_redirect(const uint8_t *data, size_t len, const char *host, c
 	site_of(host, hl, a, sizeof(a));
 	site_of(h, (size_t)(he - h), b, sizeof(b));
 	bool stub = *a && *b && strcmp(a, b) != 0;
+	/* a blocked site often sends its visitors to a new mirror itself (porno365.plus -> 2porno365.vip, porno365.sexy ->
+	 * go.porno365x.fun on the owner's PC 2026-12-19): the name of the site in the new host is the site's own redirect */
+	if (stub)
+	{
+		const char *dot = strchr(a, '.');
+		size_t ll = dot ? (size_t)(dot - a) : strlen(a);
+		char label[64], lh[ORCH_HOST_MAX];
+		if (ll >= 4 && ll < sizeof(label))
+		{
+			memcpy(label, a, ll);
+			label[ll] = 0;
+			size_t n = (size_t)(he - h) < sizeof(lh) - 1 ? (size_t)(he - h) : sizeof(lh) - 1;
+			for (size_t i = 0; i < n; i++) lh[i] = (char)((h[i] >= 'A' && h[i] <= 'Z') ? h[i] + 32 : h[i]);
+			lh[n] = 0;
+			if (strstr(lh, label)) stub = false;
+		}
+	}
 	if (stub && loc && loc_cap)
 	{
 		size_t n = (size_t)(he - h) < loc_cap - 1 ? (size_t)(he - h) : loc_cap - 1;
