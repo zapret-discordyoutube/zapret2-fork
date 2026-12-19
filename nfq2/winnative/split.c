@@ -34,7 +34,8 @@
 #define SNIFF_PRED "(inbound and ((tcp and tcp.PayloadLength>0 and !tcp.Syn and !tcp.Rst and !tcp.Fin) or (udp and udp.SrcPort!=53)))"
 #define DIVERT_PRED "(outbound or (!tcp and !udp) or (tcp and (tcp.PayloadLength==0 or tcp.Syn or tcp.Rst or tcp.Fin)) or (udp and udp.SrcPort==53))"
 
-#define Q_BATCHES 512
+/* 64 batches of ~100 KB: the engine's backlog of copies stays under ~7 MB (512 made winws2 54-63 MB on the owner's PC) */
+#define Q_BATCHES 64
 #define B_PKTS 64
 #define B_BYTES (64 * 1500)
 
