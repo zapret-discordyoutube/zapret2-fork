@@ -1110,6 +1110,19 @@ static bool udp_peer_offline(const oconn *c, uint64_t ms)
 	return false;
 }
 
+/* another flow of the same UDP "site" (a peer's other address or port) is answering right now: this one went quiet
+ * because the program moved to that path (Tailscale picks one of a peer's endpoints and keeps pinging the others a
+ * little; owner's PC 2026-12-20: 2a00:1370:8186::/48 «udp_cut» twice while the peer answered on another path) */
+static bool udp_other_path_alive(const oconn *c, uint64_t ms)
+{
+	oconn *o, *tmp;
+	HASH_ITER(hh, conns, o, tmp)
+		if (o != c && o->udp && o->op == c->op && o->t_last_in_ms + UDP_CUT_MS >= ms && !strcmp(o->host, c->host) &&
+		    (strcmp(o->ip, c->ip) || o->port != c->port))
+			return true;
+	return false;
+}
+
 static void udp_fail_rotate(oconn *c, const char *why)
 {
 	if (udp_peer_offline(c, now_ms())) { conn_drop(c); return; }
@@ -1404,7 +1417,11 @@ static void purge(time_t now)
 			else if (c->udp && c->op->udp_hold)
 			{
 				/* answered, then silent while the program kept sending: the first packets passed, the flow was cut */
-				if (c->out_since_in >= 2 && ms - c->t_last_in_ms >= UDP_CUT_MS) conn_finish(c, false, "udp_cut");
+				if (c->out_since_in >= 2 && ms - c->t_last_in_ms >= UDP_CUT_MS)
+				{
+					if (udp_other_path_alive(c, ms)) conn_drop(c);
+					else conn_finish(c, false, "udp_cut");
+				}
 				/* a short exchange that ended by itself (a query and its answer, nothing left unanswered) */
 				else if (!c->out_since_in && ms - c->t_in_ms >= (uint64_t)c->op->udp_hold && ms - c->t_last_in_ms >= UDP_CUT_MS)
 					conn_finish(c, true, "udp_answer");
