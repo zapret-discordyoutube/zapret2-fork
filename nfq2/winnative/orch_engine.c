@@ -72,6 +72,15 @@ void __real_lua_shutdown(void);
  * 2026-12-18: 6 strategies in 4 s on 35.217.3.191:50005, all "no answer", among them the one that passed
  * the voice server's own discovery packet from the first packet). The next call gets the next strategy */
 #define UDP_ROTATE_MAX 0
+/* games and other UDP (pool «unknown», WireGuard): the first answer proves little. A game server answers the first
+ * small packets of anyone (QoS ping, connection challenge) and the filter may cut the flow right after them: the log
+ * said «есть ответ» while Fortnite did not work (owner 2026-12-20). Such a flow is a success only when the exchange
+ * keeps going UDP_HOLD_MS after the first answer with UDP_HOLD_IN answers, or ends by itself with nothing unanswered;
+ * answered and then silent for UDP_CUT_MS while the program kept sending is a failure («udp_cut»).
+ * Voice (discord, stun) keeps the first-answer rule: a voice server is silent while nobody speaks (2026-12-19). */
+#define UDP_HOLD_MS 3000
+#define UDP_HOLD_IN 3
+#define UDP_CUT_MS 3000
 #define MAX_PROFILES 64
 #define MAX_POOLS 16
 
@@ -83,6 +92,7 @@ typedef struct {
 	orch_pool *pool;
 	int nld, success_bytes, tcp_out, retrans, udp_out, udp_in;
 	int rotate;                /* rotations of a UDP flow without an answer (calls: stun, discord), 0 none */
+	int udp_hold;              /* ms a UDP exchange must keep going to be a success (UDP_HOLD_MS), 0 = first answer */
 	unsigned dns_drop_n;       /* dns pool: func_n of the lone "drop" instance that throws away forged answers, 0 none */
 	/* judge=start: an unknown protocol on any port (the tcp_other pool): only the start of a connection is judged, the
 	 * server answered or not. A VPN tunnel (Throne/VLESS to xmfhlpy.com:11371, another user 2026-12-19) keeps one
@@ -145,6 +155,7 @@ typedef struct oconn_s {
 	uint32_t in_hi;
 	bool in_hi_set;
 	int rotations;               /* strategies this UDP flow went through (udp_fail_rotate) */
+	int out_since_in;            /* UDP packets the program sent since the server last answered (udp_cut) */
 	bool udp;
 	char net[48];                /* server network of a named site ("92.123.0.0/16"), "" for sites known by address */
 	char sni[ORCH_HOST_MAX];     /* the full name the browser asked for (the key is cut to nld parts) */
@@ -649,6 +660,7 @@ static oprofile *profile_get(const struct desync_profile *dp)
 			{
 				const char *k = key && *key ? key : "tls";
 				op->rotate = arg_int(f, "rotate", UDP_ROTATE_MAX);
+				op->udp_hold = arg_int(f, "udp_hold", !strcmp(k, "unknown") || !strcmp(k, "wireguard") ? UDP_HOLD_MS : 0);
 			}
 			if (op->pool)
 			{
@@ -1389,6 +1401,14 @@ static void purge(time_t now)
 					report_off = 0;
 				}
 			}
+			else if (c->udp && c->op->udp_hold)
+			{
+				/* answered, then silent while the program kept sending: the first packets passed, the flow was cut */
+				if (c->out_since_in >= 2 && ms - c->t_last_in_ms >= UDP_CUT_MS) conn_finish(c, false, "udp_cut");
+				/* a short exchange that ended by itself (a query and its answer, nothing left unanswered) */
+				else if (!c->out_since_in && ms - c->t_in_ms >= (uint64_t)c->op->udp_hold && ms - c->t_last_in_ms >= UDP_CUT_MS)
+					conn_finish(c, true, "udp_answer");
+			}
 			else if (c->t_last_in_ms && ms - c->t_last_in_ms >= QUIET_MS)
 			{
 				/* the answer stopped. inside a TLS record : the stream was cut (the 16 KB block);
@@ -1770,8 +1790,8 @@ static void orch_packet(oprofile *op, const t_lua_desync_context *ctx)
 		uint64_t ms = now_ms();
 		c->udp = true;
 		if (!in && !c->out_data && orch_quic_initial(dis->data_payload, dis->len_payload)) c->quic = true;
-		if (in) { c->in_data++; c->in_bytes += dis->len_payload; if (!c->t_in_ms) c->t_in_ms = ms; c->t_last_in_ms = ms; }
-		else { c->out_data++; c->out_bytes += dis->len_payload; if (!c->t_out_ms) c->t_out_ms = ms; }
+		if (in) { c->in_data++; c->in_bytes += dis->len_payload; if (!c->t_in_ms) c->t_in_ms = ms; c->t_last_in_ms = ms; c->out_since_in = 0; }
+		else { c->out_data++; c->out_bytes += dis->len_payload; if (!c->t_out_ms) c->t_out_ms = ms; c->out_since_in++; }
 		if (c->quic)
 		{
 			/* QUIC works when the server sends 1-RTT data; the first answer alone is only the handshake */
@@ -1788,7 +1808,8 @@ static void orch_packet(oprofile *op, const t_lua_desync_context *ctx)
 			/* judged once, by the first answer. No watch for a call "going quiet" later: the voice server says nothing
 			 * while nobody else speaks, 12 s of silence came in a call whose ping stayed at 40 ms (owner 2026-12-19,
 			 * 22.0.1.31-32 "call cut" lines were all false) */
-			conn_finish(c, true, "udp_answer");
+			if (!op->udp_hold) conn_finish(c, true, "udp_answer");
+			else if (c->in_data >= UDP_HOLD_IN && ms - c->t_in_ms >= (uint64_t)op->udp_hold) conn_finish(c, true, "udp_sustained");
 		}
 		else if (c->out_data >= op->udp_out && ms - c->t_out_ms >= UDP_ANSWER_MS) udp_fail_rotate(c, "udp_no_answer");
 	}
