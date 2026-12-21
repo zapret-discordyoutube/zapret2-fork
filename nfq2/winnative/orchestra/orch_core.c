@@ -50,6 +50,7 @@ typedef struct host {
 	int down;            /* a server's record: failures in a row */
 	char ok_srv[64];     /* the server that answered last, and when: a failure of another one is that server's own */
 	double ok_t;
+	double alert_t;      /* the last refusal by TLS alert that was counted against a proven strategy (orch_alert_counts) */
 	bool pinned;         /* lock set by the user : never dropped by failures or a DPI change */
 	bool home;           /* seen on a Russian service's network (orch_choose_home): no bypass is the best strategy here */
 	bool dirty;
@@ -1179,6 +1180,16 @@ bool orch_host_stat(orch_pool *p, const char *name, int idx, double now, double 
 	if (!h || idx < 0 || idx >= h->cap) return false;
 	double f = h->t < 0 ? 1.0 : decay_factor(p, h->t, now);
 	*ok = h->ok[idx] * f; *fail = h->fail[idx] * f;
+	return true;
+}
+
+bool orch_alert_counts(orch_pool *p, const char *name, int idx, double now)
+{
+	double ok, fail;
+	host_t *h = host_get(p, name, false);
+	if (!h || !orch_host_stat(p, name, idx, now, &ok, &fail) || ok < ORCH_ALERT_PROVEN) return true;
+	if (h->alert_t > 0 && now >= h->alert_t && now - h->alert_t < ORCH_ALERT_PAUSE_S) return false;
+	h->alert_t = now;
 	return true;
 }
 

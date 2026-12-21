@@ -110,6 +110,12 @@ void orch_server(orch_pool *p, const char *server);
 bool orch_server_held(const orch_pool *p);
 /* the server the last orch_server() named has a memory of its own */
 bool orch_server_apart(orch_pool *p, const char *host);
+/* a TLS alert as the first answer, to a strategy that has opened this site many times: the server itself refuses (doh.sb in a
+ * user's log 2026-12-22 answered so to "pass", to a foreign name and to 50 strategies; the lock with 3776 successes was gone
+ * in a second). Such a failure counts once a minute, so only a refusal that lasts takes the lock away. False: not counted */
+bool orch_alert_counts(orch_pool *p, const char *host, int idx, double now);
+#define ORCH_ALERT_PROVEN 5.0
+#define ORCH_ALERT_PAUSE_S 60.0
 #define ORCH_SERVER_FAILS 2
 #define ORCH_SERVER_FRESH_S 1800.0
 

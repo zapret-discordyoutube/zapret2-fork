@@ -1179,6 +1179,23 @@ static void test_fake_or_the_rest_of_the_hello(void)
 }
 
 /* googlevideo.com, users' logs 2026-12-22: thousands of servers under one name, the provider closes them one by one */
+static void test_a_refusing_server_does_not_burn_a_proven_strategy(void)
+{
+	orch_pool *p = pool_new(6, 0);
+	for (int i = 0; i < 12; i++) orch_report(p, "doh.sb", 3, true, 100 + i);
+	CHECK(orch_host_lock(p, "doh.sb") == 3);
+	int counted = 0;
+	for (int i = 0; i < 40; i++) /* eleven connections a second, all refused */
+		if (orch_alert_counts(p, "doh.sb", 3, 200 + i * 0.1)) { counted++; orch_report(p, "doh.sb", 3, false, 200 + i * 0.1); }
+	CHECK(counted == 1 && orch_host_lock(p, "doh.sb") == 3);
+	for (int i = 1; i < 6; i++) /* a refusal that lasts for minutes: the usual search */
+		if (orch_alert_counts(p, "doh.sb", 3, 200 + i * 61.0)) orch_report(p, "doh.sb", 3, false, 200 + i * 61.0);
+	CHECK(orch_host_lock(p, "doh.sb") != 3);
+	CHECK(orch_alert_counts(p, "doh.sb", 1, 600) && orch_alert_counts(p, "doh.sb", 1, 600.1)); /* a new strategy is judged */
+	CHECK(orch_alert_counts(p, "new.example", 1, 600));
+	orch_pool_destroy(p);
+}
+
 static void test_a_server_of_its_own(void)
 {
 	for (int apart = 0; apart < 2; apart++)
@@ -1239,6 +1256,7 @@ static void test_a_server_of_its_own(void)
 
 int main(void)
 {
+	test_a_refusing_server_does_not_burn_a_proven_strategy();
 	test_a_server_of_its_own();
 	test_fake_or_the_rest_of_the_hello();
 	test_own_networks();

@@ -319,6 +319,7 @@ bool wn_out_if(unsigned *idx, unsigned *sub);
 void wn_send_in(const uint8_t *pkt, size_t len, unsigned idx, unsigned sub);
 size_t wn_make_refusal(const uint8_t *pkt, size_t len, uint8_t *out, size_t cap);
 static bool report_refused;
+static int report_alert; /* the code of the server's TLS alert (RFC 8446 6.2), 0 none */
 
 static bool has_spare_servers(const oconn *c)
 {
@@ -472,6 +473,8 @@ static void on_event(void *ud, const orch_event *ev)
 		len += snprintf(line + len, sizeof(line) - len, ",\"ping\":%d,\"pings\":%d,\"pongs\":%d,\"silent\":%lld",
 			report_conn->vpong ? report_conn->vrtt : -1, report_conn->vping, report_conn->vpong,
 			report_conn->t_last_in_ms ? (long long)(now_ms() - report_conn->t_last_in_ms) : -1LL);
+	if (report_alert && ev->kind == ORCH_EV_FAIL && len > 0 && (size_t)len < sizeof(line))
+		len += snprintf(line + len, sizeof(line) - len, ",\"alert\":%d", report_alert);
 	if (report_refused && ev->kind == ORCH_EV_FAIL && len > 0 && (size_t)len < sizeof(line))
 		len += snprintf(line + len, sizeof(line) - len, ",\"refused\":1");
 	if (report_off > 0 && ev->kind == ORCH_EV_FAIL && len > 0 && (size_t)len < sizeof(line))
@@ -2234,6 +2237,35 @@ static void refused_say(const oconn *c)
 	said[i].n = 0;
 }
 
+/* the server refuses the connections itself (orch_alert_counts): one line per site in five minutes, with the number held */
+static void alert_say(const oconn *c, int code)
+{
+	static struct { char host[ORCH_HOST_MAX]; time_t t; int n; } said[16];
+	static int next;
+	time_t now = time(NULL);
+	int i;
+	for (i = 0; i < 16 && !(said[i].t && !strcmp(said[i].host, c->host)); i++);
+	if (i == 16)
+	{
+		i = next;
+		next = (next + 1) % 16;
+		memset(&said[i], 0, sizeof(said[i]));
+		snprintf(said[i].host, sizeof(said[i].host), "%s", c->host);
+	}
+	said[i].n++;
+	if (now - said[i].t < 300) return;
+	char host[ORCH_HOST_MAX * 2], app[100], strat[ORCH_ID_MAX * 2], line[700];
+	json_str(host, sizeof(host), c->host);
+	json_str(app, sizeof(app), c->app);
+	json_str(strat, sizeof(strat), orch_strategy_id(c->op->pool, c->strat));
+	snprintf(line, sizeof(line), "{\"t\":%.0f,\"ev\":\"srv_refuses\",\"pool\":\"%s\",\"host\":\"%s\",\"strategy\":\"%s\",\"ok\":0,\"fail\":0,\"n\":%d,\"alert\":%d,\"ip\":\"%s\",\"port\":%u,\"app\":\"%s\"}",
+		now_wall(), orch_pool_key(c->op->pool), host, strat, said[i].n, code, c->ip, (unsigned)c->port, app);
+	DLOG("orchestra: %s\n", line);
+	orch_events_put(line);
+	said[i].t = now;
+	said[i].n = 0;
+}
+
 static void orch_packet(oprofile *op, const t_lua_desync_context *ctx)
 {
 	const t_ctrack *ct = ctx->ctrack;
@@ -2439,7 +2471,19 @@ static void orch_packet(oprofile *op, const t_lua_desync_context *ctx)
 				tls_feed(c, ntohl(dis->tcp->th_seq), dis->data_payload, dis->len_payload);
 				/* TLS alert record as the first answer : the server or the DPI refused the hello */
 				if (c->in_data == 1 && dis->data_payload[0] == 0x15 && dis->len_payload >= 7)
-					conn_finish(c, false, "alert");
+				{
+					if (orch_alert_counts(c->op->pool, c->host, c->strat, now_wall()))
+					{
+						report_alert = dis->data_payload[6];
+						conn_finish(c, false, "alert");
+						report_alert = 0;
+					}
+					else
+					{
+						alert_say(c, dis->data_payload[6]);
+						conn_drop(c);
+					}
+				}
 				/* TLS 1.2: the server's plain fatal alert after the browser's key exchange and Finished - the server
 				 * could not check the Finished, its transcript differs: a fake of the strategy reached it inside the
 				 * hello (curl over schannel to google.com on win10 2026-12-21, tcp_ts fooling without TCP timestamps) */
