@@ -983,8 +983,30 @@ static void test_failures_while_the_address_is_down_are_not_counted(void)
 	orch_pool_destroy(p);
 }
 
+static void test_own_networks(void)
+{
+	/* owner log 2026-12-21: the PC's own 2a00:1370:8186:18d3::/64 (MGTS) went through the strategies */
+	orch_own_nets o;
+	memset(&o, 0, sizeof(o));
+	const uint8_t own[16] = { 0x2a,0x00,0x13,0x70,0x81,0x86,0x18,0xd3, 0x9c,0xd2,0x3e,0x62,0xa3,0xbd,0x95,0x46 };
+	const uint8_t vm[16] = { 0x2a,0x00,0x13,0x70,0x81,0x86,0x18,0xd3, 0x02,0x15,0x5d,0xff,0xfe,0x01,0x08,0x06 };
+	const uint8_t site[16] = { 0x2a,0x00,0x14,0x50,0x40,0x01,0x0c,0x21, 0,0,0,0,0,0,0,0x54 };
+	const uint8_t ula[16] = { 0xfd,0x7a,0x11,0x5c,0xa1,0xe0,0,0, 0,0,0,0,0xa9,0x37,0xdd,0x2f };
+	orch_own_add6(&o, own);
+	orch_own_add6(&o, own);   /* the same /64 twice : one entry */
+	orch_own_add6(&o, ula);   /* not global unicast : not added (fc00::/7 is local anyway) */
+	CHECK(o.n6 == 1);
+	CHECK(orch_own_has6(&o, own));
+	CHECK(orch_own_has6(&o, vm));    /* a machine of the same home /64 */
+	CHECK(!orch_own_has6(&o, site)); /* a site on the internet */
+	orch_own_add4(&o, 0x5B6C1A2Bu);
+	CHECK(orch_own_has4(&o, 0x5B6C1A2Bu));
+	CHECK(!orch_own_has4(&o, 0x5B6C1A2Cu));
+}
+
 int main(void)
 {
+	test_own_networks();
 	test_quic_packets();
 	test_quic_off();
 	test_quic_stuck_is_short();

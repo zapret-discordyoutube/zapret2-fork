@@ -1306,3 +1306,36 @@ bool orch_load_host_speed(orch_pool *p, const char *name, int idx, double ms, in
 	if (kbs > 0 && nkbs > 0) { h->rate[idx] = (float)log2(kbs); h->nrate[idx] = (uint8_t)(nkbs > 255 ? 255 : nkbs); }
 	return true;
 }
+
+/* own networks (orch_core.h) */
+void orch_own_add6(orch_own_nets *o, const uint8_t addr[16])
+{
+	if (!o || !addr || (addr[0] & 0xE0) != 0x20 || o->n6 >= ORCH_OWN_MAX) return;  /* 2000::/3 : global unicast */
+	for (int i = 0; i < o->n6; i++)
+		if (!memcmp(o->net6[i], addr, 8)) return;
+	memcpy(o->net6[o->n6++], addr, 8);
+}
+
+void orch_own_add4(orch_own_nets *o, uint32_t ip)
+{
+	if (!o || !ip || o->n4 >= ORCH_OWN_MAX) return;
+	for (int i = 0; i < o->n4; i++)
+		if (o->ip4[i] == ip) return;
+	o->ip4[o->n4++] = ip;
+}
+
+bool orch_own_has6(const orch_own_nets *o, const uint8_t addr[16])
+{
+	if (!o || !addr) return false;
+	for (int i = 0; i < o->n6; i++)
+		if (!memcmp(o->net6[i], addr, 8)) return true;
+	return false;
+}
+
+bool orch_own_has4(const orch_own_nets *o, uint32_t ip)
+{
+	if (!o) return false;
+	for (int i = 0; i < o->n4; i++)
+		if (o->ip4[i] == ip) return true;
+	return false;
+}

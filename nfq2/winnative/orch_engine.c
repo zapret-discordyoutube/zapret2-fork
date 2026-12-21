@@ -31,6 +31,8 @@
 #include "orchestra/orch_events.h"
 #include "orchestra/orch_store.h"
 #include <arpa/inet.h>
+#include <ifaddrs.h>
+#include <netinet/in.h>
 #include <ctype.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -972,14 +974,43 @@ static void flow_key(char *key, size_t size, const t_ctrack *ct, const struct di
 		*key = 0;
 }
 
+/* this computer's own networks (orch_core.h orch_own_nets) : read from the adapters, again every 30 s (a provider gives
+ * a new IPv6 prefix after a reconnect) */
+#define OWN_REFRESH_S 30
+static orch_own_nets own_nets;
+static time_t own_at;
+
+static void own_refresh(void)
+{
+	time_t now = time(NULL);
+	if (own_at && now - own_at < OWN_REFRESH_S && now >= own_at) return;
+	own_at = now;
+	struct ifaddrs *list = NULL;
+	if (getifaddrs(&list) || !list) return;
+	orch_own_nets fresh;
+	memset(&fresh, 0, sizeof(fresh));
+	for (struct ifaddrs *a = list; a; a = a->ifa_next)
+	{
+		if (!a->ifa_addr) continue;
+		if (a->ifa_addr->sa_family == AF_INET6)
+			orch_own_add6(&fresh, ((const struct sockaddr_in6 *)a->ifa_addr)->sin6_addr.s6_addr);
+		else if (a->ifa_addr->sa_family == AF_INET)
+			orch_own_add4(&fresh, ntohl(((const struct sockaddr_in *)a->ifa_addr)->sin_addr.s_addr));
+	}
+	freeifaddrs(list);
+	own_nets = fresh;
+}
+
 /* addresses that are not internet sites : the local network, loopback, link-local, multicast,
- * broadcast, carrier NAT. nothing to bypass there and nothing to learn : such connections pass as they are */
+ * broadcast, carrier NAT, this computer's own addresses and the /64 of its global IPv6 (the home network of a
+ * provider with IPv6). nothing to bypass there and nothing to learn : such connections pass as they are */
 static bool remote_is_local(const struct dissect *dis)
 {
+	own_refresh();
 	if (dis->ip)
 	{
 		uint32_t a = ntohl(dis->ip->ip_dst.s_addr);
-		return (a >> 24) == 0 || (a >> 24) == 10 || (a >> 24) == 127 ||
+		return orch_own_has4(&own_nets, a) || (a >> 24) == 0 || (a >> 24) == 10 || (a >> 24) == 127 ||
 			(a & 0xFFF00000) == 0xAC100000 ||   /* 172.16/12 */
 			(a & 0xFFFF0000) == 0xC0A80000 ||   /* 192.168/16 */
 			(a & 0xFFFF0000) == 0xA9FE0000 ||   /* 169.254/16 */
@@ -993,6 +1024,7 @@ static bool remote_is_local(const struct dissect *dis)
 		const uint8_t *b = dis->ip6->ip6_dst.s6_addr;
 		static const uint8_t loop[16] = { [15] = 1 };
 		return !memcmp(b, loop, 16) ||
+			orch_own_has6(&own_nets, b) ||      /* the /64 of this computer's own global IPv6 */
 			b[0] == 0xFF ||                     /* multicast */
 			(b[0] == 0xFE && (b[1] & 0xC0) == 0x80) || /* fe80::/10 link-local */
 			(b[0] & 0xFE) == 0xFC;              /* fc00::/7 unique local */

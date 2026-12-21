@@ -151,6 +151,22 @@ bool orch_host_pinned(orch_pool *p, const char *host);
 orch_config *orch_pool_config(orch_pool *p);
 void orch_load_pool_stat(orch_pool *p, int idx, double ok, double fail, double t);
 
+/* own networks : the /64 of this computer's global IPv6 addresses and its own IPv4 addresses. A provider with IPv6
+ * (MGTS) gives every home device a public address of one /64 : traffic inside it is the home network, not an internet
+ * site (owner log 2026-12-21: tailscaled's direct path to the PC's own address and to Hyper-V machines of the same /64
+ * went through the strategies and was "blocked" with 116 failures). orch_engine fills it from the adapters. */
+#define ORCH_OWN_MAX 16
+typedef struct {
+	uint8_t net6[ORCH_OWN_MAX][8];
+	int n6;
+	uint32_t ip4[ORCH_OWN_MAX];  /* host byte order */
+	int n4;
+} orch_own_nets;
+void orch_own_add6(orch_own_nets *o, const uint8_t addr[16]);  /* global unicast (2000::/3) only */
+void orch_own_add4(orch_own_nets *o, uint32_t ip);
+bool orch_own_has6(const orch_own_nets *o, const uint8_t addr[16]);
+bool orch_own_has4(const orch_own_nets *o, uint32_t ip);
+
 /* iteration for the store : hosts touched since the last call (dirty) */
 typedef struct {
 	const float *lat, *rate;     /* log2 of ms / KB/s (orch_report_speed) */
