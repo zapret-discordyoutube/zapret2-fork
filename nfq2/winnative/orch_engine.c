@@ -157,6 +157,12 @@ typedef struct oconn_s {
 	 * handshake made 1239 "complete" answers and a lock) */
 	uint32_t in_hi;
 	bool in_hi_set;
+	/* the browser began with a TLS hello: a server answer that is not TLS records is no answer to it (a DPI page, or
+	 * the engine lost the record boundaries), and the browser's abort of the handshake is seen by its shape
+	 * (tls_handshake_abort). ZAP-3928-FC25-0688 2026-12-21: google.com locked on a strategy whose fake reached the
+	 * server, 181 "successes" while the browser showed SSL_ERROR_BAD_MAC_READ */
+	bool tls_client;
+	bool out_after_in;           /* the browser sent data after the server first spoke */
 	int rotations;               /* strategies this UDP flow went through (udp_fail_rotate) */
 	int out_since_in;            /* UDP packets the program sent since the server last answered (udp_cut) */
 	bool udp;
@@ -202,12 +208,21 @@ static bool tls_incomplete(const oconn *c)
 #define REQ_MIN 180
 static bool answered(const oconn *c)
 {
-	return c->tls_off || c->in_after_req >= ANSWER_MIN;
+	/* tls_off means "not TLS, any answer counts" - only for a connection that did not begin with a TLS hello */
+	return (c->tls_off && !c->tls_client) || c->in_after_req >= ANSWER_MIN;
 }
 static void tls_feed(oconn *c, uint32_t seq, const uint8_t *p, size_t len)
 {
 	if (c->tls_off || !len) return;
-	if (!c->in_next_set) { c->in_next = seq; c->in_next_set = true; }
+	if (!c->in_next_set)
+	{
+		/* the answer starts right after the server's SYN-ACK: taking the first data packet seen instead started the
+		 * record count in the middle of a record when the first segment came late or by another path, and the next
+		 * byte was taken for "not TLS" (tls_off) */
+		uint32_t s0 = c->ct ? c->ct->pos.server.seq0 : 0;
+		c->in_next = s0 && (int32_t)(seq - (s0 + 1)) >= 0 && seq - (s0 + 1) < 0x10000 ? s0 + 1 : seq;
+		c->in_next_set = true;
+	}
 	/* only in-order data is followed; a retransmitted or early segment is skipped */
 	if (seq != c->in_next)
 	{
@@ -1093,6 +1108,20 @@ static bool client_fatal_alert(const uint8_t *p, size_t len)
 	return len >= 7 && p[0] == 0x15 && p[1] == 0x03 && p[3] == 0 && p[4] == 2 && p[5] == 2;
 }
 
+/* TLS 1.3: the browser's first data after the server's hello is a single encrypted record of 19 bytes (an alert:
+ * 2 bytes, its type byte, a 16-byte tag), maybe after the compatibility change_cipher_spec. Its Finished is 53 bytes
+ * and more, so a 19-byte record before it is the handshake aborted: the browser could not read the server's
+ * encrypted hello - its keys differ, because a fake of the strategy reached the server inside the ClientHello
+ * (SSL_ERROR_BAD_MAC_READ, ERR_SSL_PROTOCOL_ERROR). A close_notify of an idle connection is 19 bytes too, but comes
+ * after the Finished, never first */
+static bool tls_handshake_abort(const oconn *c, const uint8_t *p, size_t len)
+{
+	if (!c->tls_client || !c->in_data || c->out_after_in) return false;
+	size_t i = 0;
+	if (len >= 6 && p[0] == 0x14 && p[1] == 0x03 && p[3] == 0 && p[4] == 1) i = 6;
+	return len - i == 24 && p[i] == 0x17 && p[i + 1] == 0x03 && p[i + 3] == 0 && p[i + 4] == 19;
+}
+
 static void addr_blocked_check(oconn *c, bool silent);
 static bool addr_silence(oconn *c, bool silent);
 
@@ -1928,6 +1957,14 @@ static void orch_packet(oprofile *op, const t_lua_desync_context *ctx)
 				/* TLS alert record as the first answer : the server or the DPI refused the hello */
 				if (c->in_data == 1 && dis->data_payload[0] == 0x15 && dis->len_payload >= 7)
 					conn_finish(c, false, "alert");
+				/* TLS 1.2: the server's plain fatal alert after the browser's key exchange and Finished - the server
+				 * could not check the Finished, its transcript differs: a fake of the strategy reached it inside the
+				 * hello (curl over schannel to google.com on win10 2026-12-21, tcp_ts fooling without TCP timestamps) */
+				else if (c->tls_client && !answered(c) && client_fatal_alert(dis->data_payload, dis->len_payload))
+				{
+					if (c->strat == orch_strategy_find(c->op->pool, "pass")) conn_drop(c);
+					else conn_finish(c, false, "alert");
+				}
 				/* an unknown protocol: the server answered the client's first data, the path is open (see start_only);
 				 * what the connection does later is its own business, not the strategy's */
 				else if (op->start_only && c->out_data)
@@ -1984,7 +2021,8 @@ static void orch_packet(oprofile *op, const t_lua_desync_context *ctx)
 			uint32_t seq = ntohl(dis->tcp->th_seq), end = seq + (uint32_t)dis->len_payload;
 			if (c->out_end_set && (int32_t)(end - c->out_end) <= 0)
 				c->retrans++;
-			else if (c->in_data && client_fatal_alert(dis->data_payload, dis->len_payload))
+			else if ((c->in_data && client_fatal_alert(dis->data_payload, dis->len_payload)) ||
+			         tls_handshake_abort(c, dis->data_payload, dis->len_payload))
 			{
 				/* with no bypass there is no fake that could reach the server: the browser refused for its own reasons
 				 * (mdd.yandex.net, vtb.ru 2026-12-19 got "a fake broke the connection" on pass) - no verdict */
@@ -1994,6 +2032,9 @@ static void orch_packet(oprofile *op, const t_lua_desync_context *ctx)
 			}
 			else
 			{
+				if (!c->out_data && dis->len_payload >= 3 && dis->data_payload[0] == 0x16 && dis->data_payload[1] == 0x03)
+					c->tls_client = true;
+				if (c->in_data) c->out_after_in = true;
 				c->out_end = end;
 				c->out_end_set = true;
 				c->out_data++;
