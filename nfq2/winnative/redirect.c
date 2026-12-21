@@ -157,9 +157,27 @@ static void send_reset(const char *ifin, const uint8_t *pkt, size_t len)
 	windivert_send(rst, n, &wa);
 }
 
+/* the interface of the packet under way ("" for one that comes in), and a reset for the client's side made earlier */
+static const char *out_if;
+bool wn_out_if(unsigned *idx, unsigned *sub)
+{
+	return out_if && *out_if && sscanf(out_if, "%u.%u", idx, sub) == 2;
+}
+void wn_send_in(const uint8_t *pkt, size_t len, unsigned idx, unsigned sub)
+{
+	WINDIVERT_ADDRESS wa;
+	memset(&wa, 0, sizeof(wa));
+	wa.Network.IfIdx = idx;
+	wa.Network.SubIfIdx = sub;
+	wa.IPv6 = (pkt[0] >> 4) == 6;
+	wa.IPChecksum = wa.TCPChecksum = wa.UDPChecksum = 1;
+	windivert_send(pkt, len, &wa);
+}
+
 uint8_t __wrap_dpi_desync_packet(uint32_t fwmark, const char *ifin, const char *ifout, const uint8_t *data_pkt, size_t len_pkt, uint8_t *mod_pkt, size_t *len_mod_pkt)
 {
 	wn_rst_want = false;
+	out_if = ifout;
 	orch_voice_hook(data_pkt, len_pkt, ifout && *ifout);
 	uint8_t v = redirect_packet(fwmark, ifin, ifout, data_pkt, len_pkt, mod_pkt, len_mod_pkt);
 	if (wn_rst_want)

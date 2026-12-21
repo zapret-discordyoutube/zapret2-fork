@@ -1178,8 +1178,68 @@ static void test_fake_or_the_rest_of_the_hello(void)
 	CHECK(!orch_ack_extra(s + 2000, s, s + 1448, 0));      /* no header: a full packet may have a next one */
 }
 
+/* googlevideo.com, users' logs 2026-12-22: thousands of servers under one name, the provider closes them one by one */
+static void test_a_server_of_its_own(void)
+{
+	for (int apart = 0; apart < 2; apart++)
+	{
+		orch_pool *p = pool_new(12, 0);
+		const char *A = "74.125.8.0/24", *B = "173.194.165.0/24", *gv = "googlevideo.com";
+		signed char hint[12] = {0};
+		hint[10] = 4; /* works for other people on that subnet; an experimental one here */
+#define SRV(x) orch_server(p, apart ? (x) : "")
+		SRV(A);
+		for (int i = 0; i < 4; i++) orch_report(p, gv, 5, true, 1 + i);
+		CHECK(orch_host_lock(p, gv) == 5);
+		SRV(B);
+		int seen10 = 0;
+		for (int i = 0; i < 9; i++)
+		{
+			int s = orch_choose_hinted(p, gv, NULL, hint, 10 + i);
+			seen10 |= s == 10;
+			CHECK(s != 5 || !apart || i < 2);
+			orch_report(p, gv, s, s == 10, 10.5 + i);
+		}
+		/* without a memory per server the closed one takes the lock from all the others */
+		CHECK(seen10 || !apart);
+		CHECK(!apart || last_choose_n == ORCH_WHY_SERVER);
+		CHECK((orch_host_lock(p, gv) == 5) == (apart == 1));
+		CHECK(ev_count[ORCH_EV_SERVER] == apart);
+		if (apart)
+		{
+			double ok, fail;
+			CHECK(orch_server_apart(p, gv));
+			CHECK(orch_choose_hinted(p, gv, NULL, hint, 30) == 10); /* what worked on this server */
+			CHECK(orch_host_stat(p, gv, 5, 30, &ok, &fail) && fail < 1.5); /* only the first failure is the site's */
+			SRV(A);
+			CHECK(!orch_server_apart(p, gv));
+			CHECK(orch_choose_hinted(p, gv, NULL, hint, 31) == 5);  /* the others go by the lock */
+			/* nothing works anywhere for a long time: the failures are the site's again, the lock goes */
+			SRV(B);
+			for (int i = 0; i < 4; i++) { orch_report(p, gv, 5, false, 4000 + i); CHECK(!orch_server_held(p)); }
+			CHECK(orch_host_lock(p, gv) == -1);
+			orch_host_reset(p, gv);
+			CHECK(!orch_server_apart(p, gv));
+		}
+		orch_pool_destroy(p);
+	}
+	/* a site on one server: nothing changes, three failures take the lock */
+	orch_pool *p = pool_new(12, 0);
+	orch_server(p, "1.2.3.0/24");
+	for (int i = 0; i < 4; i++) orch_report(p, "one.org", 5, true, 1 + i);
+	for (int i = 0; i < 3; i++) orch_report(p, "one.org", 5, false, 10 + i);
+	CHECK(orch_host_lock(p, "one.org") == -1 && ev_count[ORCH_EV_SERVER] == 0);
+	/* the table of servers is bounded */
+	char s[40];
+	orch_server(p, "9.9.9.0/24");
+	orch_report(p, "many.org", 5, true, 20);
+	for (int i = 0; i < 1000; i++) { snprintf(s, sizeof(s), "10.%d.%d.0/24", i / 250, i % 250); orch_server(p, s); orch_report(p, "many.org", 3, false, 21); }
+	orch_pool_destroy(p);
+}
+
 int main(void)
 {
+	test_a_server_of_its_own();
 	test_fake_or_the_rest_of_the_hello();
 	test_own_networks();
 	test_lighter_of_equal_ones();

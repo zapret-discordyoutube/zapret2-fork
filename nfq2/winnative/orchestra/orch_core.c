@@ -46,6 +46,10 @@ typedef struct host {
 	uint8_t block;        /* how this site is blocked besides the cut (ORCH_BLOCK_*), this run */
 	struct { int idx; double t; } fly[FLY_MAX]; /* strategies handed to connections still without a verdict */
 	int nfly;
+	bool apart;          /* a server's record (orch_server): it has a memory of its own */
+	int down;            /* a server's record: failures in a row */
+	char ok_srv[64];     /* the server that answered last, and when: a failure of another one is that server's own */
+	double ok_t;
 	bool pinned;         /* lock set by the user : never dropped by failures or a DPI change */
 	bool home;           /* seen on a Russian service's network (orch_choose_home): no bypass is the best strategy here */
 	bool dirty;
@@ -75,6 +79,10 @@ struct orch_pool {
 	double *gok, *gfail, gt;
 	host_t *hosts;
 	host_t *nets;         /* server networks of named sites (orch_note_net): this run only, never saved */
+	host_t *srvs;         /* servers of sites that failed (orch_server), "host|server": this run only */
+	int nsrvs;
+	char srv[64];         /* the server of the next choice or verdict */
+	bool srv_held;
 	excl_t *ex;
 	orch_event_cb cb;
 	void *ud;
@@ -187,6 +195,11 @@ void orch_pool_destroy(orch_pool *p)
 	HASH_ITER(hh, p->nets, h, tmp)
 	{
 		HASH_DEL(p->nets, h);
+		host_free(h);
+	}
+	HASH_ITER(hh, p->srvs, h, tmp)
+	{
+		HASH_DEL(p->srvs, h);
 		host_free(h);
 	}
 	while ((e = p->ex))
@@ -598,6 +611,117 @@ void orch_note_net(orch_pool *p, const char *net, int idx, bool success, double 
 	if (success) h->ok[idx] += 1; else h->fail[idx] += 1;
 }
 
+/* the record of one server of a site (orch_server) */
+#define SERVERS_MAX 400
+static host_t *srv_get(orch_pool *p, const char *host, bool create)
+{
+	char key[ORCH_HOST_MAX];
+	host_t *h;
+	if (!p->srv[0] || strchr(host, '/')) return NULL;
+	if (snprintf(key, sizeof(key), "%s|%s", host, p->srv) >= (int)sizeof(key)) return NULL;
+	HASH_FIND_STR(p->srvs, key, h);
+	if (!h && create && (h = calloc(1, sizeof(*h))))
+	{
+		if (p->nsrvs >= SERVERS_MAX)
+		{
+			host_t *old = p->srvs; /* the first added */
+			HASH_DEL(p->srvs, old);
+			host_free(old);
+			p->nsrvs--;
+		}
+		strcpy(h->name, key);
+		h->lock = h->streak_idx = h->ch_idx = -1;
+		h->t = -1;
+		if (!host_grow(h, p->n ? p->n : 1)) { host_free(h); return NULL; }
+		HASH_ADD_STR(p->srvs, name, h);
+		p->nsrvs++;
+	}
+	return h && host_grow(h, p->n) ? h : NULL;
+}
+
+void orch_server(orch_pool *p, const char *server)
+{
+	snprintf(p->srv, sizeof(p->srv), "%s", server ? server : "");
+}
+
+bool orch_server_held(const orch_pool *p) { return p->srv_held; }
+
+bool orch_server_apart(orch_pool *p, const char *host)
+{
+	host_t *s = srv_get(p, host, false);
+	return s && s->apart;
+}
+
+/* another server of the site worked lately: what fails here is this server's own */
+static bool works_elsewhere(const orch_pool *p, const host_t *h, double now)
+{
+	return h->ok_srv[0] && strcmp(h->ok_srv, p->srv) && now - h->ok_t < ORCH_SERVER_FRESH_S;
+}
+
+/* the strategy for a server with a memory of its own: what worked on it, then the shared hints, then the best of the pool;
+ * what failed on it goes last, however good it is for the rest of the site */
+static int server_choose(orch_pool *p, host_t *h, host_t *s, const signed char *hint, double now)
+{
+	host_decay(p, h, now);
+	host_decay(p, s, now);
+	pool_decay(p, now);
+	fly_count(s, -1, now);
+	bool known = false;
+	for (int i = 0; i < p->n && !known; i++) known = s->ok[i] >= 0.5f && s->miss[i] < 2 && s->ok[i] > s->fail[i];
+	double w = p->cfg.prior_weight, best = -1e9;
+	int besti = -1;
+	for (int i = 0; i < p->n; i++)
+	{
+		if (h->banned[i] || i == p->off) continue;
+		double v = (h->ok[i] + w * pool_mean(p, i)) / (h->ok[i] + h->fail[i] + w);
+		if (s->ok[i] >= 0.5f && s->miss[i] < 2) v += 1.5 * s->ok[i] / (s->ok[i] + s->fail[i]);
+		else if (s->fail[i] >= 0.5f || s->miss[i]) v -= 1.5 + 0.1 * fmin(5.0, s->fail[i]);
+		else if (hint && hint[i] > 0) v += 0.4 + 0.12 * hint[i];
+		if (h->late[i] && s->ok[i] < 0.5f) v -= 0.9;
+		v -= cost_pen(p, h, i);
+		if (!known) for (int k = 0; k < s->nfly; k++) if (s->fly[k].idx == i) v -= 0.5;
+		if (v > best) { best = v; besti = i; }
+	}
+	if (besti >= 0)
+	{
+		fly_add(s, besti, now);
+		emit(p, ORCH_EV_CHOOSE, h, besti, ORCH_WHY_SERVER);
+	}
+	return besti;
+}
+
+/* the verdict of a connection to one server. true: a failure that is this server's own, nothing else may count it */
+static bool server_report(orch_pool *p, host_t *h, int idx, bool success, double now)
+{
+	host_t *s = srv_get(p, h->name, !success);
+	if (s)
+	{
+		host_decay(p, s, now);
+		fly_done(s, idx);
+	}
+	if (success)
+	{
+		if (p->srv[0]) { snprintf(h->ok_srv, sizeof(h->ok_srv), "%s", p->srv); h->ok_t = now; }
+		if (s) { s->ok[idx] += 1; s->miss[idx] = 0; s->down = 0; }
+		return false;
+	}
+	if (!s) return false;
+	s->fail[idx] += 1;
+	if (s->miss[idx] < 255) s->miss[idx]++;
+	s->down++;
+	if (h->pinned || !works_elsewhere(p, h, now)) return false;
+	if (!s->apart && s->down >= ORCH_SERVER_FAILS)
+	{
+		s->apart = true;
+		if (p->cb)
+		{
+			orch_event ev = { ORCH_EV_SERVER, p->key, h->name, orch_strategy_id(p, idx), 0, 0, s->down, p->srv, 0, 0, 0, 0 };
+			emit_ev(p, &ev, h, idx);
+		}
+	}
+	return s->apart;
+}
+
 /* A probe of a locked site: now and then a parallel connection (another one of the page is under way, so the page
  * itself goes by the lock) tries a strategy that may be faster than the lock. Only reliable candidates: proven here
  * and not known to be slower, or not tried here yet but working on this site over the other IP family, on other sites
@@ -704,6 +828,8 @@ static int choose_impl(orch_pool *p, const char *name, const char *net, const si
 	if (!p->n) return -1;
 	host_t *h = host_get(p, name, true);
 	if (!h || !host_grow(h, p->n)) return 0;
+	host_t *srv = h->pinned ? NULL : srv_get(p, name, false);
+	if (srv && srv->apart) return server_choose(p, h, srv, hint, now);
 	/* the protocol is off for this site for a while: a clean refusal beats a half-working one (QUIC whose
 	 * handshake gets stuck makes the browser wait ~10 s; with no answer at all it goes to TCP at once).
 	 * A lock the user set still wins */
@@ -905,12 +1031,20 @@ void orch_report_proof(orch_pool *p, const char *name, int idx, bool success, in
 	pool_decay(p, now);
 	h->dirty = true;
 	p->changed = true;
+	p->srv_held = false;
 	fly_done(h, idx);
 	if (!success && proof == ORCH_PROOF_HOLD)
 	{
 		/* the address is down, not the trick: nothing is counted against the strategy, and nothing is written either:
 		 * the "address closed" event already said it (374 such lines in half an hour of a VPN client, 2026-12-19) */
 		if (h->ch_idx == idx) h->ch_idx = -1;
+		return;
+	}
+	p->srv_held = server_report(p, h, idx, success, now);
+	if (p->srv_held)
+	{
+		if (h->ch_idx == idx) h->ch_idx = -1;
+		emit(p, ORCH_EV_FAIL, h, idx, 1); /* n 1: counted only for its server */
 		return;
 	}
 	/* the outcome of a probe of a locked site (probe_choose): two failures leave the site alone for a day */
@@ -1011,6 +1145,13 @@ bool orch_report_late(orch_pool *p, const char *name, int idx, double now)
 	host_decay(p, h, now);
 	pool_decay(p, now);
 	if (h->fail[idx] < 0.5f) return false; /* decayed away already */
+	host_t *s = srv_get(p, name, false);
+	if (s && s->fail[idx] >= 0.5f)
+	{
+		s->fail[idx] = s->fail[idx] > 1 ? s->fail[idx] - 1 : 0;
+		if (s->miss[idx]) s->miss[idx]--;
+		if (s->down) s->down--;
+	}
 	h->fail[idx] -= 1; if (h->fail[idx] < 0) h->fail[idx] = 0;
 	p->gfail[idx] -= 1; if (p->gfail[idx] < 0) p->gfail[idx] = 0;
 	if (h->block > 0 && h->block < ORCH_BLOCK_N && p->s[idx].kfail[h->block] >= 1) p->s[idx].kfail[h->block] -= 1;
@@ -1061,6 +1202,15 @@ bool orch_host_reset(orch_pool *p, const char *name)
 	host_t *h = host_get(p, name, false);
 	if (!h) return false;
 	recent_forget(p, h);
+	host_t *s, *tmp;
+	size_t len = strlen(h->name);
+	HASH_ITER(hh, p->srvs, s, tmp)
+		if (!strncmp(s->name, h->name, len) && s->name[len] == '|')
+		{
+			HASH_DEL(p->srvs, s);
+			host_free(s);
+			p->nsrvs--;
+		}
 	HASH_DEL(p->hosts, h);
 	emit(p, ORCH_EV_RESET, h, -1, 0);
 	host_free(h);

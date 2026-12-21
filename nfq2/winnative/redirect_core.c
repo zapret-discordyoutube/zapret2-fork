@@ -141,3 +141,28 @@ size_t wn_make_reset(const uint8_t *pkt, size_t len, uint32_t seq, uint32_t ack,
 	t[17] = (uint8_t)c;
 	return ohl + 20;
 }
+
+static uint32_t get32(const uint8_t *p) { return (uint32_t)p[0] << 24 | (uint32_t)p[1] << 16 | (uint32_t)p[2] << 8 | p[3]; }
+
+size_t wn_make_refusal(const uint8_t *pkt, size_t len, uint8_t *out, size_t cap)
+{
+	uint8_t back[80];
+	size_t hl, al, src;
+	if (len < 40) return 0;
+	if ((pkt[0] >> 4) == 4) { hl = (size_t)(pkt[0] & 0x0F) * 4; al = 4; src = 12; }
+	else if ((pkt[0] >> 4) == 6) { hl = 40; al = 16; src = 8; }
+	else return 0;
+	if (hl < 20 || len < hl + 20) return 0;
+	size_t doff = (size_t)(pkt[hl + 12] >> 4) * 4;
+	/* the size by the IP header: a short packet comes with the padding of its frame */
+	size_t total = al == 4 ? (size_t)(pkt[2] << 8 | pkt[3]) : 40 + (size_t)(pkt[4] << 8 | pkt[5]);
+	if (total > len) total = len;
+	if (doff < 20 || total < hl + doff) return 0;
+	uint32_t next = get32(pkt + hl + 4) + (uint32_t)(total - hl - doff) + (pkt[hl + 13] & 0x02 ? 1 : 0);
+	memcpy(back, pkt, hl + 20);
+	memcpy(back + src, pkt + src + al, al);
+	memcpy(back + src + al, pkt + src, al);
+	memcpy(back + hl, pkt + hl + 2, 2);
+	memcpy(back + hl + 2, pkt + hl, 2);
+	return wn_make_reset(back, hl + 20, pkt[hl + 13] & 0x10 ? get32(pkt + hl + 8) : 0, next, out, cap);
+}

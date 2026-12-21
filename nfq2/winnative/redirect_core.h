@@ -10,6 +10,9 @@ void wn_redirect_rewrite(uint8_t *pkt, size_t len, int at, uint32_t to);
 /* a bare TCP reset from the sender of this incoming packet (IPv4 or IPv6) to its receiver, no options, checksums in
    full; returns its length, 0 when the packet is not plain TCP or out is too small (60 bytes are enough) */
 size_t wn_make_reset(const uint8_t *pkt, size_t len, uint32_t seq, uint32_t ack, uint8_t *out, size_t cap);
+/* the server's refusal for a connection whose packet pkt goes out: a reset the client accepts, made of that packet with its
+ * sides swapped (orch_engine.c, refuse). out holds at least 60 bytes; returns its length, 0 when pkt is not TCP */
+size_t wn_make_refusal(const uint8_t *pkt, size_t len, uint8_t *out, size_t cap);
 /* windows side (redirect.c): the filter winws2 opens WinDivert with, widened when redirects are set */
 const char *wn_redirect_filter(const char *filter);
 /* " or ip.SrcAddr==…" for the working addresses of the redirects (split.c keeps them diverted) */

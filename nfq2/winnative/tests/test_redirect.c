@@ -73,6 +73,15 @@ static void test_reset(void)
 	for (int i = 8; i < 40; i += 2) s6 += (uint32_t)((r[i] << 8) | r[i + 1]);
 	CHECK(r[5] == 20 && verify(r, 60, 40, s6) == 0xFFFF, "ipv6 reset checksum");
 	CHECK(wn_make_reset(p, sizeof(p), 9, 185, r, 30) == 0, "reset: too small a buffer");
+	/* the refusal of a server for a packet that goes out: 192.168.1.2 -> 66.254.114.40, 20 bytes of data after the options */
+	uint8_t o[64] = { 0x45, 0, 0, 60, 0x12, 0x34, 0x40, 0, 128, 6, 0, 0, 192, 168, 1, 2, 66, 254, 114, 40,
+		0xC0, 0x01, 0x01, 0xBB, 0, 0, 1, 0, 0, 0, 0, 9, 0x80, 0x18, 0xFF, 0xFF, 0, 0, 0, 0 };
+	CHECK(wn_make_refusal(o, sizeof(o), r, sizeof(r)) == 40, "refusal length");
+	CHECK(!memcmp(r + 12, o + 16, 4) && !memcmp(r + 16, o + 12, 4) && r[20] == 1 && r[21] == 0xBB && r[22] == 0xC0 && r[23] == 1, "refusal comes back");
+	CHECK(r[27] == 9 && r[30] == 1 && r[31] == 8 && r[33] == 0x14, "refusal numbers: 256 + 8 bytes of data");
+	CHECK(verify(r, 20, 0, 0) == 0xFFFF && verify(r, 40, 20, ph) == 0xFFFF, "refusal checksums");
+	o[33] = 0x02; o[3] = 52;
+	CHECK(wn_make_refusal(o, sizeof(o), r, sizeof(r)) == 40 && r[27] == 0 && r[30] == 1 && r[31] == 1, "refusal of a SYN");
 	p[9] = 17;
 	CHECK(wn_make_reset(p, sizeof(p), 9, 185, r, sizeof(r)) == 0, "reset: not tcp");
 }

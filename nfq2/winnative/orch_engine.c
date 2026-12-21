@@ -143,6 +143,9 @@ typedef struct oconn_s {
 	uint32_t rec_left;           /* bytes still missing in the current record */
 	uint8_t hdr[5], hdr_have;
 	bool quic;                   /* began with a QUIC Initial : success only when the handshake ends */
+	uint8_t rst[60];             /* the server's refusal for this connection, ready to send (refuse), rst_len 0 none */
+	uint8_t rst_len;
+	unsigned rst_if, rst_sub;    /* the interface it goes in by */
 	bool left_alone;             /* a call joined in its middle, or a storm: no strategy for all of its packets */
 	bool heard;                  /* the server sent data (orch_storm_answer was told) */
 	bool client_fin;             /* the client closed its side */
@@ -184,6 +187,7 @@ typedef struct oconn_s {
 	int rotations;               /* strategies this UDP flow went through (udp_fail_rotate) */
 	int out_since_in;            /* UDP packets the program sent since the server last answered (udp_cut) */
 	bool udp;
+	char srv[64];                /* the server's own subnet ("173.194.165.0/24", TCP of a named site): see orch_server */
 	char net[48];                /* server network of a named site ("92.123.0.0/16"), "" for sites known by address */
 	char sni[ORCH_HOST_MAX];     /* the full name the browser asked for (the key is cut to nld parts) */
 	/* the program that opened the connection (chrome.exe, a game): the log says which program asked for which
@@ -306,6 +310,36 @@ static uint32_t report_sent, report_acked; /* fake_reached: bytes the browser se
  * what the browser expects next, or Windows would ignore the reset */
 bool wn_rst_want;
 uint32_t wn_rst_seq, wn_rst_ack;
+/* a video site hands out two servers for every film, and its player goes to the second one as soon as the first refuses; a
+ * silent one it waits for. YouTube's player in Edge on win10 2026-12-22, the first server made silent: 7.2 s to the second
+ * one, made to reset: at once. The provider closes these servers one by one, by address, where no strategy helps (users'
+ * logs: the program's own TLS with another name was silent too in 85 % of the checks), and another server's address is no
+ * substitute: it answers the film of the first one with 400 or 421. So a server that says nothing is refused to the player */
+bool wn_out_if(unsigned *idx, unsigned *sub);
+void wn_send_in(const uint8_t *pkt, size_t len, unsigned idx, unsigned sub);
+size_t wn_make_refusal(const uint8_t *pkt, size_t len, uint8_t *out, size_t cap);
+static bool report_refused;
+
+static bool has_spare_servers(const oconn *c)
+{
+	static const char site[] = "googlevideo.com";
+	const size_t n = sizeof(site) - 1;
+	return !c->udp && !c->quiet && !strncmp(c->host, site, n) && (!c->host[n] || c->host[n] == '#');
+}
+
+/* an outgoing packet: the refusal of the server as it would look now */
+static void refusal_note(oconn *c, const struct dissect *dis)
+{
+	if (!has_spare_servers(c) || !dis->tcp || !dis->data_pkt) return;
+	c->rst_len = wn_out_if(&c->rst_if, &c->rst_sub) ? (uint8_t)wn_make_refusal(dis->data_pkt, dis->len_pkt, c->rst, sizeof(c->rst)) : 0;
+}
+
+static void refuse(oconn *c)
+{
+	if (c->rst_len) wn_send_in(c->rst, c->rst_len, c->rst_if, c->rst_sub);
+	c->rst_len = 0;
+}
+
 static double report_off;       /* seconds QUIC of the site is off after this failure (orch_quic_stuck), 0 none */
 
 static const char *arg_get(const struct func_list *f, const char *name)
@@ -408,7 +442,7 @@ static void json_str(char *dst, size_t size, const char *s)
 
 static void on_event(void *ud, const orch_event *ev)
 {
-	static const char *names[] = { "choose", "success", "fail", "lock", "unlock", "dpi_changed", "reset", "faster", "late" };
+	static const char *names[] = { "choose", "success", "fail", "lock", "unlock", "dpi_changed", "reset", "faster", "server", "late" };
 	char host[ORCH_HOST_MAX * 2], strat[ORCH_ID_MAX * 2], line[1000];
 	(void)ud;
 	if (quiet_now) return;
@@ -438,6 +472,8 @@ static void on_event(void *ud, const orch_event *ev)
 		len += snprintf(line + len, sizeof(line) - len, ",\"ping\":%d,\"pings\":%d,\"pongs\":%d,\"silent\":%lld",
 			report_conn->vpong ? report_conn->vrtt : -1, report_conn->vping, report_conn->vpong,
 			report_conn->t_last_in_ms ? (long long)(now_ms() - report_conn->t_last_in_ms) : -1LL);
+	if (report_refused && ev->kind == ORCH_EV_FAIL && len > 0 && (size_t)len < sizeof(line))
+		len += snprintf(line + len, sizeof(line) - len, ",\"refused\":1");
 	if (report_off > 0 && ev->kind == ORCH_EV_FAIL && len > 0 && (size_t)len < sizeof(line))
 		len += snprintf(line + len, sizeof(line) - len, ",\"off\":%.0f", report_off);
 	{
@@ -495,6 +531,7 @@ static void on_event(void *ud, const orch_event *ev)
 			for (int i = 0; i < npools; i++)
 				if (!strcmp(orch_pool_key(pools[i]), ev->pool)) orch_store_forget(pools[i], ev->host);
 			break;
+		case ORCH_EV_SERVER: break;
 	}
 }
 
@@ -1240,6 +1277,7 @@ static void late_answer(oconn *c)
 	c->late_check = false;
 	if (!c->op || !c->op->pool) return;
 	report_conn = c;
+	orch_server(c->op->pool, c->srv);
 	orch_report_late(c->op->pool, c->host, c->strat, now_wall());
 	report_conn = NULL;
 	addr_silence(c, false);
@@ -1301,11 +1339,15 @@ static void conn_finish(oconn *c, bool success, const char *why)
 			: !strcmp(why, "rst") ? ORCH_BLOCK_RST : ORCH_BLOCK_NONE;
 		orch_note_block(c->op->pool, c->host, kind, now_wall());
 	}
+	orch_server(c->op->pool, c->srv);
+	report_refused = !success && c->rst_len && (silent || (!strcmp(why, "stalled") && !c->in_after_req));
 	orch_report_proof(c->op->pool, c->host, c->strat, success, proof, now_wall());
+	if (report_refused) refuse(c);
+	report_refused = false;
 	/* "no answer" is said after QUIET_S, but a slow server may still answer: keep listening, and if it does, the failure
 	 * is taken back (owner 2026-12-19 «если сервер всё же ответил позже, неудача снимается»: a torrent tracker answered in
 	 * 0.5-0.9 s most times and stayed silent past 4.5 s now and then, four such silences unlocked the fastest strategy) */
-	c->late_check = !success && !down && proof == ORCH_PROOF_NONE && !c->udp &&
+	c->late_check = !success && !down && !orch_server_held(c->op->pool) && proof == ORCH_PROOF_NONE && !c->udp &&
 		(!strcmp(why, "silent") || !strcmp(why, "stalled") || !strcmp(why, "retrans") || !strcmp(why, "no_answer"));
 	/* how fast it was (owner 2026-12-19: open as fast as possible): the first answer time, and the download speed
 	 * over a big answer; the core prefers the fastest strategy that works here and moves a lock to a faster one */
@@ -1333,6 +1375,10 @@ static void conn_finish(oconn *c, bool success, const char *why)
  * "the request went out again and again with no answer"; other addresses of the same site worked). The GUI
  * looks for another address of the site (orchestra.address_fallback) */
 #define ADDR_BLOCKED_STRATEGIES 6
+/* the site works on its other servers and this address said nothing to that many different strategies: the program is asked
+ * to check the address (googlevideo.com always "works" somewhere, its closed servers were tried with 20 strategies and more
+ * and never checked, users' logs 2026-12-22) */
+#define ADDR_SILENT_ANY 4
 /* strategies in a row that got no answer at all from one address of a site (any answer clears it). When the strategy
  * that has proven itself on the site is among them, the address closed, not the trick: go.porno365x.fun 2026-12-19
  * opened 31 times with one strategy, then at 17:06 every strategy, that one too, got nothing, and the address did not
@@ -1389,6 +1435,15 @@ static bool addr_silence(oconn *c, bool silent)
 	return silent_rows[i].proven && silent_rows[i].n >= SILENT_PROVEN_WITH;
 }
 
+/* how many different strategies the address of this connection said nothing to */
+static int silent_count(const oconn *c)
+{
+	char key[ORCH_HOST_MAX + 48];
+	snprintf(key, sizeof(key), "%s|%s", c->sni, c->ip);
+	int i = silent_row(key, false);
+	return i >= 0 ? silent_rows[i].n : 0;
+}
+
 /* the address of this connection is down now: the proven strategy and two more got nothing from it */
 static bool addr_down(const oconn *c)
 {
@@ -1408,6 +1463,7 @@ static void addr_blocked_check(oconn *c, bool silent)
 	int n = orch_host_failed(c->op->pool, c->host, &worked);
 	/* silence only: a reset is the filter's answer by name, not a closed address */
 	if (silent && addr_silence(c, true)) n = n > SILENT_PROVEN_WITH ? n : SILENT_PROVEN_WITH;
+	else if (silent && worked && silent_count(c) >= ADDR_SILENT_ANY) n = silent_count(c);
 	else if (worked || n < ADDR_BLOCKED_STRATEGIES) return;
 	char key[ORCH_HOST_MAX + 48];
 	time_t now = time(NULL);
@@ -1505,6 +1561,7 @@ static void conn_late_fail(oconn *c, const char *why)
 	report_why = why;
 	report_in = c->in_bytes;
 	report_conn = c;
+	orch_server(c->op->pool, c->srv);
 	orch_report_proof(c->op->pool, c->host, c->strat, false, !strcmp(why, "client_alert_late") ? ORCH_PROOF_BROKEN : ORCH_PROOF_CUT, now_wall());
 	if (c->net[0]) orch_note_net(c->op->pool, c->net, c->strat, false, now_wall());
 	report_why = NULL;
@@ -1997,6 +2054,22 @@ static void net_of(char *dst, size_t size, const char *ip)
 		snprintf(dst, size, "%u.%u.0.0/16", a, b);
 }
 
+/* one server of a site for orch_server: the /24 of IPv4, the /64 of IPv6 (a rack of a video service) */
+static void srv_of(char *dst, size_t size, const char *ip)
+{
+	unsigned a, b, c;
+	*dst = 0;
+	if (strchr(ip, ':'))
+	{
+		struct in6_addr v6;
+		char buf[INET6_ADDRSTRLEN];
+		if (inet_pton(AF_INET6, ip, &v6) != 1) return;
+		memset(v6.s6_addr + 8, 0, 8);
+		if (inet_ntop(AF_INET6, &v6, buf, sizeof(buf))) snprintf(dst, size, "%s/64", buf);
+	}
+	else if (sscanf(ip, "%u.%u.%u.", &a, &b, &c) == 3) snprintf(dst, size, "%u.%u.%u.0/24", a, b, c);
+}
+
 static void conn_where(oconn *c, const struct dissect *dis)
 {
 	c->ip[0] = 0;
@@ -2133,6 +2206,34 @@ static void dns_packet(oprofile *op, const struct dissect *dis, bool in)
 	}
 }
 
+/* a closed server refused to the player: one line per server in ten minutes */
+static void refused_say(const oconn *c)
+{
+	static struct { char ip[48]; time_t t; int n; } said[32];
+	static int next;
+	time_t now = time(NULL);
+	int i;
+	for (i = 0; i < 32 && !(said[i].t && !strcmp(said[i].ip, c->ip)); i++);
+	if (i == 32)
+	{
+		i = next;
+		next = (next + 1) % 32;
+		memset(&said[i], 0, sizeof(said[i]));
+		snprintf(said[i].ip, sizeof(said[i].ip), "%s", c->ip);
+	}
+	said[i].n++;
+	if (now - said[i].t < 600) return;
+	char host[ORCH_HOST_MAX * 2], app[100], line[500];
+	json_str(host, sizeof(host), c->sni[0] ? c->sni : c->host);
+	json_str(app, sizeof(app), c->app);
+	snprintf(line, sizeof(line), "{\"t\":%.0f,\"ev\":\"refused\",\"pool\":\"%s\",\"host\":\"%s\",\"strategy\":\"\",\"ok\":0,\"fail\":0,\"n\":%d,\"ip\":\"%s\",\"port\":%u,\"app\":\"%s\"}",
+		now_wall(), orch_pool_key(c->op->pool), host, said[i].n, c->ip, (unsigned)c->port, app);
+	DLOG("orchestra: %s\n", line);
+	orch_events_put(line);
+	said[i].t = now;
+	said[i].n = 0;
+}
+
 static void orch_packet(oprofile *op, const t_lua_desync_context *ctx)
 {
 	const t_ctrack *ct = ctx->ctrack;
@@ -2190,7 +2291,11 @@ static void orch_packet(oprofile *op, const t_lua_desync_context *ctx)
 			c->cached_name = syn_only && !strchr(key, '/');
 			if (!strchr(key, '/')) snprintf(c->sni, sizeof(c->sni), "%s", ct->hostname);
 			conn_where(c, dis);
-			if (!strchr(c->host, '/')) net_of(c->net, sizeof(c->net), c->ip);
+			if (!strchr(c->host, '/'))
+			{
+				net_of(c->net, sizeof(c->net), c->ip);
+				if (dis->tcp) srv_of(c->srv, sizeof(c->srv), c->ip);
+			}
 #if HAS_APPLIST == 1
 			if (ct->process_name) snprintf(c->app, sizeof(c->app), "%s", ct->process_name);
 #endif
@@ -2207,6 +2312,12 @@ static void orch_packet(oprofile *op, const t_lua_desync_context *ctx)
 				/* closed by IP, proven by the program: no strategy, no verdict, nothing learned */
 				c->strat = -1;
 				c->done = true;
+				/* (the first packet with data: the name in it is the server's own, not one of the address cache) */
+				if (dis->tcp && dis->len_payload)
+				{
+					refusal_note(c, dis);
+					if (c->rst_len) { refuse(c); refused_say(c); c->left_alone = true; }
+				}
 			}
 			else if (!op->voice && !in && dis->udp && call_under_way(c, dis->data_payload, dis->len_payload))
 			{
@@ -2228,6 +2339,7 @@ static void orch_packet(oprofile *op, const t_lua_desync_context *ctx)
 				signed char hintbuf[1024];
 				int ns = orch_strategy_count(op->pool);
 				const signed char *hint = ns <= (int)sizeof(hintbuf) && hints_for(op->pool, c->host, c->ip, hintbuf, ns) ? hintbuf : NULL;
+				orch_server(op->pool, c->srv);
 				c->strat = (nhome4 || nhome6) && c->ip[0] && ip_home(c->ip)
 					? orch_choose_home_hinted(op->pool, c->host, c->net, hint, now_wall())
 					: orch_choose_hinted(op->pool, c->host, c->net, hint, now_wall());
@@ -2249,11 +2361,12 @@ static void orch_packet(oprofile *op, const t_lua_desync_context *ctx)
 		if (*key && strcmp(key, c->host))
 		{
 			snprintf(c->host, sizeof(c->host), "%s", key);
-			if (strchr(key, '/')) c->sni[0] = c->net[0] = 0;
+			if (strchr(key, '/')) c->sni[0] = c->net[0] = c->srv[0] = 0;
 			else
 			{
 				snprintf(c->sni, sizeof(c->sni), "%s", ct->hostname);
 				net_of(c->net, sizeof(c->net), c->ip);
+				srv_of(c->srv, sizeof(c->srv), c->ip);
 			}
 		}
 	}
@@ -2398,6 +2511,7 @@ static void orch_packet(oprofile *op, const t_lua_desync_context *ctx)
 		else if (dis->len_payload)
 		{
 			uint32_t seq = ntohl(dis->tcp->th_seq), end = seq + (uint32_t)dis->len_payload;
+			refusal_note(c, dis);
 			if (c->out_end_set && (int32_t)(end - c->out_end) <= 0)
 			{
 				c->retrans++;

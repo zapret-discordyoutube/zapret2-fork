@@ -30,6 +30,8 @@ enum orch_event_kind {
 	ORCH_EV_DPI_CHANGED,   /* many locks failed at once */
 	ORCH_EV_RESET,         /* host forgotten by a command */
 	ORCH_EV_FASTER,        /* the lock moved to a faster strategy (from: the old lock, n: how much faster, %) */
+	ORCH_EV_SERVER,        /* one server of the site does not open while others do: it gets a search of its own (from: the
+	                        * server, n: failures in a row there; see orch_server) */
 	ORCH_EV_LATE           /* a failure taken back: the server answered after the verdict (orch_report_late) */
 };
 
@@ -96,6 +98,21 @@ int orch_choose_home(orch_pool *p, const char *host, const char *net, double now
  * this connection from what worked for other people on the same provider (0 none, 1..5, 5 the best; the engine builds
  * it from the site, its server subnet and the protocol). Used only while nothing works here yet: this computer's own
  * experience, a lock and the Russian-network rule always win. hint may be NULL (the same as orch_choose_net/home) */
+/* One name, thousands of servers: googlevideo.com is one site for the orchestra, and the provider closes its servers one by
+ * one (users' logs 2026-12-22: after a failure another strategy opens the same server in 8 % of the tries, after a success the
+ * same one opens it again in 77 %; the site as a whole looked "known", so the shared hints were not asked, and the failures of
+ * one closed server spoiled the good strategies for all the others). server: the subnet of the server the next choice or
+ * verdict is about ("173.194.165.0/24", "" none), told before each of them. When a server fails twice in a row while another
+ * one of the site worked in the last half an hour, it gets a memory of its own: the hints and what worked there decide, and
+ * its failures no longer count against the site. This run only, never saved */
+void orch_server(orch_pool *p, const char *server);
+/* the last failure reported counted only for its server */
+bool orch_server_held(const orch_pool *p);
+/* the server the last orch_server() named has a memory of its own */
+bool orch_server_apart(orch_pool *p, const char *host);
+#define ORCH_SERVER_FAILS 2
+#define ORCH_SERVER_FRESH_S 1800.0
+
 int orch_choose_hinted(orch_pool *p, const char *host, const char *net, const signed char *hint, double now);
 int orch_choose_home_hinted(orch_pool *p, const char *host, const char *net, const signed char *hint, double now);
 /* a verdict of a named site on a server of the network net: counted for the network, not kept on disk */
@@ -208,6 +225,7 @@ enum {
 	ORCH_WHY_HINT = 15,       /* not tried here yet: it works for other people on the same provider (report server hints) */
 	ORCH_WHY_LIGHTER = 16,    /* as reliable and fast as the heavier one (from), lighter: fewer extra packets.
 	                           * kbs_old / kbs_new carry the two costs */
+	ORCH_WHY_SERVER = 18,     /* chosen for this one server of the site: others of the site open (orch_server) */
 	ORCH_WHY_PLAIN = 17,      /* fakes reach this server: a strategy without fakes first */
 };
 
