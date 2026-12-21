@@ -34,6 +34,49 @@ static const WINDIVERT_ADDRESS *run_addr = NULL;
 static unsigned int run_count = 0;
 static int batch_off = -1;
 
+// how late the engine is. every packet carries the time the driver took it (QueryPerformanceCounter units). one thread
+// handles all packets : while it is busy, every connection of the computer waits. upstream does not notice it, and the
+// orchestrator took the packets that piled up meanwhile for an answerless site (user log 2026-12-22, 30 sites in a second)
+void (*wn_lag_hook)(long age, long busy, unsigned packets) = NULL;
+static LONGLONG hand_time = 0, told_stamp = 0;
+
+static LONGLONG qpc(void)
+{
+	LARGE_INTEGER t;
+	QueryPerformanceCounter(&t);
+	return t.QuadPart;
+}
+
+static long ticks_ms(LONGLONG d)
+{
+	static LARGE_INTEGER f;
+	if (!f.QuadPart) QueryPerformanceFrequency(&f);
+	return d <= 0 ? 0 : (long)(d * 1000 / f.QuadPart);
+}
+
+long wn_batch_age_ms(void)
+{
+	return rcv_addr && rcv_addr_count && rcv_addr[0].Timestamp ? ticks_ms(qpc() - rcv_addr[0].Timestamp) : 0;
+}
+
+// a bulk is handed to the engine (split.c)
+void wn_batch_handed(void)
+{
+	hand_time = qpc();
+}
+
+static void lag_check(void)
+{
+	// a receive without new packets (a timeout, a control request) leaves the old bulk in the buffer
+	if (!rcv_addr || !rcv_addr_count || !rcv_addr[0].Timestamp || rcv_addr[0].Timestamp == told_stamp) return;
+	told_stamp = rcv_addr[0].Timestamp;
+	if (!wn_lag_hook) return;
+	LONGLONG now = qpc();
+	unsigned n = 0;
+	while (n < rcv_addr_count && rcv_addr[n].Timestamp >= told_stamp) n++;
+	wn_lag_hook(ticks_ms(now - told_stamp), hand_time ? ticks_ms(now - hand_time) : -1, n);
+}
+
 static void wn_batch_flush(void)
 {
 	if (run_count)
@@ -49,6 +92,7 @@ BOOL wn_WinDivertRecvEx(HANDLE handle, VOID *pPacket, UINT packetLen, UINT *pRec
 {
 	// receive buffer is about to be overwritten
 	wn_batch_flush();
+	lag_check();
 	wn_control_poll();
 	if (batch_off < 0) batch_off = getenv("WINWS2_NO_BATCH") != NULL;
 	rcv_buf = (const uint8_t*)pPacket;

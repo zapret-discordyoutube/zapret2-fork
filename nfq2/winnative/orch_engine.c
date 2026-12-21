@@ -17,7 +17,7 @@
  * orchestra args : key (pool name, default tls), events (file or pipe for JSON lines), db (SQLite file), nld (2),
  *   lock_successes (3 successes in a row lock a site), unlock_fails (3 fails in a row of a learned lock unlock it),
  *   success_bytes (64 KB: well past the ~16 KB a DPI lets through before cutting a stream), tcp_out (6 outgoing data packets with no answer = silent drop),
- *   retrans (2 retransmissions of the request = drop), udp_out (4), udp_in (1), skip_pass (file of domains
+ *   retrans (2 retransmissions of the request, not the early probes = drop), udp_out (4), udp_in (1), skip_pass (file of domains
  *   where the 'pass' strategy is never chosen), hints (file of the report server's shared hints, see load_hints), closed_ips (file "ip until-epoch" per line: addresses the program
  *   proved closed by IP, they get no strategy; re-read when it changes).
  */
@@ -507,6 +507,8 @@ static void on_event(void *ud, const orch_event *ev)
 		long wait = c->t_wait_ms ? (long)(now - c->t_wait_ms) : -1;
 		len += snprintf(line + len, sizeof(line) - len, ",\"ip\":\"%s\",\"port\":%u,\"ttfb\":%ld,\"dur\":%ld,\"out\":%llu,\"inr\":%d,\"rec\":%d,\"kbs\":%ld,\"req\":%d,\"wait\":%ld",
 			c->ip, (unsigned)c->port, ttfb, dur, (unsigned long long)c->out_bytes, c->in_retrans, c->records, kbs, c->reqs, wait);
+		if (c->retrans && len > 0 && (size_t)len < sizeof(line))
+			len += snprintf(line + len, sizeof(line) - len, ",\"resent\":%d", c->retrans);
 		/* the full name the browser asked for: the key is cut to the site (ei.phncdn.com is learned as phncdn.com),
 		 * the log shows which server of the site it was (owner 2026-12-19: «улучши логи чтобы понять как работало») */
 		if (c->sni[0] && strcmp(c->sni, c->host) && len > 0 && (size_t)len < sizeof(line))
@@ -1107,13 +1109,21 @@ static bool l7_names_site(t_l7proto l7)
 	return l7 == L7_HTTP || l7 == L7_TLS || l7 == L7_QUIC;
 }
 
+/* the video servers of YouTube have a second name: rr5---sn-u15hn5-58.c.youtube.com is the same machine, address and
+ * certificate as rr5---sn-u15hn5-58.googlevideo.com. Counted as youtube.com it got the strategy of the site, a live stream
+ * waited 4 s for a silent server (owner's log 2026-12-22; in the reports 122 failures to 35 answers under this name) */
+static const char *video_name(const char *name)
+{
+	return orch_is_youtube_video(name) ? "googlevideo.com" : name;
+}
+
 static void flow_key(char *key, size_t size, const t_ctrack *ct, const struct dissect *dis, int nld)
 {
 	bool named = ct->hostname && *ct->hostname && !ct->hostname_is_ip;
 	if (named && dis->len_payload && !l7_names_site(ct->l7proto)) named = false;
 	if (named)
 	{
-		host_key(key, size, ct->hostname, nld);
+		host_key(key, size, video_name(ct->hostname), nld);
 		/* the same site over IPv6 is learned apart: the filter often treats the two paths differently */
 		size_t kl = strlen(key);
 		if (dis->ip6 && kl && kl + sizeof(ORCH_V6_TAG) <= size) memcpy(key + kl, ORCH_V6_TAG, sizeof(ORCH_V6_TAG));
@@ -2266,6 +2276,43 @@ static void alert_say(const oconn *c, int code)
 	said[i].n = 0;
 }
 
+/* the engine is late: one line in ten seconds with the worst case since the last one. "busy" is the time spent on the bulk
+ * here (the rest the packets waited in the driver or Windows gave no processor), "orch" the part of the choice itself */
+#define ENGINE_LATE_MS 200
+static uint64_t orch_us;
+static int orch_fresh;
+
+static uint64_t now_us(void)
+{
+	struct timespec ts;
+	clock_gettime(CLOCK_MONOTONIC, &ts);
+	return (uint64_t)ts.tv_sec * 1000000u + (uint64_t)ts.tv_nsec / 1000u;
+}
+
+static void engine_lag(long age, long busy, unsigned packets)
+{
+	static struct { long age, busy, orch; unsigned packets; int fresh, times; } worst;
+	static uint64_t said;
+	long orch = (long)(orch_us / 1000);
+	int fresh = orch_fresh;
+	orch_us = 0;
+	orch_fresh = 0;
+	uint64_t now = now_ms();
+	if (age >= ENGINE_LATE_MS)
+	{
+		worst.times++;
+		if (age > worst.age) { worst.age = age; worst.busy = busy; worst.orch = orch; worst.packets = packets; worst.fresh = fresh; }
+	}
+	if (!worst.times || (said && now - said < 10000)) return;
+	char line[300];
+	snprintf(line, sizeof(line), "{\"t\":%.0f,\"ev\":\"lag\",\"pool\":\"\",\"host\":\"\",\"strategy\":\"\",\"ok\":0,\"fail\":0,\"n\":%d,\"ms\":%ld,\"busy\":%ld,\"orch\":%ld,\"packets\":%u,\"fresh\":%d}",
+		now_wall(), worst.times, worst.age, worst.busy, worst.orch, worst.packets, worst.fresh);
+	DLOG("orchestra: %s\n", line);
+	orch_events_put(line);
+	memset(&worst, 0, sizeof(worst));
+	said = now;
+}
+
 static void orch_packet(oprofile *op, const t_lua_desync_context *ctx)
 {
 	const t_ctrack *ct = ctx->ctrack;
@@ -2332,6 +2379,7 @@ static void orch_packet(oprofile *op, const t_lua_desync_context *ctx)
 			if (ct->process_name) snprintf(c->app, sizeof(c->app), "%s", ct->process_name);
 #endif
 			report_app = c->app;
+			orch_fresh++;
 			c->quiet = app_is_quiet(c->app);
 			quiet_now = c->quiet;
 			/* a server on a Russian service's network: a new site tries "no bypass" first (TCP only: QUIC and UDP
@@ -2585,8 +2633,10 @@ static void orch_packet(oprofile *op, const t_lua_desync_context *ctx)
 				c->t_last_out_ms = now_ms();
 				client_burst(c, (uint32_t)dis->len_payload, c->t_last_out_ms);
 			}
-			if (!c->in_data && (c->retrans >= op->retrans || c->out_data >= op->tcp_out))
-				conn_finish(c, false, c->retrans >= op->retrans ? "retrans" : "no_answer");
+			/* while the engine itself is late, the resends in its queue say nothing about the site: they waited here */
+			bool gone = orch_resent_is_drop(c->retrans, op->retrans, now_ms() - c->t_out_ms) && wn_batch_age_ms() < ENGINE_LATE_MS;
+			if (!c->in_data && (gone || c->out_data >= op->tcp_out))
+				conn_finish(c, false, gone ? "retrans" : "no_answer");
 			/* the server speaks, and the browser still resends its hello: it does not take the answer */
 			else if (c->tls_client && c->retrans_in >= 3 && c->strat != orch_strategy_find(c->op->pool, "pass"))
 				conn_finish(c, false, "unheard");
@@ -2632,7 +2682,10 @@ bool __wrap_lua_instance_cutoff_check(lua_State *L, const t_lua_desync_context *
 		return __real_lua_instance_cutoff_check(L, ctx, bIn);
 	if (ctx->func_n == op->orch_n)
 	{
+		uint64_t t0 = now_us();
+		wn_lag_hook = engine_lag;
 		orch_packet(op, ctx);
+		orch_us += now_us() - t0;
 		return __real_lua_instance_cutoff_check(L, ctx, bIn);
 	}
 	if (op->dns_drop_n && ctx->func_n == op->dns_drop_n)

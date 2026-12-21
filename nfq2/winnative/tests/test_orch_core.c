@@ -1179,6 +1179,26 @@ static void test_fake_or_the_rest_of_the_hello(void)
 }
 
 /* googlevideo.com, users' logs 2026-12-22: thousands of servers under one name, the provider closes them one by one */
+static void test_the_second_name_of_a_video_server(void)
+{
+	CHECK(orch_is_youtube_video("rr5---sn-u15hn5-58.c.youtube.com"));
+	CHECK(orch_is_youtube_video("RR2---sn-5hne6nsk.C.YouTube.com."));
+	CHECK(!orch_is_youtube_video("www.youtube.com"));
+	CHECK(!orch_is_youtube_video("c.youtube.com"));
+	CHECK(!orch_is_youtube_video("music.youtube.com"));
+	CHECK(!orch_is_youtube_video("abc.youtube.com.example"));
+	CHECK(!orch_is_youtube_video(""));
+}
+
+/* user log ZAP-1995 2026-12-22: two early probes of Windows (0.0-0.1 s) were taken for a blocked site */
+static void test_an_early_probe_is_no_drop(void)
+{
+	CHECK(!orch_resent_is_drop(2, 2, 40)); /* two probes 40 ms after the request prove nothing */
+	CHECK(!orch_resent_is_drop(5, 2, 100));
+	CHECK(!orch_resent_is_drop(1, 2, 900));
+	CHECK(orch_resent_is_drop(2, 2, 310)); /* the second one by the timer is a drop */
+}
+
 static void test_a_refusing_server_does_not_burn_a_proven_strategy(void)
 {
 	orch_pool *p = pool_new(6, 0);
@@ -1256,6 +1276,8 @@ static void test_a_server_of_its_own(void)
 
 int main(void)
 {
+	test_the_second_name_of_a_video_server();
+	test_an_early_probe_is_no_drop();
 	test_a_refusing_server_does_not_burn_a_proven_strategy();
 	test_a_server_of_its_own();
 	test_fake_or_the_rest_of_the_hello();

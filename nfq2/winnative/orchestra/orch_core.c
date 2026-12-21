@@ -2,6 +2,7 @@
 #include "orch_core.h"
 #include "../../uthash.h"
 #include <math.h>
+#include <ctype.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -1181,6 +1182,22 @@ bool orch_host_stat(orch_pool *p, const char *name, int idx, double now, double 
 	double f = h->t < 0 ? 1.0 : decay_factor(p, h->t, now);
 	*ok = h->ok[idx] * f; *fail = h->fail[idx] * f;
 	return true;
+}
+
+bool orch_is_youtube_video(const char *host)
+{
+	static const char zone[] = ".c.youtube.com";
+	size_t l = host ? strlen(host) : 0, z = sizeof(zone) - 1;
+	if (l && host[l - 1] == '.') l--;
+	if (l <= z) return false;
+	for (size_t i = 0; i < z; i++)
+		if (tolower((unsigned char)host[l - z + i]) != zone[i]) return false;
+	return true;
+}
+
+bool orch_resent_is_drop(int resent, int limit, uint64_t ms_since_request)
+{
+	return resent >= limit && ms_since_request >= ORCH_RESENT_MIN_MS;
 }
 
 bool orch_alert_counts(orch_pool *p, const char *name, int idx, double now)

@@ -110,10 +110,17 @@ void orch_server(orch_pool *p, const char *server);
 bool orch_server_held(const orch_pool *p);
 /* the server the last orch_server() named has a memory of its own */
 bool orch_server_apart(orch_pool *p, const char *host);
+/* a video server under its second name: rr5---sn-u15hn5-58.c.youtube.com (the first one is googlevideo.com) */
+bool orch_is_youtube_video(const char *host);
 /* a TLS alert as the first answer, to a strategy that has opened this site many times: the server itself refuses (doh.sb in a
  * user's log 2026-12-22 answered so to "pass", to a foreign name and to 50 strategies; the lock with 3776 successes was gone
  * in a second). Such a failure counts once a minute, so only a refusal that lasts takes the lock away. False: not counted */
 bool orch_alert_counts(orch_pool *p, const char *host, int idx, double now);
+/* is a request sent again a drop? Windows resends the end of a request as a probe after about two round trips, 10-50 ms on a
+ * near server; only a resend by the timer (300 ms and later) means that the packets are gone. Two probes gave "no answer" to
+ * twenty live Russian sites 0.0-0.1 s after their hello (user log ZAP-1995 2026-12-22), the answer came at 0.1 s */
+bool orch_resent_is_drop(int resent, int limit, uint64_t ms_since_request);
+#define ORCH_RESENT_MIN_MS 200
 #define ORCH_ALERT_PROVEN 5.0
 #define ORCH_ALERT_PAUSE_S 60.0
 #define ORCH_SERVER_FAILS 2

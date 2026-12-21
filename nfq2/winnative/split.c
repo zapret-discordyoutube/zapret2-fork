@@ -57,6 +57,7 @@ static HANDLE ev_main;
 static LPOVERLAPPED caller_ovl;
 static uint8_t *caller_buf;
 static UINT caller_len;
+void wn_batch_handed(void); /* batch.c: when the engine got the packets it works on */
 static WINDIVERT_ADDRESS *caller_addr;
 static UINT *caller_alen;
 static UINT caller_acap;
@@ -291,6 +292,7 @@ BOOL wn_split_recv(HANDLE handle, VOID *pPacket, UINT packetLen, UINT *pRecvLen,
 	{
 		if (pRecvLen) *pRecvLen = got;
 		*pAddrLen = an * sizeof(WINDIVERT_ADDRESS);
+		wn_batch_handed();
 		return TRUE;
 	}
 	if (!lpOverlapped) return WinDivertRecvEx(handle, pPacket, packetLen, pRecvLen, flags, pAddr, pAddrLen, NULL);
@@ -304,7 +306,7 @@ BOOL wn_split_recv(HANDLE handle, VOID *pPacket, UINT packetLen, UINT *pRecvLen,
 	caller_addr = pAddr;
 	caller_alen = pAddrLen;
 	caller_acap = acap;
-	if (WinDivertRecvEx(handle, pPacket, packetLen, pRecvLen, flags, pAddr, pAddrLen, &ovl_main)) return TRUE;
+	if (WinDivertRecvEx(handle, pPacket, packetLen, pRecvLen, flags, pAddr, pAddrLen, &ovl_main)) { wn_batch_handed(); return TRUE; }
 	if (GetLastError() != ERROR_IO_PENDING) return FALSE;
 	pending = true;
 	SetLastError(ERROR_IO_PENDING);
@@ -317,6 +319,7 @@ DWORD wn_split_wait(HANDLE h, DWORD ms)
 	{
 		HANDLE hs[2] = { ev_main, ev_q };
 		DWORD r = WaitForMultipleObjects(2, hs, FALSE, ms);
+		if (r != WAIT_TIMEOUT) wn_batch_handed();
 		return r == WAIT_TIMEOUT ? WAIT_TIMEOUT : r == WAIT_FAILED ? WAIT_FAILED : WAIT_OBJECT_0;
 	}
 	return WaitForSingleObject(h, ms);
