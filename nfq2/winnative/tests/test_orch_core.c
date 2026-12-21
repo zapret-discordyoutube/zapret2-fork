@@ -1137,8 +1137,50 @@ static void test_own_networks(void)
 	CHECK(!orch_own_has4(&o, 0x5B6C1A2Cu));
 }
 
+/* sing-box to a dead VPN server on the owner's PC 2026-12-22: up to 90 connections a second, every one a new strategy */
+static void test_storm(void)
+{
+	int say, tried = 0, said = 0;
+	/* a page opens many connections at once: under the limit each gets its strategy */
+	for (int i = 0; i < ORCH_STORM_N - 1; i++) CHECK(!orch_storm_open("a|1", 100 + i * 0.01, &say) && !say);
+	/* 90 a second for two minutes, not a byte back: one try per 2 s, a line a minute */
+	for (int i = 0; i < 90 * 120; i++) { tried += !orch_storm_open("b|2", 1000 + i / 90.0, &say); said += say > 0; }
+	CHECK(tried >= 55 && tried <= 95);
+	CHECK(said == 2);
+	CHECK(orch_storm_open("b|2", 1120.1, &say));
+	/* another server is not touched */
+	CHECK(!orch_storm_open("c|3", 1120.1, &say));
+	/* the server answered: everything is as before */
+	orch_storm_answer("b|2");
+	for (int i = 0; i < ORCH_STORM_N - 1; i++) CHECK(!orch_storm_open("b|2", 1120.2 + i * 0.01, &say));
+	CHECK(orch_storm_open("b|2", 1121, &say));
+	/* the program calmed down */
+	for (int i = 0; i < 20; i++) orch_storm_open("b|2", 1200 + i, &say);
+	CHECK(!orch_storm_open("b|2", 1221, &say));
+	/* the table is small: a flood of names drops the oldest, nothing breaks */
+	char key[32];
+	for (int i = 0; i < 100; i++) { snprintf(key, sizeof(key), "n%d|9", i); CHECK(!orch_storm_open(key, 1300 + i, &say)); }
+}
+
+/* a user's Chrome on 22.0.1.69, 2026-12-22: the engine saw the first packet of the hello, the server acknowledged both */
+static void test_fake_or_the_rest_of_the_hello(void)
+{
+	const uint8_t hello[6] = { 0x16, 3, 1, 0x06, 0xF9, 1 }; /* 1785 + 5 */
+	const uint32_t s = 0xFFFFFF00u; /* the sequence wraps inside the hello */
+	CHECK(orch_hello_size(hello, 6) == 1790);
+	CHECK(orch_hello_size((const uint8_t *)"GET / ", 6) == 0);
+	CHECK(!orch_ack_extra(s + 1790, s, s + 1400, 1790));   /* the rest of the hello */
+	CHECK(!orch_ack_extra(s + 1791, s, s + 1400, 1790));   /* and the client's FIN */
+	CHECK(!orch_ack_extra(s + 1400, s, s + 1400, 1790));
+	CHECK(orch_ack_extra(s + 2471, s, s + 1790, 1790) == 681);
+	CHECK(orch_ack_extra(s + 681, s, s + 185, 185) == 496); /* iana.org on win10: a real fake */
+	CHECK(orch_ack_extra(s + 681, s, s + 185, 0) == 496);
+	CHECK(!orch_ack_extra(s + 2000, s, s + 1448, 0));      /* no header: a full packet may have a next one */
+}
+
 int main(void)
 {
+	test_fake_or_the_rest_of_the_hello();
 	test_own_networks();
 	test_lighter_of_equal_ones();
 	test_plain_strategies_first_when_fakes_reach_the_server();
@@ -1159,6 +1201,7 @@ int main(void)
 	test_chooser_prefers_the_faster_of_working_ones();
 	test_no_probe_for_pinned_or_address_sites();
 	test_engine_mark();
+	test_storm();
 	test_host_failed();
 	test_browser_refused_answer();
 	test_cut_is_a_proof();

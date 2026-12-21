@@ -122,6 +122,7 @@ typedef struct oconn_s {
 	uint32_t out_end;          /* highest seq+len sent */
 	bool out_end_set;
 	int out_data, in_data, retrans;
+	uint32_t hello;            /* size of the browser's TLS hello by its header: it may take several packets */
 	uint32_t out_first;        /* seq of the client's first data: how much the server says it got (fake_reached) */
 	int retrans_in;            /* the hello resent after the server had already spoken: its answer was not taken */
 	uint64_t in_bytes;
@@ -142,7 +143,9 @@ typedef struct oconn_s {
 	uint32_t rec_left;           /* bytes still missing in the current record */
 	uint8_t hdr[5], hdr_have;
 	bool quic;                   /* began with a QUIC Initial : success only when the handshake ends */
-	bool left_alone;             /* a call joined in its middle: no strategy for all of its packets */
+	bool left_alone;             /* a call joined in its middle, or a storm: no strategy for all of its packets */
+	bool heard;                  /* the server sent data (orch_storm_answer was told) */
+	bool client_fin;             /* the client closed its side */
 	bool watch;                  /* judged a success on a small answer : still watched until it passes the cut */
 	/* the browser's requests: a request is new client data after server data (after the handshake, every
 	 * page request); t_wait_ms is when the oldest request still without an answer was sent. A stall is
@@ -1225,7 +1228,7 @@ static uint32_t fake_reached(const oconn *c, const struct tcphdr *tcp)
 {
 	if (!(tcp->th_flags & TH_ACK) || (tcp->th_flags & TH_RST) || !c->out_end_set || c->out_after_in || c->out_data + c->retrans >= 8) return 0;
 	uint32_t ack = ntohl(tcp->th_ack);
-	return (int32_t)(ack - c->out_end) > 1 ? ack - c->out_first : 0;
+	return orch_ack_extra(ack, c->out_first, c->out_end, c->hello) ? ack - c->out_first : 0;
 }
 
 static void addr_blocked_check(oconn *c, bool silent);
@@ -1420,6 +1423,31 @@ static void addr_blocked_check(oconn *c, bool silent)
 		now_wall(), orch_pool_key(c->op->pool), host, n, c->ip, (unsigned)c->port, app);
 	DLOG("orchestra: %s\n", line);
 	orch_events_put(line);
+}
+
+/* a program that hammers a silent server (orch_storm_open): most of its connections go without a strategy */
+static const char *storm_key(const oconn *c, char *key, size_t size)
+{
+	snprintf(key, size, "%s|%s", c->host, c->ip);
+	return key;
+}
+static bool storm_skip(oconn *c)
+{
+	char key[ORCH_HOST_MAX + 48];
+	int say = 0;
+	if (!c->ip[0]) return false;
+	bool skip = orch_storm_open(storm_key(c, key, sizeof(key)), now_wall(), &say);
+	if (say && !c->quiet)
+	{
+		char host[ORCH_HOST_MAX * 2], app[100], line[500];
+		json_str(host, sizeof(host), c->sni[0] ? c->sni : c->host);
+		json_str(app, sizeof(app), c->app);
+		snprintf(line, sizeof(line), "{\"t\":%.0f,\"ev\":\"storm\",\"pool\":\"%s\",\"host\":\"%s\",\"strategy\":\"\",\"ok\":0,\"fail\":0,\"n\":%d,\"ip\":\"%s\",\"port\":%u,\"app\":\"%s\"}",
+			now_wall(), orch_pool_key(c->op->pool), host, say, c->ip, (unsigned)c->port, app);
+		DLOG("orchestra: %s\n", line);
+		orch_events_put(line);
+	}
+	return skip;
 }
 
 /* a UDP flow got no answer: the failure is reported, and while rotations are left (rotate=, off by default)
@@ -2122,10 +2150,26 @@ static void orch_packet(oprofile *op, const t_lua_desync_context *ctx)
 	/* the engine asks twice per packet (search pass and call pass) : count each packet once */
 	const t_ctrack_position *pos = (in ^ params.server) ? &ct->pos.server : &ct->pos.client;
 	uint64_t *last = in ? &c->last_pc_in : &c->last_pc_out;
-	if (*last == pos->pcounter) return;
+	if (*last == pos->pcounter)
+	{
+		/* the packets of a hello in several packets are held and replayed with one and the same counter: the second one is
+		 * no repeat, the browser has sent it too (see orch_ack_extra) */
+		if (!in && dis->tcp && dis->len_payload && c->out_end_set && !c->in_data)
+		{
+			uint32_t end = ntohl(dis->tcp->th_seq) + (uint32_t)dis->len_payload;
+			if ((int32_t)(end - c->out_end) > 0) { c->out_bytes += end - c->out_end; c->out_end = end; }
+		}
+		return;
+	}
 	*last = pos->pcounter;
 	c->seen = time(NULL);
 	if (in && dis->len_payload && !op->voice) t_alive_ms = now_ms();
+	if (in && dis->len_payload && dis->tcp && !c->heard && c->host[0])
+	{
+		char key[ORCH_HOST_MAX + 48];
+		c->heard = true;
+		orch_storm_answer(storm_key(c, key, sizeof(key)));
+	}
 
 	if (c->strat < 0 && !in && remote_is_local(dis))
 	{
@@ -2169,6 +2213,12 @@ static void orch_packet(oprofile *op, const t_lua_desync_context *ctx)
 				/* the engine was restarted in the middle of a call: the filter has already let it through or has not, a
 				 * fake thrown into live voice changes nothing for the better, and the call says nothing about the
 				 * strategies of other protocols (ZAP-0488 2026-12-22: 40 restarts, Discord servers learned as "unknown") */
+				c->strat = -1;
+				c->done = true;
+				c->left_alone = true;
+			}
+			else if (dis->tcp && storm_skip(c))
+			{
 				c->strat = -1;
 				c->done = true;
 				c->left_alone = true;
@@ -2221,6 +2271,14 @@ static void orch_packet(oprofile *op, const t_lua_desync_context *ctx)
 				 * not cut these, the server or the program closed it its own way; no strategy would change that (xray.exe
 				 * going "direct" to yandex.net 2026-12-19: pass got 20 resets after a full handshake, Russian sites slow) */
 				if (c->in_data && home_pass(c)) conn_drop(c);
+				/* the answer came whole and nothing was asked since: this is how the server ends the connection (codex.exe
+				 * and chatgpt.exe on the owner's PC 2026-12-22: 23 of 76 connections to chatgpt.com with the same 12 KB
+				 * and 0.5 s as the successes were "reset by the filter"). Where a filter cuts by volume, or without TLS
+				 * records to tell a whole answer from a cut one, only after the client has closed its side too */
+				else if (c->in_data && !tls_incomplete(c) && !c->t_wait_ms && answered(c) &&
+				         (c->client_fin || (!c->tls_off && !in_cut_zone(c))))
+					conn_finish(c, true, "closed");
+				else if (c->client_fin && c->in_data && !tls_incomplete(c)) conn_drop(c);
 				else conn_finish(c, false, "rst");
 				return;
 			}
@@ -2236,7 +2294,7 @@ static void orch_packet(oprofile *op, const t_lua_desync_context *ctx)
 				wn_rst_want = true;
 				wn_rst_seq = c->in_hi_set ? c->in_hi : ct->pos.server.seq0 + 1;
 				wn_rst_ack = c->out_end;
-				report_sent = c->out_end - c->out_first;
+				report_sent = c->out_end - c->out_first > c->hello ? c->out_end - c->out_first : c->hello;
 				report_acked = got;
 				conn_finish(c, false, "fake_reached");
 				report_sent = report_acked = 0;
@@ -2331,6 +2389,7 @@ static void orch_packet(oprofile *op, const t_lua_desync_context *ctx)
 		}
 		else if (dis->tcp->th_flags & (TH_RST | TH_FIN))
 		{
+			if (dis->tcp->th_flags & TH_FIN) c->client_fin = true;
 			/* the browser gave up on a hello nobody answered, while the server answered another connection */
 			if (sibling_answered(c, now_ms())) conn_finish(c, false, "retrans");
 			/* the browser closed before a complete answer : no verdict (see conn_drop) */
@@ -2358,7 +2417,7 @@ static void orch_packet(oprofile *op, const t_lua_desync_context *ctx)
 				if (!c->out_data && dis->len_payload >= 3 && dis->data_payload[0] == 0x16 && dis->data_payload[1] == 0x03)
 					c->tls_client = true;
 				if (c->in_data) c->out_after_in = true;
-				if (!c->out_end_set) c->out_first = seq;
+				if (!c->out_end_set) { c->out_first = seq; c->hello = orch_hello_size(dis->data_payload, dis->len_payload); }
 				c->out_end = end;
 				c->out_end_set = true;
 				c->out_data++;

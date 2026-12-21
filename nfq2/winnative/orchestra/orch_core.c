@@ -1413,3 +1413,72 @@ bool orch_own_has4(const orch_own_nets *o, uint32_t ip)
 		if (o->ip4[i] == ip) return true;
 	return false;
 }
+
+/* ---- storm ---- */
+#define STORM_ROWS 16
+static struct { char key[ORCH_HOST_MAX + 48]; double t0, last, tried, said; int n, opened; bool on; } storms[STORM_ROWS];
+
+static int storm_row(const char *key)
+{
+	for (int i = 0; i < STORM_ROWS; i++) if (storms[i].key[0] && !strcmp(storms[i].key, key)) return i;
+	return -1;
+}
+
+bool orch_storm_open(const char *key, double now, int *say)
+{
+	if (say) *say = 0;
+	if (!key || !*key) return false;
+	int i = storm_row(key);
+	if (i < 0)
+	{
+		i = 0;
+		for (int k = 1; k < STORM_ROWS && storms[i].key[0]; k++) if (!storms[k].key[0] || storms[k].last < storms[i].last) i = k;
+		memset(&storms[i], 0, sizeof(storms[i]));
+		snprintf(storms[i].key, sizeof(storms[i].key), "%s", key);
+		storms[i].t0 = now;
+		storms[i].said = -ORCH_STORM_SAY_S;
+	}
+	if (now - storms[i].t0 >= ORCH_STORM_WIN_S)
+	{
+		if (storms[i].n < ORCH_STORM_N) { storms[i].on = false; storms[i].opened = 0; }
+		storms[i].t0 = now;
+		storms[i].n = 0;
+	}
+	storms[i].last = now;
+	storms[i].n++;
+	storms[i].opened++;
+	if (!storms[i].on && storms[i].n >= ORCH_STORM_N) { storms[i].on = true; storms[i].tried = now; }
+	else if (!storms[i].on) return false;
+	if (now - storms[i].said >= ORCH_STORM_SAY_S)
+	{
+		if (say) *say = storms[i].opened;
+		storms[i].said = now;
+		storms[i].opened = 0;
+	}
+	if (now - storms[i].tried < ORCH_STORM_TRY_S) return true;
+	storms[i].tried = now;
+	return false;
+}
+
+void orch_storm_answer(const char *key)
+{
+	int i = key && *key ? storm_row(key) : -1;
+	if (i < 0) return;
+	storms[i].on = false;
+	storms[i].n = 0;
+	storms[i].t0 = storms[i].last;
+	storms[i].opened = 0;
+}
+
+uint32_t orch_hello_size(const uint8_t *data, size_t len)
+{
+	return len >= 6 && data[0] == 0x16 && data[1] == 0x03 && data[5] == 0x01 ? 5u + ((uint32_t)data[3] << 8 | data[4]) : 0;
+}
+
+uint32_t orch_ack_extra(uint32_t ack, uint32_t first, uint32_t end, uint32_t hello)
+{
+	uint32_t sent = end - first;
+	if (!hello && sent >= ORCH_FULL_PACKET) return 0;
+	if (hello > sent) sent = hello;
+	return (int32_t)(ack - first) > (int32_t)sent + 1 ? ack - first - sent : 0;
+}

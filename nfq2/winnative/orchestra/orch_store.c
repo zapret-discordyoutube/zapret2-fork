@@ -57,6 +57,14 @@ static const char *speed_columns[] = {
 	"ALTER TABLE host_stat ADD COLUMN ms REAL", "ALTER TABLE host_stat ADD COLUMN nms INTEGER",
 	"ALTER TABLE host_stat ADD COLUMN kbs REAL", "ALTER TABLE host_stat ADD COLUMN nkbs INTEGER" };
 
+/* once per database: 22.0.1.69 (published 2026-12-22 01:15 MSK) reset good connections whose TLS hello takes two packets and
+ * counted a failure of the strategy each time (orch_ack_extra). What failed on TLS sites since then proves nothing:
+ * the failures are dropped, the successes stay */
+static const char *fix_false_fakes =
+	"UPDATE host_stat SET fail=0 WHERE pool='tls' AND t>=1797891240 AND NOT EXISTS(SELECT 1 FROM meta WHERE key='false_fakes_69');"
+	"UPDATE strategy_stat SET fail=MIN(fail, ok) WHERE pool='tls' AND t>=1797891240 AND NOT EXISTS(SELECT 1 FROM meta WHERE key='false_fakes_69');"
+	"INSERT OR IGNORE INTO meta VALUES('false_fakes_69', '1');";
+
 static void batch_free(batch *b)
 {
 	if (!b) return;
@@ -221,6 +229,7 @@ bool orch_store_open(const char *path, double now)
 	if (!exec_sql(schema)) { sqlite3_close(db); db = NULL; return false; }
 	for (size_t i = 0; i < sizeof(speed_columns) / sizeof(speed_columns[0]); i++)
 		sqlite3_exec(db, speed_columns[i], NULL, NULL, NULL); /* already there: an error, nothing to do */
+	exec_sql(fix_false_fakes);
 	sqlite3_stmt *st;
 	if (sqlite3_prepare_v2(db, "INSERT INTO run(started) VALUES(?1)", -1, &st, NULL) == SQLITE_OK)
 	{

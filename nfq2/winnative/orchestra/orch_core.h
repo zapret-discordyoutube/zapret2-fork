@@ -234,6 +234,31 @@ double orch_quic_stuck(orch_pool *p, const char *host, int idx, double now);
 bool orch_host_is_off(orch_pool *p, const char *host, double now);
 void orch_clear_dirty(orch_pool *p);
 
+/* A program that opens connection after connection to a server which does not say a byte (sing-box to a dead VPN server on
+ * the owner's PC 2026-12-22: up to 90 a second, 53000 tries of 360 strategies in an hour, each with its fakes, a log of
+ * 12 MB). Trying another strategy on every one of them finds nothing and feeds the flood. After ORCH_STORM_N connections in
+ * ORCH_STORM_WIN_S without an answer only one per ORCH_STORM_TRY_S gets a strategy, the search goes on slowly; the first
+ * byte from the server ends the storm. key: the name and the address */
+#define ORCH_STORM_N 30
+#define ORCH_STORM_WIN_S 10.0
+#define ORCH_STORM_TRY_S 2.0
+#define ORCH_STORM_SAY_S 60.0
+/* a new connection. true: leave it without a strategy. *say (may be NULL): connections since the last report when it is
+ * time to write one (at the start of the storm, then once a minute), else 0 */
+bool orch_storm_open(const char *key, double now, int *say);
+/* the server sent data on a connection of key */
+void orch_storm_answer(const char *key);
+
+/* bytes the server acknowledges beyond what the browser can have sent: they are a fake of the strategy. first and end: seq
+ * of the browser's first data and of the end of what the engine has seen from it; hello: the size of the browser's TLS
+ * hello by its own header (0 unknown). The engine may have seen only the first packet of the hello, the server
+ * acknowledges all of it: 1400 seen, 1790 acknowledged, a good connection was reset (Chrome's hello of 1.8 KB on 22.0.1.69,
+ * 2026-12-22, 257 of 258 such verdicts were false). Without the header a full first packet proves nothing. 0: all is well */
+uint32_t orch_ack_extra(uint32_t ack, uint32_t first, uint32_t end, uint32_t hello);
+#define ORCH_FULL_PACKET 1000
+/* size of the TLS hello by the header of its first record, 0 when the data is not one */
+uint32_t orch_hello_size(const uint8_t *data, size_t len);
+
 /* QUIC datagrams (RFC 9000 17.2-17.3): an Initial of a client starts a QUIC connection; a short header
  * packet from the server means the handshake is over and the page data flows. Until then a QUIC
  * answer proves nothing : the server can answer the Initial and the handshake still never finishes

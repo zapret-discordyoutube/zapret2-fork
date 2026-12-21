@@ -103,6 +103,31 @@ int main(void)
 	orch_store_close(NULL, 3001);
 	orch_pool_destroy(p);
 
+	/* the false failures of 22.0.1.69 go once; older ones, other pools and the successes stay */
+	{
+		sqlite3 *d;
+		CHECK(sqlite3_open(path, &d) == SQLITE_OK);
+		CHECK(sqlite3_exec(d, "DELETE FROM meta WHERE key='false_fakes_69'; DELETE FROM host_stat;"
+			"INSERT INTO host_stat(pool,host,id,ok,fail,t) VALUES('tls','new.com','fake2',2,5,1797891840),('tls','old.com','fake2',2,5,1797890640),('quic','new.com','fake2',2,5,1797891840)",
+			NULL, NULL, NULL) == SQLITE_OK);
+		sqlite3_close(d);
+	}
+	CHECK(orch_store_open(path, 4000));
+	orch_store_close(NULL, 4001);
+	CHECK(count(path, "SELECT fail FROM host_stat WHERE pool='tls' AND host='new.com'") == 0);
+	CHECK(count(path, "SELECT ok FROM host_stat WHERE pool='tls' AND host='new.com'") == 2);
+	CHECK(count(path, "SELECT fail FROM host_stat WHERE host='old.com'") == 5);
+	CHECK(count(path, "SELECT fail FROM host_stat WHERE pool='quic'") == 5);
+	{
+		sqlite3 *d;
+		CHECK(sqlite3_open(path, &d) == SQLITE_OK);
+		CHECK(sqlite3_exec(d, "UPDATE host_stat SET fail=5", NULL, NULL, NULL) == SQLITE_OK);
+		sqlite3_close(d);
+	}
+	CHECK(orch_store_open(path, 5000));
+	orch_store_close(NULL, 5001);
+	CHECK(count(path, "SELECT fail FROM host_stat WHERE pool='tls' AND host='new.com'") == 5);
+
 	unlink(path);
 	char w[64]; snprintf(w, sizeof(w), "%s-wal", path); unlink(w);
 	snprintf(w, sizeof(w), "%s-shm", path); unlink(w);
