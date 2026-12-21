@@ -983,6 +983,84 @@ static void test_failures_while_the_address_is_down_are_not_counted(void)
 	orch_pool_destroy(p);
 }
 
+static int ev_lighter;
+static char lighter_from[64], lighter_to[64];
+static void lighter_cb(void *ud, const orch_event *ev)
+{
+	(void)ud;
+	if (ev->kind == ORCH_EV_CHOOSE && ev->n == ORCH_WHY_LIGHTER)
+	{
+		ev_lighter++;
+		snprintf(lighter_from, 64, "%s", ev->from);
+		snprintf(lighter_to, 64, "%s", ev->strategy);
+	}
+}
+
+static orch_pool *cost_pool(enum orch_tier light_tier)
+{
+	orch_pool *p = orch_pool_create("tls", NULL, 5);
+	orch_strategy_add(p, "heavy", ORCH_TIER_STABLE);
+	orch_strategy_add(p, "light", light_tier);
+	orch_strategy_set_cost(p, 0, 24);
+	orch_strategy_set_cost(p, 1, 2);
+	orch_pool_config(p)->explore = 0;
+	orch_pool_set_event_cb(p, lighter_cb, NULL);
+	ev_lighter = 0;
+	return p;
+}
+
+static void test_lighter_of_equal_ones(void)
+{
+	/* a new site, both equal by everything this computer knows: the lighter one, and the log says why */
+	orch_pool *p = cost_pool(ORCH_TIER_STABLE);
+	CHECK(orch_strategy_cost(p, 0) == 24 && orch_strategy_cost(p, 1) == 2);
+	CHECK(orch_choose(p, "new.com", 100) == 1);
+	CHECK(ev_lighter == 1 && !strcmp(lighter_from, "heavy") && !strcmp(lighter_to, "light"));
+	orch_pool_destroy(p);
+
+	/* without weights the first one wins the tie, as before */
+	p = cost_pool(ORCH_TIER_STABLE);
+	orch_strategy_set_cost(p, 0, 0);
+	orch_strategy_set_cost(p, 1, 0);
+	CHECK(orch_choose(p, "new.com", 100) == 0 && ev_lighter == 0);
+	orch_pool_destroy(p);
+
+	/* both work here as reliably and about as fast (100 and 105 ms): the lighter one */
+	p = cost_pool(ORCH_TIER_STABLE);
+	orch_load_host_stat(p, "site.com", 0, 4, 0, 100);
+	orch_load_host_stat(p, "site.com", 1, 4, 0, 100);
+	orch_load_host_speed(p, "site.com", 0, 100, 5, 0, 0);
+	orch_load_host_speed(p, "site.com", 1, 105, 5, 0, 0);
+	CHECK(orch_choose(p, "site.com", 100) == 1);
+	orch_pool_destroy(p);
+
+	/* the light one is twice slower here: speed wins */
+	p = cost_pool(ORCH_TIER_STABLE);
+	orch_load_host_stat(p, "site.com", 0, 4, 0, 100);
+	orch_load_host_stat(p, "site.com", 1, 4, 0, 100);
+	orch_load_host_speed(p, "site.com", 0, 100, 5, 0, 0);
+	orch_load_host_speed(p, "site.com", 1, 200, 5, 0, 0);
+	CHECK(orch_choose(p, "site.com", 100) == 0);
+	orch_pool_destroy(p);
+
+	/* the light one failed here now and then: reliability wins */
+	p = cost_pool(ORCH_TIER_STABLE);
+	orch_load_host_stat(p, "site.com", 0, 6, 0, 100);
+	orch_load_host_stat(p, "site.com", 1, 4, 2, 100);
+	CHECK(orch_choose(p, "site.com", 100) == 0);
+	orch_pool_destroy(p);
+
+	/* a new site: a recommended heavy one goes before a stock light one, the weight only orders near ties */
+	p = orch_pool_create("tls", NULL, 5);
+	orch_strategy_add(p, "heavy", ORCH_TIER_RECOMMENDED);
+	orch_strategy_add(p, "light", ORCH_TIER_STOCK);
+	orch_strategy_set_cost(p, 0, 60);
+	orch_strategy_set_cost(p, 1, 1);
+	orch_pool_config(p)->explore = 0;
+	CHECK(orch_choose(p, "new.com", 100) == 0);
+	orch_pool_destroy(p);
+}
+
 static void test_own_networks(void)
 {
 	/* owner log 2026-12-21: the PC's own 2a00:1370:8186:18d3::/64 (MGTS) went through the strategies */
@@ -1007,6 +1085,7 @@ static void test_own_networks(void)
 int main(void)
 {
 	test_own_networks();
+	test_lighter_of_equal_ones();
 	test_quic_packets();
 	test_quic_off();
 	test_quic_stuck_is_short();

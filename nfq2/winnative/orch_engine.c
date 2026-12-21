@@ -163,6 +163,10 @@ typedef struct oconn_s {
 	 * server, 181 "successes" while the browser showed SSL_ERROR_BAD_MAC_READ */
 	bool tls_client;
 	bool out_after_in;           /* the browser sent data after the server first spoke */
+	/* quick replies of the server to the client's words (dialogue): a long-lived connection is judged by them */
+	uint8_t dialog;
+	bool ask_open;               /* the client spoke after the server, no reply yet */
+	uint64_t t_ask_ms;
 	int rotations;               /* strategies this UDP flow went through (udp_fail_rotate) */
 	int out_since_in;            /* UDP packets the program sent since the server last answered (udp_cut) */
 	bool udp;
@@ -206,6 +210,9 @@ static bool tls_incomplete(const oconn *c)
  * "stalled" dozens of times on the owner's PC 2026-12-19, ↑1 KB ↓5 KB, and kept unlocking google.com over IPv6);
  * the shortest real request (curl) is ~220 bytes, a browser's 400+ */
 #define REQ_MIN 180
+/* a long-lived connection: this many quick replies (within DIALOG_REPLY_MS of the client's words) are its verdict */
+#define DIALOG_N 4
+#define DIALOG_REPLY_MS 3000
 static bool answered(const oconn *c)
 {
 	/* tls_off means "not TLS, any answer counts" - only for a connection that did not begin with a TLS hello */
@@ -478,6 +485,36 @@ static orch_pool *pool_get(const char *key)
 	orch_pool_set_event_cb(p, on_event, NULL);
 	pools[npools++] = p;
 	return p;
+}
+
+/* how heavy one instance of a strategy is: one Lua call, plus the packets it sends (a fake or a send times its repeats),
+ * the parts it cuts the request into and an overlap. A rough count, it only orders strategies that work about as well */
+#define UNKNOWN_COST 8
+static int instance_cost(const struct func_list *f)
+{
+	/* the plain tricks of zapret-antidpi.lua: their arguments say what they send. A composite function of the
+	 * program's own Lua (tls_aggressive, http_mgts_combo ...) sends what its code decides: counted as an average
+	 * strategy, never as a light one (win10 2026-12-21: tls_aggressive came out as weight 1 and won every tie) */
+	static const char *const plain[] = { "send", "pktmod", "http_domcase", "http_hostcase", "http_methodeol", "http_unixeol",
+		"synack_split", "synack", "wsize", "wssize", "syndata", "rst", "fake", "multisplit", "multidisorder",
+		"multidisorder_legacy", "hostfakesplit", "fakedsplit", "fakeddisorder", "tcpseg", "oob", "udplen", "dht_dn", NULL };
+	const char *fn = f->func;
+	if (!strcmp(fn, "pass") || !strcmp(fn, "drop")) return 0;
+	bool known = false;
+	for (int i = 0; plain[i] && !known; i++) known = !strcmp(fn, plain[i]);
+	if (!known) return UNKNOWN_COST;
+	int c = 1;
+	if (strstr(fn, "fake") || strstr(fn, "send") || strstr(fn, "syndata") || strstr(fn, "flood") || strstr(fn, "garbage") ||
+	    strstr(fn, "pipeline"))
+	{
+		int r = arg_int(f, "repeats", 1);
+		c += r < 1 ? 1 : r > 100 ? 100 : r;
+	}
+	const char *pos = arg_get(f, "pos");
+	if (pos) { c++; for (const char *s = pos; *s; s++) c += *s == ','; }
+	else if (strstr(fn, "split") || strstr(fn, "disorder")) c++;
+	if (arg_get(f, "seqovl")) c++;
+	return c;
 }
 
 static enum orch_tier tier_of(const char *s)
@@ -835,6 +872,22 @@ static oprofile *profile_get(const struct desync_profile *dp)
 			k++;
 			int idx = op->strat_of[k];
 			if (op->syn_touch && idx >= 0 && idx < op->nsyn_touch && !strcmp(f->func, "syndata")) op->syn_touch[idx] = 1;
+		}
+		/* the weight of each strategy in this profile; one used by several profiles of the pool keeps the heaviest */
+		int ns = orch_strategy_count(op->pool);
+		int *cost = calloc(ns > 0 ? ns : 1, sizeof(int));
+		if (cost)
+		{
+			k = 0;
+			LIST_FOREACH(f, &dp->lua_desync, next)
+			{
+				k++;
+				int idx = op->strat_of[k];
+				if (idx >= 0 && idx < ns) cost[idx] += instance_cost(f);
+			}
+			for (int i = 0; i < ns; i++)
+				if (cost[i] > orch_strategy_cost(op->pool, i)) orch_strategy_set_cost(op->pool, i, cost[i]);
+			free(cost);
 		}
 	}
 	/* a QUIC pool with a strategy that is only "drop": the way to turn QUIC off for a site whose handshake
@@ -1389,7 +1442,7 @@ static void client_burst(oconn *c, uint32_t len, uint64_t ms)
 		if (!c->t_wait_ms) c->t_wait_ms = ms;
 		return;
 	}
-	if (c->spoke_last) { c->burst = 0; c->spoke_last = false; c->burst_open = true; }
+	if (c->spoke_last) { c->burst = 0; c->spoke_last = false; c->burst_open = true; c->ask_open = true; c->t_ask_ms = ms; }
 	c->burst += len;
 	if (c->burst_open && c->burst >= REQ_MIN)
 	{
@@ -1952,6 +2005,11 @@ static void orch_packet(oprofile *op, const t_lua_desync_context *ctx)
 					c->t_wait_ms = 0;
 					c->spoke_last = true;
 					if (c->reqs) c->in_after_req += fresh;
+					if (c->ask_open)
+					{
+						c->ask_open = false;
+						if (ms - c->t_ask_ms <= DIALOG_REPLY_MS && c->dialog < 255) c->dialog++;
+					}
 				}
 				tls_feed(c, ntohl(dis->tcp->th_seq), dis->data_payload, dis->len_payload);
 				/* TLS alert record as the first answer : the server or the DPI refused the hello */
@@ -1991,6 +2049,13 @@ static void orch_packet(oprofile *op, const t_lua_desync_context *ctx)
 						(c->t_16k_ms && c->t_last_in_ms - c->t_16k_ms >= THROTTLE_TAIL_MS);
 					conn_finish(c, !slow, slow ? "throttled" : "big");
 				}
+				/* a long-lived connection (DoH, a sync or VPN control channel, a gRPC stream) talks in small questions and
+				 * answers for minutes: it is never quiet for QUIET_S and often stays under ANSWER_MIN, so it got no verdict
+				 * at all (quad9.net in sing-box, syncthing.net, codeium.com on the owner's PC 2026-12-21). Several quick
+				 * replies to the client, ending on a record boundary, are answers the strategy let through. A preconnect
+				 * the browser never used has two such replies at most (its settings and their acknowledgement) */
+				else if (fresh && c->dialog >= DIALOG_N && !c->tls_off && !tls_incomplete(c) && !in_cut_zone(c))
+					conn_finish(c, true, "dialogue");
 			}
 			/* the server closed after a complete answer */
 			if ((dis->tcp->th_flags & TH_FIN) && c->in_data && !tls_incomplete(c))

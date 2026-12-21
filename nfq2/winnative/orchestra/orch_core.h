@@ -71,6 +71,10 @@ const char *orch_pool_key(const orch_pool *p);
 
 /* strategies are added once, in catalog order. returns the index or -1 (duplicate id, no memory) */
 int orch_strategy_add(orch_pool *p, const char *id, enum orch_tier tier);
+/* how heavy a strategy is (extra packets and calls per connection, from its instances): of near equal ones the lighter
+ * goes first (ORCH_WHY_LIGHTER). 0 = nothing extra (pass) or not known */
+void orch_strategy_set_cost(orch_pool *p, int idx, int cost);
+int orch_strategy_cost(const orch_pool *p, int idx);
 int orch_strategy_count(const orch_pool *p);
 int orch_strategy_find(const orch_pool *p, const char *id);
 const char *orch_strategy_id(const orch_pool *p, int idx);
@@ -194,6 +198,8 @@ enum {
 	ORCH_WHY_FASTEST = 13,    /* it works here and is the fastest of the strategies that do */
 	ORCH_WHY_HOME = 14,       /* a new site on a Russian service's network: first without bypass (orch_choose_home) */
 	ORCH_WHY_HINT = 15,       /* not tried here yet: it works for other people on the same provider (report server hints) */
+	ORCH_WHY_LIGHTER = 16,    /* as reliable and fast as the heavier one (from), lighter: fewer extra packets.
+	                           * kbs_old / kbs_new carry the two costs */
 };
 
 /* A named site reached over IPv6 is learned apart from the same site over IPv4: its key is the name + this tag.

@@ -9,6 +9,7 @@
 typedef struct {
 	char id[ORCH_ID_MAX];
 	uint8_t tier;
+	uint16_t cost;        /* how heavy it is: extra packets and calls per connection (orch_strategy_set_cost), 0 none */
 	float gbig;           /* answers it carried past the volume cut on this machine (ORCH_PROOF_BIG) */
 	float kok[ORCH_BLOCK_N], kfail[ORCH_BLOCK_N]; /* outcomes on sites blocked each way (orch_note_block), this run */
 } strat_t;
@@ -232,6 +233,16 @@ int orch_strategy_add(orch_pool *p, const char *id, enum orch_tier tier)
 	return p->n++;
 }
 
+void orch_strategy_set_cost(orch_pool *p, int idx, int cost)
+{
+	if (p && idx >= 0 && idx < p->n) p->s[idx].cost = (uint16_t)(cost < 0 ? 0 : cost > 65535 ? 65535 : cost);
+}
+
+int orch_strategy_cost(const orch_pool *p, int idx)
+{
+	return (p && idx >= 0 && idx < p->n) ? p->s[idx].cost : 0;
+}
+
 bool orch_exclude_add(orch_pool *p, const char *host_suffix, const char *strategy_id)
 {
 	int idx = orch_strategy_find(p, strategy_id);
@@ -423,6 +434,16 @@ static void emit(orch_pool *p, enum orch_event_kind kind, const host_t *h, int i
 #define CH_OFF_S 86400.0   /* two failed probes: the site is left alone for a day */
 
 static double ms_of(float l) { return exp2(l); }
+
+/* of two strategies that open a site about as reliably and as fast the lighter goes first: fewer extra packets for the
+ * filter to see, less work for the processor (owner 2026-12-21 «наиболее простая для процессора и для памяти, и для
+ * сети»). The heaviest loses COST_W, as much as a strategy ~15 % slower or a few points of success rate: it only
+ * orders near ties and never puts a light flaky one before a reliable one. Cost 1 loses 1/5 of it, 3 loses 2/5, 31+ all */
+#define COST_W 0.04
+static double cost_pen(const orch_pool *p, int i)
+{
+	return COST_W * fmin(1.0, log2(1.0 + p->s[i].cost) / 5.0);
+}
 
 /* it reliably opens this site: the lock, or clearly more successes than failures and none failed lately */
 static bool works_here(const host_t *h, int i)
@@ -684,8 +705,8 @@ static int choose_impl(orch_pool *p, const char *name, const char *net, const si
 	pool_decay(p, now);
 
 	bool explore = p->cfg.explore > 0 && rnd01(p) < p->cfg.explore;
-	double best_nofly = -1e9;
-	int besti_nofly = -1;
+	double best_nofly = -1e9, best_raw = -1e9;
+	int besti_nofly = -1, besti_raw = -1; /* raw: the best if all strategies weighed the same */
 	/* has anything worked here ? then every connection takes the best one, else spread the burst */
 	bool known = false;
 	/* an old success of a strategy that failed twice since proves nothing now (cdnx365.com 2026-12-19: one stale success
@@ -751,6 +772,8 @@ static int choose_impl(orch_pool *p, const char *name, const char *net, const si
 		/* of the strategies that work here the faster goes first: twice slower loses SPEED_W, which reorders
 		 * strategies that work about as reliably and never puts a flaky fast one before a reliable one */
 		if (works_here(h, i)) v -= SPEED_W * slowness(h, i, bl, br);
+		if (v > best_raw || besti_raw < 0) { best_raw = v; besti_raw = i; }
+		v -= cost_pen(p, i);
 		if (v > best_nofly || besti_nofly < 0) { best_nofly = v; besti_nofly = i; }
 		/* already being tried by a parallel connection : the next one tries the next candidate */
 		if (!known && h->nfly) { int f = 0; for (int k = 0; k < h->nfly; k++) f += h->fly[k].idx == i; v -= 0.5 * f; }
@@ -778,6 +801,19 @@ static int choose_impl(orch_pool *p, const char *name, const char *net, const si
 	else if (h->fail[besti] > 0.5f || h->miss[besti] >= 2) why = ORCH_WHY_ALL_FAILED;
 	if (nb && nb != nbs) free(nb);
 	if (besti >= 0 && avoid >= 0) why = ORCH_WHY_NET_LOCK;
+	/* it won only by being lighter than an equal one: the log names the heavier one it was preferred to */
+	if (besti >= 0 && besti_raw >= 0 && besti_raw != besti && besti == besti_nofly &&
+	    (why == ORCH_WHY_NEW || why == ORCH_WHY_WORKED_HERE || why == ORCH_WHY_FASTEST) && p->s[besti].cost < p->s[besti_raw].cost)
+	{
+		if (p->cb && (h->lock < 0 || avoid >= 0))
+		{
+			orch_event ev = { ORCH_EV_CHOOSE, p->key, h->name, orch_strategy_id(p, besti), 0, 0, ORCH_WHY_LIGHTER,
+				orch_strategy_id(p, besti_raw), h->nlat[besti_raw] ? ms_of(h->lat[besti_raw]) : 0,
+				h->nlat[besti] ? ms_of(h->lat[besti]) : 0, p->s[besti_raw].cost, p->s[besti].cost };
+			emit_ev(p, &ev, h, besti);
+		}
+		return besti;
+	}
 	if (besti >= 0 && (h->lock < 0 || avoid >= 0)) emit(p, ORCH_EV_CHOOSE, h, besti, why);
 	return besti;
 }
