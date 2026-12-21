@@ -20,6 +20,7 @@
 #include <stdlib.h>
 #include <windows.h>
 
+#include "windivert/windivert.h"
 #include "redirect_core.h"
 
 uint8_t __real_dpi_desync_packet(uint32_t fwmark, const char *ifin, const char *ifout, const uint8_t *data_pkt, size_t len_pkt, uint8_t *mod_pkt, size_t *len_mod_pkt);
@@ -77,7 +78,7 @@ static void flow_put(uint8_t proto, uint16_t lport, uint32_t good, uint32_t bad,
 	flows[i].proto = proto; flows[i].lport = lport; flows[i].good = good; flows[i].bad = bad; flows[i].seen = now;
 }
 
-uint8_t __wrap_dpi_desync_packet(uint32_t fwmark, const char *ifin, const char *ifout, const uint8_t *data_pkt, size_t len_pkt, uint8_t *mod_pkt, size_t *len_mod_pkt)
+static uint8_t redirect_packet(uint32_t fwmark, const char *ifin, const char *ifout, const uint8_t *data_pkt, size_t len_pkt, uint8_t *mod_pkt, size_t *len_mod_pkt)
 {
 	if (npairs < 0) load_pairs();
 	if (!npairs || len_pkt < 20 || len_pkt > PKT_MAX || (data_pkt[0] >> 4) != 4 || (data_pkt[9] != 6 && data_pkt[9] != 17))
@@ -129,6 +130,46 @@ uint8_t __wrap_dpi_desync_packet(uint32_t fwmark, const char *ifin, const char *
 	}
 	if (*len_mod_pkt >= 20 && (mod_pkt[0] >> 4) == 4) wn_redirect_rewrite(mod_pkt, *len_mod_pkt, 12, flows[f].bad);
 	return (uint8_t)((v & ~V_MASK) | V_MODIFY);
+}
+
+/* a connection the strategy broke for good (a fake reached the server, orch_engine.c fake_reached): the browser gets a
+ * reset at once instead of resending its hello for ~20 s. It goes in as an incoming packet of the server, under the
+ * address the browser knows; the browser opens the page anew and another strategy takes the connection */
+extern bool wn_rst_want;
+extern uint32_t wn_rst_seq, wn_rst_ack;
+bool windivert_send(const uint8_t *packet, size_t len, const WINDIVERT_ADDRESS *wa);
+
+void orch_voice_hook(const uint8_t *pkt, size_t len, bool out);
+
+static void send_reset(const char *ifin, const uint8_t *pkt, size_t len)
+{
+	uint8_t rst[60];
+	WINDIVERT_ADDRESS wa;
+	size_t n = wn_make_reset(pkt, len, wn_rst_seq, wn_rst_ack, rst, sizeof(rst));
+	if (!n) return;
+	memset(&wa, 0, sizeof(wa));
+	unsigned idx, sub;
+	if (!ifin || sscanf(ifin, "%u.%u", &idx, &sub) != 2) return;
+	wa.Network.IfIdx = idx;
+	wa.Network.SubIfIdx = sub;
+	wa.IPv6 = (rst[0] >> 4) == 6;
+	wa.IPChecksum = wa.TCPChecksum = wa.UDPChecksum = 1;
+	windivert_send(rst, n, &wa);
+}
+
+uint8_t __wrap_dpi_desync_packet(uint32_t fwmark, const char *ifin, const char *ifout, const uint8_t *data_pkt, size_t len_pkt, uint8_t *mod_pkt, size_t *len_mod_pkt)
+{
+	wn_rst_want = false;
+	orch_voice_hook(data_pkt, len_pkt, ifout && *ifout);
+	uint8_t v = redirect_packet(fwmark, ifin, ifout, data_pkt, len_pkt, mod_pkt, len_mod_pkt);
+	if (wn_rst_want)
+	{
+		wn_rst_want = false;
+		/* a redirected flow: the rewritten copy carries the address the browser knows */
+		bool mod = (v & V_MASK) == V_MODIFY;
+		send_reset(ifin, mod ? mod_pkt : data_pkt, mod ? *len_mod_pkt : len_pkt);
+	}
+	return v;
 }
 
 const char *wn_redirect_filter(const char *filter)

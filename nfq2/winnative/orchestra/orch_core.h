@@ -75,6 +75,10 @@ int orch_strategy_add(orch_pool *p, const char *id, enum orch_tier tier);
  * goes first (ORCH_WHY_LIGHTER). 0 = nothing extra (pass) or not known */
 void orch_strategy_set_cost(orch_pool *p, int idx, int cost);
 int orch_strategy_cost(const orch_pool *p, int idx);
+/* the strategy only cuts the real request and sends no fakes: first choice on a site whose server takes fakes for real
+ * requests (ORCH_PROOF_FAKE) */
+void orch_strategy_set_plain(orch_pool *p, int idx, bool plain);
+bool orch_host_fakes_reach(orch_pool *p, const char *host);
 int orch_strategy_count(const orch_pool *p);
 int orch_strategy_find(const orch_pool *p, const char *id);
 const char *orch_strategy_id(const orch_pool *p, int idx);
@@ -121,7 +125,11 @@ enum { ORCH_PROOF_NONE = 0, ORCH_PROOF_BIG = 1, ORCH_PROOF_CUT = 2,
 	/* HOLD - the address of the site answers nothing at all now (the strategy proven there went silent with others):
 	 * the failure is logged but not counted, the knowledge stays for when the address comes back
 	 * (go.porno365x.fun 2026-12-19: the address went down and up, 20 strategies got failures meanwhile) */
-	ORCH_PROOF_HOLD = 5 };
+	ORCH_PROOF_HOLD = 5,
+	/* FAKE - a fake of the strategy reached the server and it answered the fake (iana.org 2026-12-21, the engine's
+	 * fake_reached): final like BROKEN, and other strategies with fakes will most likely do the same here, so a new try
+	 * takes one without fakes (ORCH_WHY_PLAIN) */
+	ORCH_PROOF_FAKE = 6 };
 void orch_report_proof(orch_pool *p, const char *host, int idx, bool success, int proof, double now);
 /* the server answered after a "no answer" verdict: that failure is taken back (its count, the miss in a row, the lock's
  * failure). An unlock already made stays: the next successes lock again. false: nothing to take back */
@@ -200,6 +208,7 @@ enum {
 	ORCH_WHY_HINT = 15,       /* not tried here yet: it works for other people on the same provider (report server hints) */
 	ORCH_WHY_LIGHTER = 16,    /* as reliable and fast as the heavier one (from), lighter: fewer extra packets.
 	                           * kbs_old / kbs_new carry the two costs */
+	ORCH_WHY_PLAIN = 17,      /* fakes reach this server: a strategy without fakes first */
 };
 
 /* A named site reached over IPv6 is learned apart from the same site over IPv4: its key is the name + this tag.

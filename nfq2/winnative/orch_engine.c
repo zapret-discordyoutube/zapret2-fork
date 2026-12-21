@@ -94,6 +94,7 @@ typedef struct {
 	orch_pool *pool;
 	int nld, success_bytes, tcp_out, retrans, udp_out, udp_in;
 	int rotate;                /* rotations of a UDP flow without an answer (calls: stun, discord), 0 none */
+	bool voice;                /* the pool of Discord calls: judged by the voice server's answers over time (voice_packet) */
 	int udp_hold;              /* ms a UDP exchange must keep going to be a success (UDP_HOLD_MS), 0 = first answer */
 	unsigned dns_drop_n;       /* dns pool: func_n of the lone "drop" instance that throws away forged answers, 0 none */
 	/* judge=start: an unknown protocol on any port (the tcp_other pool): only the start of a connection is judged, the
@@ -121,6 +122,8 @@ typedef struct oconn_s {
 	uint32_t out_end;          /* highest seq+len sent */
 	bool out_end_set;
 	int out_data, in_data, retrans;
+	uint32_t out_first;        /* seq of the client's first data: how much the server says it got (fake_reached) */
+	int retrans_in;            /* the hello resent after the server had already spoken: its answer was not taken */
 	uint64_t in_bytes;
 	uint64_t in_new;             /* server bytes without its retransmissions: the download speed counts only these */
 	time_t seen;
@@ -139,6 +142,7 @@ typedef struct oconn_s {
 	uint32_t rec_left;           /* bytes still missing in the current record */
 	uint8_t hdr[5], hdr_have;
 	bool quic;                   /* began with a QUIC Initial : success only when the handshake ends */
+	bool left_alone;             /* a call joined in its middle: no strategy for all of its packets */
 	bool watch;                  /* judged a success on a small answer : still watched until it passes the cut */
 	/* the browser's requests: a request is new client data after server data (after the handshake, every
 	 * page request); t_wait_ms is when the oldest request still without an answer was sent. A stall is
@@ -167,6 +171,13 @@ typedef struct oconn_s {
 	uint8_t dialog;
 	bool ask_open;               /* the client spoke after the server, no reply yet */
 	uint64_t t_ask_ms;
+	/* a Discord call (voice_packet): its pings 1337CAFE and the server's answers 1337F00D */
+	int vping, vpong, vlost;     /* pings sent, answered, unanswered in a row */
+	int vin;                     /* packets of the voice server besides the address discovery */
+	int vrtt;                    /* the last ping, ms */
+	uint32_t vping_id;
+	uint64_t t_vping_ms, t_ping_ms; /* the first ping still unanswered, the last ping sent */
+	uint16_t vport;              /* the local port of the call */
 	int rotations;               /* strategies this UDP flow went through (udp_fail_rotate) */
 	int out_since_in;            /* UDP packets the program sent since the server last answered (udp_cut) */
 	bool udp;
@@ -287,6 +298,11 @@ static bool app_is_quiet(const char *app)
 	return false;
 }
 static char report_loc[ORCH_HOST_MAX]; /* where a provider's redirect sent the browser (orch_http_dpi_redirect) */
+static uint32_t report_sent, report_acked; /* fake_reached: bytes the browser sent and bytes the server says it got */
+/* a reset for the browser's side of a dead connection, sent by the packet hook (redirect.c) after this packet: seq is
+ * what the browser expects next, or Windows would ignore the reset */
+bool wn_rst_want;
+uint32_t wn_rst_seq, wn_rst_ack;
 static double report_off;       /* seconds QUIC of the site is off after this failure (orch_quic_stuck), 0 none */
 
 static const char *arg_get(const struct func_list *f, const char *name)
@@ -413,6 +429,12 @@ static void on_event(void *ud, const orch_event *ev)
 		json_str(l, sizeof(l), report_loc);
 		len += snprintf(line + len, sizeof(line) - len, ",\"loc\":\"%s\"", l);
 	}
+	if (report_acked && ev->kind == ORCH_EV_FAIL && len > 0 && (size_t)len < sizeof(line))
+		len += snprintf(line + len, sizeof(line) - len, ",\"sent\":%u,\"acked\":%u,\"reset\":%d", report_sent, report_acked, wn_rst_want ? 1 : 0);
+	if (report_conn && report_conn->vping && (ev->kind == ORCH_EV_SUCCESS || ev->kind == ORCH_EV_FAIL) && len > 0 && (size_t)len < sizeof(line))
+		len += snprintf(line + len, sizeof(line) - len, ",\"ping\":%d,\"pings\":%d,\"pongs\":%d,\"silent\":%lld",
+			report_conn->vpong ? report_conn->vrtt : -1, report_conn->vping, report_conn->vpong,
+			report_conn->t_last_in_ms ? (long long)(now_ms() - report_conn->t_last_in_ms) : -1LL);
 	if (report_off > 0 && ev->kind == ORCH_EV_FAIL && len > 0 && (size_t)len < sizeof(line))
 		len += snprintf(line + len, sizeof(line) - len, ",\"off\":%.0f", report_off);
 	{
@@ -515,6 +537,14 @@ static int instance_cost(const struct func_list *f)
 	else if (strstr(fn, "split") || strstr(fn, "disorder")) c++;
 	if (arg_get(f, "seqovl")) c++;
 	return c;
+}
+
+/* it cuts or reorders the real request and sends nothing of its own (orch_strategy_set_plain) */
+static bool instance_plain(const struct func_list *f)
+{
+	static const char *const cut[] = { "multisplit", "multidisorder", "multidisorder_legacy", "tcpseg", NULL };
+	for (int i = 0; cut[i]; i++) if (!strcmp(f->func, cut[i])) return true;
+	return false;
 }
 
 static enum orch_tier tier_of(const char *s)
@@ -839,6 +869,7 @@ static oprofile *profile_get(const struct desync_profile *dp)
 			{
 				const char *k = key && *key ? key : "tls";
 				op->rotate = arg_int(f, "rotate", UDP_ROTATE_MAX);
+				op->voice = !strcmp(k, "discord");
 				op->udp_hold = arg_int(f, "udp_hold", !strcmp(k, "unknown") || !strcmp(k, "wireguard") ? UDP_HOLD_MS : 0);
 			}
 			if (op->pool)
@@ -884,6 +915,14 @@ static oprofile *profile_get(const struct desync_profile *dp)
 				k++;
 				int idx = op->strat_of[k];
 				if (idx >= 0 && idx < ns) cost[idx] += instance_cost(f);
+			}
+			for (int i = 0; i < ns; i++)
+			{
+				bool any = false, plain = true;
+				k = 0;
+				LIST_FOREACH(f, &dp->lua_desync, next)
+					if (op->strat_of[++k] == i) { any = true; plain = plain && instance_plain(f); }
+				if (any) orch_strategy_set_plain(op->pool, i, plain);
 			}
 			for (int i = 0; i < ns; i++)
 				if (cost[i] > orch_strategy_cost(op->pool, i)) orch_strategy_set_cost(op->pool, i, cost[i]);
@@ -1175,6 +1214,20 @@ static bool tls_handshake_abort(const oconn *c, const uint8_t *p, size_t len)
 	return len - i == 24 && p[i] == 0x17 && p[i + 1] == 0x03 && p[i + 3] == 0 && p[i + 4] == 19;
 }
 
+/* the server says it received more than the browser sent: the extra bytes are a fake of the strategy that was meant to
+ * die on the way. The server took the fake for the hello and answers it; Windows throws such answers away (they
+ * acknowledge what it never sent) and resends the hello until it gives up after ~20 s, the page hangs. Such a
+ * connection is dead at the server's first packet. iana.org on win10 2026-12-21: 185 bytes sent, 681 acknowledged,
+ * six tries of 12 s with no verdict at all, the same strategy again and again. Returns the bytes the server got, 0 when
+ * all is well. One extra is the client's FIN; only before the browser's second word and while every client packet is seen
+ * (the orchestra instance stops at the tenth) */
+static uint32_t fake_reached(const oconn *c, const struct tcphdr *tcp)
+{
+	if (!(tcp->th_flags & TH_ACK) || (tcp->th_flags & TH_RST) || !c->out_end_set || c->out_after_in || c->out_data + c->retrans >= 8) return 0;
+	uint32_t ack = ntohl(tcp->th_ack);
+	return (int32_t)(ack - c->out_end) > 1 ? ack - c->out_first : 0;
+}
+
 static void addr_blocked_check(oconn *c, bool silent);
 static bool addr_silence(oconn *c, bool silent);
 
@@ -1230,7 +1283,10 @@ static void conn_finish(oconn *c, bool success, const char *why)
 		if (!orch_host_stat(c->op->pool, c->host, c->strat, now_wall(), &ok, &fail) || ok < 2.5 || fail >= ok)
 			proof = ORCH_PROOF_CUT;
 	}
-	else if (!success && (!strcmp(why, "client_alert") || !strcmp(why, "client_alert_late")))
+	else if (!success && !strcmp(why, "fake_reached"))
+		proof = ORCH_PROOF_FAKE;
+	/* a call whose voice server fell silent is as final as a broken connection: Discord tries again only a minute later */
+	else if (!success && (!strcmp(why, "client_alert") || !strcmp(why, "client_alert_late") || !strcmp(why, "voice_cut")))
 		proof = ORCH_PROOF_BROKEN;
 	else if (!success && !strcmp(why, "dpi_redirect"))
 		proof = ORCH_PROOF_REDIRECT;
@@ -1638,6 +1694,169 @@ static void syn_scan(void)
 	}
 }
 
+/* Discord calls. The client pings its voice server every ~5 s with 8 bytes: 1337CAFE and a counter, the server answers
+ * 1337F00D with the same counter; that is the ping Discord shows, 5000 ms when the answers stop. Before 2026-12-22 the
+ * answer to the address discovery (the first packet) was the verdict "works". ZAP-0488-6022-4691: servers 104.29.x.x sent
+ * 11-17 packets in the first second and nothing more, five "successes" locked the strategy, part of the streams in the
+ * call did not work, and it helped only when the person banned four strategies by hand */
+/* the same person's logs: a live socket got 1000+ packets, a dead one 11-17 and at most one answered ping, a spare one
+ * only 3-5 answers to the discovery and no pings at all. Discord moves the call to a new socket once a minute */
+#define VOICE_HOLD_MS 4000   /* the server still speaks this long after its first answer: the call works */
+#define VOICE_MANY 60        /* ... or it has sent this much: a stream */
+#define VOICE_DEAD_MS 6000   /* silent this long while the client pings: the call is dead */
+#define VOICE_PING_MS 1500   /* how long a ping may stay unanswered */
+#define PING_NONE 0
+#define PING_OUT 1
+#define PING_IN 2
+static int voice_ping(const uint8_t *p, size_t len)
+{
+	if (len != 8 || p[0] != 0x13 || p[1] != 0x37) return PING_NONE;
+	return p[2] == 0xCA && p[3] == 0xFE ? PING_OUT : p[2] == 0xF0 && p[3] == 0x0D ? PING_IN : PING_NONE;
+}
+static uint32_t voice_ping_id(const uint8_t *p) { return (uint32_t)p[4] | (uint32_t)p[5] << 8 | (uint32_t)p[6] << 16 | (uint32_t)p[7] << 24; }
+
+/* a call of Discord seen from its middle: a ping, or voice packets (RTP version 2) to a voice port */
+static bool call_under_way(const oconn *c, const uint8_t *p, size_t len)
+{
+	if (voice_ping(p, len) == PING_OUT) return true;
+	return !strncasecmp(c->app, "discord", 7) && len >= 12 && (p[0] >> 6) == 2 &&
+		((c->port >= 19294 && c->port <= 19344) || (c->port >= 50000 && c->port <= 50100));
+}
+
+/* calls judged a success, watched on for their pings by the packet hook (orch_voice_hook): the orchestra instance itself
+ * sees only the first hundred packets of a call */
+typedef struct { bool used, told; oconn c; } vcall;
+#define VCALLS 16
+#define VOICE_LOST 3         /* this many pings in a row unanswered: Discord shows 5000 ms */
+static vcall vcalls[VCALLS];
+static int nvcalls;
+static uint64_t t_alive_ms;  /* the last answer of any other server: the computer is online */
+
+static bool same_call(const oconn *c, uint16_t rport, uint16_t lport, const char *ip)
+{
+	return c->port == rport && c->vport == lport && !strcmp(c->ip, ip);
+}
+
+static void voice_watch(const oconn *c, uint64_t ms)
+{
+	int slot = 0;
+	for (int i = 0; i < VCALLS; i++)
+	{
+		if (!vcalls[i].used || same_call(&vcalls[i].c, c->port, c->vport, c->ip)) { slot = i; break; }
+		if (vcalls[i].c.t_last_in_ms < vcalls[slot].c.t_last_in_ms) slot = i;
+	}
+	if (!vcalls[slot].used) nvcalls++;
+	vcalls[slot].used = true;
+	vcalls[slot].told = false;
+	vcalls[slot].c = *c;
+	memset(&vcalls[slot].c.hh, 0, sizeof(vcalls[slot].c.hh));
+	vcalls[slot].c.ct = NULL;
+	vcalls[slot].c.vlost = 0;
+	vcalls[slot].c.t_last_in_ms = ms;
+}
+
+static void voice_judge(oconn *c, uint64_t ms)
+{
+	if (!c->in_data || !c->t_last_in_ms) return;
+	uint64_t quiet = ms - c->t_last_in_ms;
+	if (c->vlost && quiet >= VOICE_DEAD_MS && ms - c->t_vping_ms >= VOICE_PING_MS) conn_finish(c, false, "voice_cut");
+	/* only the address discovery: Discord opens a spare socket and leaves it */
+	else if (!c->vping && !c->vin && quiet >= 2 * VOICE_DEAD_MS) conn_drop(c);
+}
+
+/* a packet of a call not judged yet; its pings are counted in orch_voice_hook */
+static void voice_packet(oconn *c, const uint8_t *p, size_t len, bool in, uint64_t ms)
+{
+	if (!in) { voice_judge(c, ms); return; }
+	if (len == 74 && p[0] == 0 && p[1] == 2) return; /* the answer to the address discovery proves nothing */
+	c->vin++;
+	if (c->vin >= VOICE_MANY || ms - c->t_in_ms >= VOICE_HOLD_MS)
+	{
+		conn_finish(c, true, "voice_ok");
+		voice_watch(c, ms);
+	}
+}
+
+static void ping_sent(oconn *c, uint32_t id, uint64_t ms)
+{
+	c->vping++;
+	if (!c->vlost++) c->t_vping_ms = ms; /* since when the pings are unanswered */
+	c->t_ping_ms = ms;
+	c->vping_id = id;
+}
+
+static void ping_answered(oconn *c, uint32_t id, uint64_t ms)
+{
+	c->vpong++;
+	if (id == c->vping_id && c->vlost) c->vrtt = (int)(ms - c->t_ping_ms);
+	c->vlost = 0;
+}
+
+/* every packet of the engine, before Lua (redirect.c): the pings of Discord calls. The orchestra instance stops looking
+ * after the first hundred packets, two seconds of speech, and a ping goes out every five */
+void orch_voice_hook(const uint8_t *pkt, size_t len, bool out)
+{
+	if (len < 36) return;
+	size_t hl;
+	char ip[48];
+	if ((pkt[0] >> 4) == 4)
+	{
+		hl = (size_t)(pkt[0] & 15) * 4;
+		if (pkt[9] != 17 || len != hl + 16) return;
+	}
+	else
+	{
+		hl = 40;
+		if ((pkt[0] >> 4) != 6 || pkt[6] != 17 || len != hl + 16) return;
+	}
+	const uint8_t *u = pkt + hl;
+	int kind = voice_ping(u + 8, 8);
+	if (kind != (out ? PING_OUT : PING_IN)) return;
+	if (hl == 40) inet_ntop(AF_INET6, pkt + (out ? 24 : 8), ip, sizeof(ip));
+	else inet_ntop(AF_INET, pkt + (out ? 16 : 12), ip, sizeof(ip));
+	uint16_t rport = (uint16_t)(out ? u[2] << 8 | u[3] : u[0] << 8 | u[1]), lport = (uint16_t)(out ? u[0] << 8 | u[1] : u[2] << 8 | u[3]);
+	uint32_t id = voice_ping_id(u + 8);
+	uint64_t ms = now_ms();
+	oconn *lc, *tmp;
+	HASH_ITER(hh, conns, lc, tmp)
+	{
+		if (lc->done || lc->strat < 0 || !lc->op || !lc->op->voice || !same_call(lc, rport, lport, ip)) continue;
+		if (out) { ping_sent(lc, id, ms); voice_judge(lc, ms); }
+		else ping_answered(lc, id, ms);
+		return;
+	}
+	for (int i = 0; i < nvcalls; i++)
+	{
+		oconn *c = &vcalls[i].c;
+		if (!vcalls[i].used || !same_call(c, rport, lport, ip)) continue;
+		if (!out)
+		{
+			ping_answered(c, id, ms);
+			c->t_last_in_ms = t_alive_ms = ms;
+			vcalls[i].told = false;
+			return;
+		}
+		ping_sent(c, id, ms);
+		/* one more than the lost ones: this ping has only just left. Not when the whole line is down */
+		if (c->vlost > VOICE_LOST && !vcalls[i].told && ms - t_alive_ms < 5000)
+		{
+			vcalls[i].told = true;
+			c->done = false;
+			conn_finish(c, false, "voice_lost");
+			c->done = true;
+		}
+		return;
+	}
+}
+
+/* a site whose server takes the fakes for real: the browser went on after the server's words and the server answered it
+ * again, so nothing broke the connection - that is the question here, whatever the size of the answer (iana.org: a
+ * request of 101 bytes, a redirect of 515; REQ_MIN would not call it a request) */
+static bool small_answer(const oconn *c)
+{
+	return c->tls_client && !c->tls_off && c->out_after_in && c->dialog >= 1 && c->op->pool && orch_host_fakes_reach(c->op->pool, c->host);
+}
+
 static void purge(time_t now)
 {
 	oconn *c, *tmp;
@@ -1687,6 +1906,7 @@ static void purge(time_t now)
 					report_off = 0;
 				}
 			}
+			else if (c->udp && c->op->voice) voice_judge(c, ms);
 			else if (c->udp && c->op->udp_hold)
 			{
 				/* answered, then silent while the program kept sending: the first packets passed, the flow was cut */
@@ -1709,7 +1929,13 @@ static void purge(time_t now)
 				 * QUIET_S: the stream froze (the TSPU volume block can stop right after a whole record;
 				 * store.steampowered.com 2026-12-17 showed "complete" at 7-17 KB while the page never loaded) */
 				else if (c->t_wait_ms && ms - c->t_wait_ms >= QUIET_MS) conn_finish(c, false, "stalled");
+				/* the browser resent its hello after a whole answer: it did not take it (see fake_reached) */
+				else if (c->tls_client && c->retrans_in && !c->out_after_in && c->strat != orch_strategy_find(c->op->pool, "pass"))
+					conn_finish(c, false, "unheard");
 				else if (!c->t_wait_ms && answered(c)) conn_finish(c, true, "complete");
+				/* where fakes reach the server (iana.org) the question is only whether the browser got its answer, and
+				 * a redirect of 300 bytes is one: without it nothing was ever learned from a page that opened */
+				else if (!c->t_wait_ms && small_answer(c)) conn_finish(c, true, "small");
 				/* only the handshake went both ways (a preconnect the browser never used, a client that gave
 				 * up on its own): it proves nothing about the strategy */
 				else if (!c->t_wait_ms) conn_drop(c);
@@ -1899,6 +2125,7 @@ static void orch_packet(oprofile *op, const t_lua_desync_context *ctx)
 	if (*last == pos->pcounter) return;
 	*last = pos->pcounter;
 	c->seen = time(NULL);
+	if (in && dis->len_payload && !op->voice) t_alive_ms = now_ms();
 
 	if (c->strat < 0 && !in && remote_is_local(dis))
 	{
@@ -1907,7 +2134,7 @@ static void orch_packet(oprofile *op, const t_lua_desync_context *ctx)
 		purge(time(NULL));
 		return;
 	}
-	if (c->strat < 0 && !in)
+	if (c->strat < 0 && !in && !c->left_alone)
 	{
 		char key[ORCH_HOST_MAX];
 		bool syn_only = dis->tcp && (dis->tcp->th_flags & TH_SYN) && !dis->len_payload;
@@ -1936,6 +2163,15 @@ static void orch_packet(oprofile *op, const t_lua_desync_context *ctx)
 				/* closed by IP, proven by the program: no strategy, no verdict, nothing learned */
 				c->strat = -1;
 				c->done = true;
+			}
+			else if (!op->voice && !in && dis->udp && call_under_way(c, dis->data_payload, dis->len_payload))
+			{
+				/* the engine was restarted in the middle of a call: the filter has already let it through or has not, a
+				 * fake thrown into live voice changes nothing for the better, and the call says nothing about the
+				 * strategies of other protocols (ZAP-0488 2026-12-22: 40 restarts, Discord servers learned as "unknown") */
+				c->strat = -1;
+				c->done = true;
+				c->left_alone = true;
 			}
 			else
 			{
@@ -1986,6 +2222,24 @@ static void orch_packet(oprofile *op, const t_lua_desync_context *ctx)
 				 * going "direct" to yandex.net 2026-12-19: pass got 20 resets after a full handshake, Russian sites slow) */
 				if (c->in_data && home_pass(c)) conn_drop(c);
 				else conn_finish(c, false, "rst");
+				return;
+			}
+			uint32_t got = fake_reached(c, dis->tcp);
+			if (got)
+			{
+				if (c->strat == orch_strategy_find(c->op->pool, "pass")) { conn_drop(c); return; }
+				c->in_data++; /* a bare ACK too: the server did answer, its address is open */
+				c->in_bytes += dis->len_payload;
+				c->t_last_in_ms = now_ms();
+				if (!c->t_in_ms) c->t_in_ms = c->t_last_in_ms;
+				/* the browser is told at once, and it opens the page anew with another strategy */
+				wn_rst_want = true;
+				wn_rst_seq = c->in_hi_set ? c->in_hi : ct->pos.server.seq0 + 1;
+				wn_rst_ack = c->out_end;
+				report_sent = c->out_end - c->out_first;
+				report_acked = got;
+				conn_finish(c, false, "fake_reached");
+				report_sent = report_acked = 0;
 				return;
 			}
 			if (dis->len_payload)
@@ -2071,6 +2325,7 @@ static void orch_packet(oprofile *op, const t_lua_desync_context *ctx)
 				    now_ms() - c->t_req_ms < EARLY_CLOSE_MS)
 					conn_drop(c);
 				else if (answered(c)) conn_finish(c, true, "closed");
+				else if (small_answer(c)) conn_finish(c, true, "small");
 				else conn_drop(c); /* closed right after the handshake: nothing was asked, nothing proven */
 			}
 		}
@@ -2085,7 +2340,10 @@ static void orch_packet(oprofile *op, const t_lua_desync_context *ctx)
 		{
 			uint32_t seq = ntohl(dis->tcp->th_seq), end = seq + (uint32_t)dis->len_payload;
 			if (c->out_end_set && (int32_t)(end - c->out_end) <= 0)
+			{
 				c->retrans++;
+				if (c->in_data && !c->out_after_in && seq == c->out_first) c->retrans_in++;
+			}
 			else if ((c->in_data && client_fatal_alert(dis->data_payload, dis->len_payload)) ||
 			         tls_handshake_abort(c, dis->data_payload, dis->len_payload))
 			{
@@ -2100,6 +2358,7 @@ static void orch_packet(oprofile *op, const t_lua_desync_context *ctx)
 				if (!c->out_data && dis->len_payload >= 3 && dis->data_payload[0] == 0x16 && dis->data_payload[1] == 0x03)
 					c->tls_client = true;
 				if (c->in_data) c->out_after_in = true;
+				if (!c->out_end_set) c->out_first = seq;
 				c->out_end = end;
 				c->out_end_set = true;
 				c->out_data++;
@@ -2111,6 +2370,9 @@ static void orch_packet(oprofile *op, const t_lua_desync_context *ctx)
 			}
 			if (!c->in_data && (c->retrans >= op->retrans || c->out_data >= op->tcp_out))
 				conn_finish(c, false, c->retrans >= op->retrans ? "retrans" : "no_answer");
+			/* the server speaks, and the browser still resends its hello: it does not take the answer */
+			else if (c->tls_client && c->retrans_in >= 3 && c->strat != orch_strategy_find(c->op->pool, "pass"))
+				conn_finish(c, false, "unheard");
 		}
 	}
 	else
@@ -2118,6 +2380,7 @@ static void orch_packet(oprofile *op, const t_lua_desync_context *ctx)
 		uint64_t ms = now_ms();
 		c->udp = true;
 		if (!in && !c->out_data && orch_quic_initial(dis->data_payload, dis->len_payload)) c->quic = true;
+		if (op->voice && !c->vport) c->vport = ntohs(in ? dis->udp->uh_dport : dis->udp->uh_sport);
 		if (in) { c->in_data++; c->in_bytes += dis->len_payload; if (!c->t_in_ms) c->t_in_ms = ms; c->t_last_in_ms = ms; c->out_since_in = 0; }
 		else { c->out_data++; c->out_bytes += dis->len_payload; if (!c->t_out_ms) c->t_out_ms = ms; c->out_since_in++; }
 		if (c->quic)
@@ -2131,6 +2394,7 @@ static void orch_packet(oprofile *op, const t_lua_desync_context *ctx)
 			else if (!c->in_data && c->out_data >= op->udp_out && ms - c->t_out_ms >= UDP_ANSWER_MS)
 				conn_finish(c, false, "udp_no_answer");
 		}
+		else if (op->voice && c->in_data) voice_packet(c, dis->data_payload, dis->len_payload, in, ms);
 		else if (c->in_data >= op->udp_in)
 		{
 			/* judged once, by the first answer. No watch for a call "going quiet" later: the voice server says nothing
@@ -2177,6 +2441,8 @@ void __wrap_lua_shutdown(void)
 	oconn *c, *tmp;
 	for (int i = 0; i < npools; i++) orch_store_snapshot(pools[i], now_wall());
 	orch_store_close(&counters, now_wall());
+	memset(vcalls, 0, sizeof(vcalls));
+	nvcalls = 0;
 	memset(&counters, 0, sizeof(counters));
 	memset(pool_loaded, 0, sizeof(pool_loaded));
 	HASH_ITER(hh, conns, c, tmp) { HASH_DEL(conns, c); free(c); }

@@ -7,6 +7,9 @@
 size_t wn_redirect_widen(const char *filter, const uint32_t *bad, const uint32_t *good, int n, char *out, size_t cap);
 /* replace the source (at 12) or destination (at 16) address of an IPv4 packet; IP and TCP/UDP checksums in full */
 void wn_redirect_rewrite(uint8_t *pkt, size_t len, int at, uint32_t to);
+/* a bare TCP reset from the sender of this incoming packet (IPv4 or IPv6) to its receiver, no options, checksums in
+   full; returns its length, 0 when the packet is not plain TCP or out is too small (60 bytes are enough) */
+size_t wn_make_reset(const uint8_t *pkt, size_t len, uint32_t seq, uint32_t ack, uint8_t *out, size_t cap);
 /* windows side (redirect.c): the filter winws2 opens WinDivert with, widened when redirects are set */
 const char *wn_redirect_filter(const char *filter);
 /* " or ip.SrcAddr==…" for the working addresses of the redirects (split.c keeps them diverted) */

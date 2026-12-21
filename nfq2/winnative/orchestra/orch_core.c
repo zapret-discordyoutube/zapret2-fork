@@ -10,6 +10,7 @@ typedef struct {
 	char id[ORCH_ID_MAX];
 	uint8_t tier;
 	uint16_t cost;        /* how heavy it is: extra packets and calls per connection (orch_strategy_set_cost), 0 none */
+	bool plain;           /* it only cuts the real request, no fakes (orch_strategy_set_plain) */
 	float gbig;           /* answers it carried past the volume cut on this machine (ORCH_PROOF_BIG) */
 	float kok[ORCH_BLOCK_N], kfail[ORCH_BLOCK_N]; /* outcomes on sites blocked each way (orch_note_block), this run */
 } strat_t;
@@ -40,6 +41,8 @@ typedef struct host {
 	uint8_t *late;        /* tried after everything else here (pass on a site of a known blocked service) */
 	uint8_t *big;         /* carried an answer past the volume cut here (this run) */
 	bool cut_seen;        /* a stream to this site was cut by volume (this run): small answers prove nothing */
+	uint8_t fake_bad;     /* fakes that reached this server (ORCH_PROOF_FAKE), this run */
+	uint8_t plain_fail;   /* strategies without fakes that failed here since */
 	uint8_t block;        /* how this site is blocked besides the cut (ORCH_BLOCK_*), this run */
 	struct { int idx; double t; } fly[FLY_MAX]; /* strategies handed to connections still without a verdict */
 	int nfly;
@@ -231,6 +234,26 @@ int orch_strategy_add(orch_pool *p, const char *id, enum orch_tier tier)
 	p->s[p->n].tier = (tier >= 0 && tier < ORCH_TIER_COUNT) ? tier : ORCH_TIER_STOCK;
 	p->gok[p->n] = p->gfail[p->n] = 0;
 	return p->n++;
+}
+
+void orch_strategy_set_plain(orch_pool *p, int idx, bool plain)
+{
+	if (p && idx >= 0 && idx < p->n) p->s[idx].plain = plain;
+}
+
+/* a new try on a site whose server takes the fakes for real requests: up to three strategies without fakes go first */
+#define PLAIN_TRIES 3
+static bool plain_first(const orch_pool *p, const host_t *h, int i)
+{
+	return h->fake_bad && h->plain_fail < PLAIN_TRIES && p->s[i].plain;
+}
+
+bool orch_host_fakes_reach(orch_pool *p, const char *name)
+{
+	host_t *h;
+	if (!p || !name) return false;
+	HASH_FIND_STR(p->hosts, name, h);
+	return h && h->fake_bad;
 }
 
 void orch_strategy_set_cost(orch_pool *p, int idx, int cost)
@@ -710,7 +733,7 @@ static int choose_impl(orch_pool *p, const char *name, const char *net, const si
 	host_decay(p, h, now);
 	pool_decay(p, now);
 
-	bool explore = p->cfg.explore > 0 && rnd01(p) < p->cfg.explore;
+	bool explore = p->cfg.explore > 0 && rnd01(p) < p->cfg.explore && !(h->fake_bad && h->plain_fail < PLAIN_TRIES);
 	double best_nofly = -1e9, best_raw = -1e9;
 	int besti_nofly = -1, besti_raw = -1; /* raw: the best if all strategies weighed the same */
 	/* has anything worked here ? then every connection takes the best one, else spread the burst */
@@ -763,7 +786,8 @@ static int choose_impl(orch_pool *p, const char *name, const char *net, const si
 		}
 		/* not tried here yet and it works for this site over the other IP family: the filter is often the same */
 		bool fresh = h->ok[i] < 0.5f && h->fail[i] < 0.5f && !h->miss[i];
-		if (fresh && sibling_works(sib, i)) v += 0.35;
+		if (fresh && !known && plain_first(p, h, i)) v += 1.2;
+		else if (fresh && sibling_works(sib, i)) v += 0.35;
 		else if (fresh && has_nb && nb[i] > 0) v += 0.35;
 		else if (fresh && has_nb && nb[i] < 0) v -= 0.8; /* failed next door and worked on no neighbour */
 		else if (fresh && nh && nh->ok[i] >= 0.9f && nh->ok[i] > nh->fail[i]) v += 0.5;
@@ -799,6 +823,7 @@ static int choose_impl(orch_pool *p, const char *name, const char *net, const si
 			for (int i = 0; i < p->n; i++)
 				if (i != besti && works_here(h, i) && slowness(h, i, bl, br) >= 0.15) { why = ORCH_WHY_FASTEST; break; }
 	}
+	else if (!known && h->ok[besti] < 0.5f && h->fail[besti] < 0.5f && !h->miss[besti] && plain_first(p, h, besti)) why = ORCH_WHY_PLAIN;
 	else if (h->ok[besti] < 0.5f && h->fail[besti] < 0.5f && !h->miss[besti] && sibling_works(sib, besti)) why = ORCH_WHY_SIBLING;
 	else if (h->ok[besti] < 0.5f && h->fail[besti] < 0.5f && !h->miss[besti] && has_nb && nb[besti] > 0) why = ORCH_WHY_NEIGHBOUR;
 	else if (h->ok[besti] < 0.5f && h->fail[besti] < 0.5f && !h->miss[besti] && nh && nh->ok[besti] >= 0.9f && nh->ok[besti] > nh->fail[besti]) why = ORCH_WHY_NET;
@@ -935,6 +960,13 @@ void orch_report_proof(orch_pool *p, const char *name, int idx, bool success, in
 		 * is the server or the line (VK thumbnails 14-21 KB/s with dozens loading at once, owner 2026-12-19), not a block
 		 * a trick would pass. A normal failure then, the lock on "no bypass" goes only by failures in a row */
 		if (h->home && proof == ORCH_PROOF_CUT) proof = ORCH_PROOF_NONE;
+		if (h->fake_bad && p->s[idx].plain && h->plain_fail < 255) h->plain_fail++;
+		/* the fake reached the server: as final as any broken connection, and the site remembers it (plain_first) */
+		if (proof == ORCH_PROOF_FAKE)
+		{
+			if (h->fake_bad < 255) h->fake_bad++;
+			proof = ORCH_PROOF_BROKEN;
+		}
 		h->fail[idx] += 1; p->gfail[idx] += 1;
 		if (h->block > 0 && h->block < ORCH_BLOCK_N) p->s[idx].kfail[h->block] += 1;
 		if (h->miss[idx] < 255) h->miss[idx]++;

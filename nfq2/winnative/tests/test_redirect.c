@@ -55,8 +55,31 @@ static void test_rewrite(void)
 	CHECK(u[26] == 0 && u[27] == 0, "udp without checksum keeps none");
 }
 
+static void test_reset(void)
+{
+	/* the server's first data with a timestamp option: 66.254.114.40:443 -> 192.168.1.2:49153 */
+	uint8_t p[60] = { 0x45, 0, 0, 60, 0x12, 0x34, 0x40, 0, 50, 6, 0, 0, 66, 254, 114, 40, 192, 168, 1, 2,
+		0x01, 0xBB, 0xC0, 0x01, 0, 0, 0, 9, 0, 0, 2, 0xA9, 0x80, 0x18, 0xFF, 0xFF, 0xBE, 0xEF, 0, 0 };
+	uint8_t r[60];
+	CHECK(wn_make_reset(p, sizeof(p), 9, 185, r, sizeof(r)) == 40, "reset length");
+	CHECK(r[0] == 0x45 && r[3] == 40 && !memcmp(r + 12, p + 12, 8) && !memcmp(r + 20, p + 20, 4), "reset goes the same way");
+	CHECK(r[27] == 9 && r[31] == 185 && r[32] == 0x50 && r[33] == 0x14, "reset numbers and flags");
+	CHECK(verify(r, 20, 0, 0) == 0xFFFF, "reset ip checksum");
+	uint32_t ph = ((66 << 8) | 254) + ((114 << 8) | 40) + ((192 << 8) | 168) + ((1 << 8) | 2) + 6 + 20;
+	CHECK(verify(r, 40, 20, ph) == 0xFFFF, "reset tcp checksum");
+	uint8_t q[72] = { 0x60, 0, 0, 0, 0, 32, 6, 60, 0x20, 1, [23] = 1, [24] = 0xFD, [39] = 2, [40] = 1, 0xBB, 0xC0, 1 };
+	CHECK(wn_make_reset(q, sizeof(q), 9, 185, r, sizeof(r)) == 60, "ipv6 reset length");
+	uint32_t s6 = 6 + 20;
+	for (int i = 8; i < 40; i += 2) s6 += (uint32_t)((r[i] << 8) | r[i + 1]);
+	CHECK(r[5] == 20 && verify(r, 60, 40, s6) == 0xFFFF, "ipv6 reset checksum");
+	CHECK(wn_make_reset(p, sizeof(p), 9, 185, r, 30) == 0, "reset: too small a buffer");
+	p[9] = 17;
+	CHECK(wn_make_reset(p, sizeof(p), 9, 185, r, sizeof(r)) == 0, "reset: not tcp");
+}
+
 int main(void)
 {
+	test_reset();
 	test_widen();
 	test_rewrite();
 	printf(fails ? "redirect: %d failed\n" : "redirect: all passed\n", fails);

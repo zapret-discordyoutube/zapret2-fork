@@ -1009,6 +1009,49 @@ static orch_pool *cost_pool(enum orch_tier light_tier)
 	return p;
 }
 
+static int plain_why;
+static void plain_cb(void *ud, const orch_event *ev)
+{
+	(void)ud;
+	if (ev->kind == ORCH_EV_CHOOSE) plain_why = ev->n;
+}
+/* iana.org 2026-12-21: every strategy with a fake broke the connection, the engine went through them one by one */
+static void test_plain_strategies_first_when_fakes_reach_the_server(void)
+{
+	orch_pool *p = orch_pool_create("tls", NULL, 5);
+	char id[16];
+	for (int i = 0; i < 20; i++)
+	{
+		snprintf(id, sizeof(id), "fake%d", i);
+		orch_strategy_add(p, id, ORCH_TIER_RECOMMENDED);
+	}
+	for (int i = 0; i < 6; i++)
+	{
+		snprintf(id, sizeof(id), "split%d", i);
+		orch_strategy_set_plain(p, orch_strategy_add(p, id, ORCH_TIER_EXPERIMENTAL), true);
+	}
+	orch_pool_set_event_cb(p, plain_cb, NULL);
+	int first = orch_choose(p, "iana.org", 100);
+	CHECK(first < 20 && !orch_host_fakes_reach(p, "iana.org"));
+	orch_report_proof(p, "iana.org", first, false, ORCH_PROOF_FAKE, 101);
+	CHECK(orch_host_fakes_reach(p, "iana.org"));
+	/* three without fakes, then the usual order again: a blocked site may need a fake after all */
+	for (int k = 0; k < 3; k++)
+	{
+		int i = orch_choose(p, "iana.org", 110 + k * 10);
+		CHECK(i >= 20 && plain_why == ORCH_WHY_PLAIN);
+		orch_report(p, "iana.org", i, false, 111 + k * 10);
+	}
+	CHECK(orch_choose(p, "iana.org", 150) < 20);
+	/* another site is not touched, and what worked here stays the choice */
+	CHECK(orch_choose(p, "other.org", 160) < 20);
+	orch_report(p, "ok.org", 3, true, 170);
+	orch_report_proof(p, "ok.org", 4, false, ORCH_PROOF_FAKE, 171);
+	orch_pool_config(p)->explore = 0;
+	CHECK(orch_choose(p, "ok.org", 180) == 3);
+	orch_pool_destroy(p);
+}
+
 static void test_lighter_of_equal_ones(void)
 {
 	/* an empty database: nothing is known about the light one, the weight says nothing and the order stays */
@@ -1098,6 +1141,7 @@ int main(void)
 {
 	test_own_networks();
 	test_lighter_of_equal_ones();
+	test_plain_strategies_first_when_fakes_reach_the_server();
 	test_quic_packets();
 	test_quic_off();
 	test_quic_stuck_is_short();

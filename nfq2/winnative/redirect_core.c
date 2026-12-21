@@ -9,6 +9,9 @@
 // wn_redirect_rewrite: one address of an IPv4 packet changes and both checksums are computed in full (an
 // incremental fix keeps a checksum that was wrong before: offload leaves partial or stale ones).
 
+//
+// wn_make_reset: the engine tells the browser that a connection is dead (orch_engine.c, fake_reached).
+
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
@@ -83,4 +86,58 @@ void wn_redirect_rewrite(uint8_t *pkt, size_t len, int at, uint32_t to)
 	if (pkt[9] == 17 && !c) c = 0xFFFF;
 	seg[off] = (uint8_t)(c >> 8);
 	seg[off + 1] = (uint8_t)c;
+}
+
+static void put32(uint8_t *p, uint32_t v)
+{
+	p[0] = (uint8_t)(v >> 24); p[1] = (uint8_t)(v >> 16); p[2] = (uint8_t)(v >> 8); p[3] = (uint8_t)v;
+}
+
+size_t wn_make_reset(const uint8_t *pkt, size_t len, uint32_t seq, uint32_t ack, uint8_t *out, size_t cap)
+{
+	size_t hl, ohl;
+	uint32_t s;
+	if (len < 40) return 0;
+	if ((pkt[0] >> 4) == 4)
+	{
+		hl = (size_t)(pkt[0] & 0x0F) * 4;
+		ohl = 20;
+		if (pkt[9] != 6) return 0;
+	}
+	else if ((pkt[0] >> 4) == 6)
+	{
+		hl = ohl = 40;
+		if (pkt[6] != 6) return 0; /* extension headers: not worth it */
+	}
+	else return 0;
+	if (hl < 20 || len < hl + 20 || cap < ohl + 20) return 0;
+	memcpy(out, pkt, ohl);
+	uint8_t *t = out + ohl;
+	memset(t, 0, 20);
+	memcpy(t, pkt + hl, 4); /* the ports */
+	put32(t + 4, seq);
+	put32(t + 8, ack);
+	t[12] = 0x50;
+	t[13] = 0x14; /* RST, ACK */
+	uint16_t c;
+	if (ohl == 20)
+	{
+		out[0] = 0x45;
+		out[2] = 0; out[3] = 40;
+		out[4] = out[5] = out[6] = out[7] = 0;
+		out[10] = out[11] = 0;
+		c = fold(sum16(out, 20, 0));
+		out[10] = (uint8_t)(c >> 8);
+		out[11] = (uint8_t)c;
+		s = sum16(out + 12, 8, 0);
+	}
+	else
+	{
+		out[4] = 0; out[5] = 20;
+		s = sum16(out + 8, 32, 0);
+	}
+	c = fold(sum16(t, 20, s + 6 + 20));
+	t[16] = (uint8_t)(c >> 8);
+	t[17] = (uint8_t)c;
+	return ohl + 20;
 }

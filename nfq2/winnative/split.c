@@ -157,6 +157,8 @@ static bool copy_needed(const uint8_t *p, UINT len)
 	if (!h) h = 1;
 	unsigned slot = h % FLOW_SLOTS;
 	if (flows[slot].key != h) { flows[slot].key = h; flows[slot].n = 0; }
+	/* the pings of a Discord call (1337F00D and a counter), one in five seconds: the engine watches them to the end */
+	if (proto == 17 && len == hl + 16 && p[hl + 8] == 0x13 && p[hl + 9] == 0x37) return true;
 	/* past the first copies one in 64 still goes: a call is watched for going silent mid-call (orch_engine uwatch) */
 	return ++flows[slot].n <= FLOW_COPIES || !(flows[slot].n & 63);
 }
