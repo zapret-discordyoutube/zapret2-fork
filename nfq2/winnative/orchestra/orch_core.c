@@ -435,21 +435,27 @@ static void emit(orch_pool *p, enum orch_event_kind kind, const host_t *h, int i
 
 static double ms_of(float l) { return exp2(l); }
 
-/* of two strategies that open a site about as reliably and as fast the lighter goes first: fewer extra packets for the
- * filter to see, less work for the processor (owner 2026-12-21 «наиболее простая для процессора и для памяти, и для
- * сети»). The heaviest loses COST_W, as much as a strategy ~15 % slower or a few points of success rate: it only
- * orders near ties and never puts a light flaky one before a reliable one. Cost 1 loses 1/5 of it, 3 loses 2/5, 31+ all */
-#define COST_W 0.04
-static double cost_pen(const orch_pool *p, int i)
-{
-	return COST_W * fmin(1.0, log2(1.0 + p->s[i].cost) / 5.0);
-}
-
 /* it reliably opens this site: the lock, or clearly more successes than failures and none failed lately */
 static bool works_here(const host_t *h, int i)
 {
 	if (h->banned[i]) return false;
 	return h->lock == i || (h->ok[i] >= 1.5f && !h->miss[i] && h->ok[i] >= 2 * h->fail[i]);
+}
+
+/* of two strategies that open a site about as reliably and as fast the lighter goes first: fewer extra packets for the
+ * filter to see, less work for the processor (owner 2026-12-21 «наиболее простая для процессора и для памяти, и для
+ * сети»). The heaviest loses COST_W, as much as a strategy ~15 % slower or a few points of success rate: it only
+ * orders near ties and never puts a light flaky one before a reliable one. Cost 1 loses 1/5 of it, 3 loses 2/5, 31+ all */
+#define COST_W 0.04
+/* Only a strategy proven here or on this computer may be preferred for its weight. An untried one is not "as reliable",
+ * it is unknown, and the light ones fail most: in the reports of 2026-12-18..21 the strategy an empty database starts with
+ * (weight 7) opened 65 % of 2903 sites, the four lightest recommended ones 0, 39, 1 and 0 %. All the unknown ones lose the
+ * same, so their order stays as it was */
+#define COST_PROVEN 5.0
+static double cost_pen(const orch_pool *p, const host_t *h, int i)
+{
+	if (!works_here(h, i) && !(p->gok[i] >= COST_PROVEN && p->gok[i] >= 2 * p->gfail[i])) return COST_W;
+	return COST_W * fmin(1.0, log2(1.0 + p->s[i].cost) / 5.0);
 }
 
 /* the best first answer time and download speed among the strategies that work here (log2), -1/+inf none */
@@ -773,7 +779,7 @@ static int choose_impl(orch_pool *p, const char *name, const char *net, const si
 		 * strategies that work about as reliably and never puts a flaky fast one before a reliable one */
 		if (works_here(h, i)) v -= SPEED_W * slowness(h, i, bl, br);
 		if (v > best_raw || besti_raw < 0) { best_raw = v; besti_raw = i; }
-		v -= cost_pen(p, i);
+		v -= cost_pen(p, h, i);
 		if (v > best_nofly || besti_nofly < 0) { best_nofly = v; besti_nofly = i; }
 		/* already being tried by a parallel connection : the next one tries the next candidate */
 		if (!known && h->nfly) { int f = 0; for (int k = 0; k < h->nfly; k++) f += h->fly[k].idx == i; v -= 0.5 * f; }

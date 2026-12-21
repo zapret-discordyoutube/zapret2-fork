@@ -1011,9 +1011,21 @@ static orch_pool *cost_pool(enum orch_tier light_tier)
 
 static void test_lighter_of_equal_ones(void)
 {
-	/* a new site, both equal by everything this computer knows: the lighter one, and the log says why */
+	/* an empty database: nothing is known about the light one, the weight says nothing and the order stays */
 	orch_pool *p = cost_pool(ORCH_TIER_STABLE);
 	CHECK(orch_strategy_cost(p, 0) == 24 && orch_strategy_cost(p, 1) == 2);
+	CHECK(orch_choose(p, "new.com", 100) == 0 && ev_lighter == 0);
+	orch_pool_destroy(p);
+
+	/* a new site, both opened the same number of other sites on this computer: the lighter one, and the log says why */
+	p = cost_pool(ORCH_TIER_STABLE);
+	for (int s = 0; s < 8; s++)
+	{
+		char n[32];
+		snprintf(n, sizeof(n), "other%d.com", s);
+		orch_report(p, n, 0, true, 90);
+		orch_report(p, n, 1, true, 90);
+	}
 	CHECK(orch_choose(p, "new.com", 100) == 1);
 	CHECK(ev_lighter == 1 && !strcmp(lighter_from, "heavy") && !strcmp(lighter_to, "light"));
 	orch_pool_destroy(p);
