@@ -18,7 +18,7 @@
  *   lock_successes (3 successes in a row lock a site), unlock_fails (3 fails in a row of a learned lock unlock it),
  *   success_bytes (64 KB: well past the ~16 KB a DPI lets through before cutting a stream), tcp_out (6 outgoing data packets with no answer = silent drop),
  *   retrans (2 retransmissions of the request = drop), udp_out (4), udp_in (1), skip_pass (file of domains
- *   where the 'pass' strategy is never chosen), closed_ips (file "ip until-epoch" per line: addresses the program
+ *   where the 'pass' strategy is never chosen), hints (file of the report server's shared hints, see load_hints), closed_ips (file "ip until-epoch" per line: addresses the program
  *   proved closed by IP, they get no strategy; re-read when it changes).
  */
 /* paths relative to this file : a bare "lua.h" would find the header of luajit first */
@@ -601,6 +601,130 @@ static bool ip_closed(const char *ip)
 	return false;
 }
 
+/* shared hints of the report server (ZapretGUI auto reports, owner 2026-12-21): what worked for other people on the same
+ * provider, for a site, a server subnet (/24, /48) and a protocol. The program writes the file (lines «T|S|P <tab> pool
+ * <tab> key <tab> id,id,...», the best first) and the engine reads it again when it changes (checked at most every 30 s
+ * on the packet path; nothing is parsed per connection). Used only for a site where nothing works yet (orch_choose_hinted) */
+#define HINTS_MAX 60000
+typedef struct { char kind; const char *pool, *key, *ids; } hint_row;
+static hint_row *hint_rows;
+static int nhints;
+static char *hints_buf;
+static char hints_path[512];
+static time_t hints_mtime, hints_checked;
+
+static int hint_cmp(const void *a, const void *b)
+{
+	const hint_row *x = a, *y = b;
+	if (x->kind != y->kind) return x->kind < y->kind ? -1 : 1;
+	int c = strcmp(x->pool, y->pool);
+	return c ? c : strcmp(x->key, y->key);
+}
+
+static void load_hints(void)
+{
+	struct stat st;
+	hints_checked = time(NULL);
+	if (!hints_path[0] || stat(hints_path, &st) || st.st_mtime == hints_mtime) return;
+	hints_mtime = st.st_mtime;
+	if (st.st_size <= 0 || st.st_size > 16 * 1024 * 1024) return;
+	FILE *F = fopen(hints_path, "rb");
+	if (!F) return;
+	char *buf = malloc((size_t)st.st_size + 1);
+	hint_row *rows = malloc(sizeof(hint_row) * HINTS_MAX);
+	size_t got = buf ? fread(buf, 1, (size_t)st.st_size, F) : 0;
+	fclose(F);
+	if (!buf || !rows) { free(buf); free(rows); return; }
+	buf[got] = 0;
+	int n = 0;
+	for (char *line = buf, *next; line && *line && n < HINTS_MAX; line = next)
+	{
+		next = strchr(line, '\n');
+		if (next) *next++ = 0;
+		size_t len = strlen(line);
+		if (len && line[len - 1] == '\r') line[len - 1] = 0;
+		char *f[4] = { line, NULL, NULL, NULL };
+		for (int k = 1; k < 4 && f[k - 1]; k++) { f[k] = strchr(f[k - 1], '\t'); if (f[k]) *f[k]++ = 0; }
+		if (!f[3] || (line[0] != 'T' && line[0] != 'S' && line[0] != 'P') || line[1]) continue;
+		rows[n].kind = line[0];
+		rows[n].pool = f[1];
+		rows[n].key = f[2];
+		rows[n].ids = f[3];
+		n++;
+	}
+	qsort(rows, (size_t)n, sizeof(hint_row), hint_cmp);
+	free(hint_rows);
+	free(hints_buf);
+	hint_rows = rows;
+	hints_buf = buf;
+	nhints = n;
+	DLOG("orchestra: %d shared hint line(s) of the report server\n", nhints);
+}
+
+static const char *hint_ids(char kind, const char *pool, const char *key)
+{
+	if (!nhints || !key || !*key) return NULL;
+	hint_row k = { kind, pool, key, NULL };
+	const hint_row *r = bsearch(&k, hint_rows, (size_t)nhints, sizeof(hint_row), hint_cmp);
+	return r ? r->ids : NULL;
+}
+
+static void hint_apply(orch_pool *p, const char *ids, const signed char *ranks, signed char *out, int n)
+{
+	char id[ORCH_ID_MAX];
+	for (int k = 0; ids && *ids && k < 5; k++)
+	{
+		const char *end = strchr(ids, ',');
+		size_t len = end ? (size_t)(end - ids) : strlen(ids);
+		if (len && len < sizeof(id))
+		{
+			memcpy(id, ids, len);
+			id[len] = 0;
+			int idx = orch_strategy_find(p, id);
+			if (idx >= 0 && idx < n && out[idx] < ranks[k]) out[idx] = ranks[k];
+		}
+		ids = end ? end + 1 : NULL;
+	}
+}
+
+/* the server subnet the report server counts by: /24 for IPv4, /48 for IPv6 (as Python's ipaddress writes it) */
+static void hint_subnet(char *dst, size_t size, const char *ip)
+{
+	*dst = 0;
+	if (!ip || !*ip) return;
+	if (strchr(ip, ':'))
+	{
+		struct in6_addr a;
+		char buf[INET6_ADDRSTRLEN];
+		if (inet_pton(AF_INET6, ip, &a) != 1) return;
+		memset(a.s6_addr + 6, 0, 10);
+		if (inet_ntop(AF_INET6, &a, buf, sizeof(buf))) snprintf(dst, size, "%s/48", buf);
+	}
+	else
+	{
+		unsigned a, b, c;
+		if (sscanf(ip, "%u.%u.%u.", &a, &b, &c) == 3) snprintf(dst, size, "%u.%u.%u.0/24", a, b, c);
+	}
+}
+
+/* ranks of this connection's strategies from the hints: the site's own list first (5..1), then its server subnet
+ * (4..1), then the protocol on this provider (2, 1). False when no hint applies */
+static bool hints_for(orch_pool *p, const char *host, const char *ip, signed char *out, int n)
+{
+	static const signed char rank_site[5] = { 5, 4, 3, 2, 1 }, rank_net[5] = { 4, 3, 2, 2, 1 }, rank_proto[5] = { 2, 1, 1, 1, 1 };
+	if (hints_path[0] && time(NULL) - hints_checked >= 30) load_hints();
+	if (!nhints || n <= 0) return false;
+	memset(out, 0, (size_t)n);
+	const char *pool = orch_pool_key(p);
+	char subnet[64];
+	hint_subnet(subnet, sizeof(subnet), ip);
+	hint_apply(p, hint_ids('T', pool, host), rank_site, out, n);
+	if (*subnet && strcmp(subnet, host)) hint_apply(p, hint_ids('S', pool, subnet), rank_net, out, n);
+	hint_apply(p, hint_ids('P', pool, "-"), rank_proto, out, n);
+	for (int i = 0; i < n; i++) if (out[i] > 0) return true;
+	return false;
+}
+
 static void load_skip_pass(orch_pool *p, const char *file)
 {
 	char line[ORCH_HOST_MAX], *s, *e;
@@ -735,6 +859,12 @@ static oprofile *profile_get(const struct desync_profile *dp)
 		{
 			snprintf(closed_path, sizeof(closed_path), "%s", *cp == '@' ? cp + 1 : cp);
 			load_closed();
+		}
+		const char *hn = arg_get(orch, "hints");
+		if (hn && *hn && !hints_path[0])
+		{
+			snprintf(hints_path, sizeof(hints_path), "%s", *hn == '@' ? hn + 1 : hn);
+			load_hints();
 		}
 		const char *hp = arg_get(orch, "home_ipset");
 		if (hp && *hp && !home_path[0])
@@ -1674,9 +1804,14 @@ static void orch_packet(oprofile *op, const t_lua_desync_context *ctx)
 				c->done = true;
 			}
 			else
+			{
+				signed char hintbuf[1024];
+				int ns = orch_strategy_count(op->pool);
+				const signed char *hint = ns <= (int)sizeof(hintbuf) && hints_for(op->pool, c->host, c->ip, hintbuf, ns) ? hintbuf : NULL;
 				c->strat = (nhome4 || nhome6) && c->ip[0] && ip_home(c->ip)
-					? orch_choose_home(op->pool, c->host, c->net, now_wall())
-					: orch_choose_net(op->pool, c->host, c->net, now_wall());
+					? orch_choose_home_hinted(op->pool, c->host, c->net, hint, now_wall())
+					: orch_choose_hinted(op->pool, c->host, c->net, hint, now_wall());
+			}
 			quiet_now = false;
 			report_app = NULL;
 			/* QUIC is off for this site: its packets are dropped, there is nothing to judge */

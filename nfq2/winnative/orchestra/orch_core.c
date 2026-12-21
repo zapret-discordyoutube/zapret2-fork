@@ -604,12 +604,29 @@ static int probe_choose(orch_pool *p, host_t *h, int l, const char *net, double 
 	return best;
 }
 
+static int choose_impl(orch_pool *p, const char *name, const char *net, const signed char *hint, double now);
+
 int orch_choose(orch_pool *p, const char *name, double now)
 {
-	return orch_choose_net(p, name, NULL, now);
+	return choose_impl(p, name, NULL, NULL, now);
+}
+
+int orch_choose_net(orch_pool *p, const char *name, const char *net, double now)
+{
+	return choose_impl(p, name, net, NULL, now);
+}
+
+int orch_choose_hinted(orch_pool *p, const char *name, const char *net, const signed char *hint, double now)
+{
+	return choose_impl(p, name, net, hint, now);
 }
 
 int orch_choose_home(orch_pool *p, const char *name, const char *net, double now)
+{
+	return orch_choose_home_hinted(p, name, net, NULL, now);
+}
+
+int orch_choose_home_hinted(orch_pool *p, const char *name, const char *net, const signed char *hint, double now)
 {
 	int pass = orch_strategy_find(p, "pass");
 	host_t *h = pass >= 0 && pass != p->off ? host_get(p, name, true) : NULL;
@@ -629,10 +646,10 @@ int orch_choose_home(orch_pool *p, const char *name, const char *net, double now
 		emit(p, ORCH_EV_CHOOSE, h, pass, ORCH_WHY_HOME);
 		return pass;
 	}
-	return orch_choose_net(p, name, net, now);
+	return choose_impl(p, name, net, hint, now);
 }
 
-int orch_choose_net(orch_pool *p, const char *name, const char *net, double now)
+static int choose_impl(orch_pool *p, const char *name, const char *net, const signed char *hint, double now)
 {
 	if (!p->n) return -1;
 	host_t *h = host_get(p, name, true);
@@ -724,6 +741,11 @@ int orch_choose_net(orch_pool *p, const char *name, const char *net, double now)
 		else if (fresh && has_nb && nb[i] < 0) v -= 0.8; /* failed next door and worked on no neighbour */
 		else if (fresh && nh && nh->ok[i] >= 0.9f && nh->ok[i] > nh->fail[i]) v += 0.5;
 		else if (fresh && nh && nh->fail[i] >= 1.8f && nh->ok[i] < 0.5f) v -= 0.6; /* (counts decay: 0.9, 1.8) */
+		/* nothing works here yet and this one was not tried: it works for other people on the same provider (the report
+		 * server's hints for the site, its server subnet or the protocol, owner 2026-12-21: «у людей будет сразу
+		 * использоваться лучшие стратегии для сайтов отдельных или подсетей»). Never over this computer's own experience */
+		/* rank 5 (the best for this very site or subnet) outweighs the pool's best: a wrong hint costs one try */
+		if (hint && !known && fresh && hint[i] > 0) v += 0.4 + 0.12 * hint[i];
 		if ((h->fail[i] > 0.5f && h->ok[i] < 0.5f) || h->miss[i] >= 2) v -= 1.0;
 		else if (h->late[i] && h->ok[i] < 0.5f) v -= 0.9;
 		/* of the strategies that work here the faster goes first: twice slower loses SPEED_W, which reorders
@@ -751,6 +773,7 @@ int orch_choose_net(orch_pool *p, const char *name, const char *net, double now)
 	else if (h->ok[besti] < 0.5f && h->fail[besti] < 0.5f && !h->miss[besti] && sibling_works(sib, besti)) why = ORCH_WHY_SIBLING;
 	else if (h->ok[besti] < 0.5f && h->fail[besti] < 0.5f && !h->miss[besti] && has_nb && nb[besti] > 0) why = ORCH_WHY_NEIGHBOUR;
 	else if (h->ok[besti] < 0.5f && h->fail[besti] < 0.5f && !h->miss[besti] && nh && nh->ok[besti] >= 0.9f && nh->ok[besti] > nh->fail[besti]) why = ORCH_WHY_NET;
+	else if (hint && !known && h->ok[besti] < 0.5f && h->fail[besti] < 0.5f && !h->miss[besti] && hint[besti] > 0) why = ORCH_WHY_HINT;
 	else if (h->late[besti]) why = ORCH_WHY_LATE;
 	else if (h->fail[besti] > 0.5f || h->miss[besti] >= 2) why = ORCH_WHY_ALL_FAILED;
 	if (nb && nb != nbs) free(nb);

@@ -84,6 +84,12 @@ int orch_choose(orch_pool *p, const char *host, double now);
 int orch_choose_net(orch_pool *p, const char *host, const char *net, double now);
 /* the same for a server on a Russian service's network: a new site tries "pass" (no bypass) first, one connection at a time */
 int orch_choose_home(orch_pool *p, const char *host, const char *net, double now);
+/* shared hints of the report server (ZapretGUI auto reports, owner 2026-12-21): hint[i] is the rank of strategy i for
+ * this connection from what worked for other people on the same provider (0 none, 1..5, 5 the best; the engine builds
+ * it from the site, its server subnet and the protocol). Used only while nothing works here yet: this computer's own
+ * experience, a lock and the Russian-network rule always win. hint may be NULL (the same as orch_choose_net/home) */
+int orch_choose_hinted(orch_pool *p, const char *host, const char *net, const signed char *hint, double now);
+int orch_choose_home_hinted(orch_pool *p, const char *host, const char *net, const signed char *hint, double now);
 /* a verdict of a named site on a server of the network net: counted for the network, not kept on disk */
 void orch_note_net(orch_pool *p, const char *net, int idx, bool success, double now);
 /* the engine itself locks a site to a strategy (a DNS server that forges answers -> the pool's drop): saved
@@ -171,6 +177,7 @@ enum {
 	ORCH_WHY_PROBE = 12,      /* a probe of a locked site: this one may be faster than the lock (from) */
 	ORCH_WHY_FASTEST = 13,    /* it works here and is the fastest of the strategies that do */
 	ORCH_WHY_HOME = 14,       /* a new site on a Russian service's network: first without bypass (orch_choose_home) */
+	ORCH_WHY_HINT = 15,       /* not tried here yet: it works for other people on the same provider (report server hints) */
 };
 
 /* A named site reached over IPv6 is learned apart from the same site over IPv4: its key is the name + this tag.

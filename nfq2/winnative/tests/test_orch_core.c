@@ -646,6 +646,33 @@ static void test_server_network(void)
 	orch_pool_destroy(p);
 }
 
+static void test_shared_hints(void)
+{
+	/* the report server's hints (owner 2026-12-21): for a new site the strategy that works for other people on the same
+	 * provider goes first; this computer's own experience, a failure here and the Russian-network rule always win */
+	orch_pool *p = pool_new(10, 0);
+	for (int i = 0; i < 20; i++) orch_report(p, "other.org", 0, true, 1 + i * 0.01);
+	signed char hint[10] = {0};
+	hint[7] = 5;
+	hint[4] = 4; /* the second hint of the site */
+	CHECK(orch_choose_net(p, "new.example", NULL, 10) == 0);          /* no hints: the machine's best */
+	CHECK(orch_choose_hinted(p, "new2.example", NULL, NULL, 11) == 0); /* NULL hints: the same */
+	CHECK(orch_choose_hinted(p, "new3.example", NULL, hint, 12) == 7);
+	CHECK(last_choose_n == ORCH_WHY_HINT);
+	/* worked here: own experience wins over the hint */
+	for (int i = 0; i < 3; i++) orch_report(p, "known.example", 2, true, 20 + i);
+	CHECK(orch_choose_hinted(p, "known.example", NULL, hint, 30) == 2);
+	/* the hinted one failed here: it is not fresh any more, the next hint goes */
+	orch_report(p, "tried.example", 7, false, 40);
+	int c = orch_choose_hinted(p, "tried.example", NULL, hint, 41);
+	CHECK(c != 7);
+	CHECK(c == 4);
+	/* a new site on a Russian service's network still tries pass first */
+	CHECK(orch_choose_home_hinted(p, "home.example", NULL, hint, 50) == orch_strategy_find(p, "pass"));
+	CHECK(last_choose_n == ORCH_WHY_HOME);
+	orch_pool_destroy(p);
+}
+
 static void test_lock_fails_on_one_network(void)
 {
 	/* twitch.tv 2026-12-19: the lock works on Fastly, stalls on CloudFront; that network picks its own */
@@ -964,6 +991,7 @@ int main(void)
 	test_ipv6_apart();
 	test_address_neighbours();
 	test_server_network();
+	test_shared_hints();
 	test_lock_fails_on_one_network();
 	test_block_kind_learning();
 	test_http_dpi_redirect();
