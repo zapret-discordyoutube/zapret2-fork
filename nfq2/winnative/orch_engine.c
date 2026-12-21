@@ -112,6 +112,7 @@ typedef struct oconn_s {
 	struct timespec t_start;   /* a ctrack freed and allocated again at the same address is another connection */
 	oprofile *op;
 	char host[ORCH_HOST_MAX];
+	bool cached_name;            /* chosen on a bare SYN by a name of the address cache: re-keyed by the first data */
 	int strat;                 /* -1 not chosen yet */
 	bool done;                 /* outcome reported */
 	uint64_t last_pc_in, last_pc_out;
@@ -943,6 +944,34 @@ static void remote_ip(char *dst, size_t size, const struct dissect *dis, bool in
 	}
 }
 
+/* The key of the site a flow goes to. A name is the site's only when the flow's own protocol carries it (TLS SNI, HTTP
+ * Host, QUIC) or nothing is known yet (a bare SYN: the decision for syndata strategies is made there). For any other
+ * protocol a name in the connection table came from the address cache (DNS answers, earlier connections to the same
+ * address) and says nothing about this flow: such a flow is keyed by its server subnet (ZapretGUI auto reports
+ * 2026-12-21: qBittorrent trackers on Cloudflare :2095 and UDP :1337/:6969, xray :8443 were all learned as one site
+ * «example.com», and one name over many unrelated servers made the orchestrator «find nothing») */
+static bool l7_names_site(t_l7proto l7)
+{
+	return l7 == L7_HTTP || l7 == L7_TLS || l7 == L7_QUIC;
+}
+
+static void flow_key(char *key, size_t size, const t_ctrack *ct, const struct dissect *dis, int nld)
+{
+	bool named = ct->hostname && *ct->hostname && !ct->hostname_is_ip;
+	if (named && dis->len_payload && !l7_names_site(ct->l7proto)) named = false;
+	if (named)
+	{
+		host_key(key, size, ct->hostname, nld);
+		/* the same site over IPv6 is learned apart: the filter often treats the two paths differently */
+		size_t kl = strlen(key);
+		if (dis->ip6 && kl && kl + sizeof(ORCH_V6_TAG) <= size) memcpy(key + kl, ORCH_V6_TAG, sizeof(ORCH_V6_TAG));
+	}
+	else if (!dis->tcp || dis->len_payload)
+		remote_ip(key, size, dis, false);
+	else
+		*key = 0;
+}
+
 /* addresses that are not internet sites : the local network, loopback, link-local, multicast,
  * broadcast, carrier NAT. nothing to bypass there and nothing to learn : such connections pass as they are */
 static bool remote_is_local(const struct dissect *dis)
@@ -1768,22 +1797,13 @@ static void orch_packet(oprofile *op, const t_lua_desync_context *ctx)
 	{
 		char key[ORCH_HOST_MAX];
 		bool syn_only = dis->tcp && (dis->tcp->th_flags & TH_SYN) && !dis->len_payload;
-		if (ct->hostname && *ct->hostname && !ct->hostname_is_ip)
-		{
-			host_key(key, sizeof(key), ct->hostname, op->nld);
-			/* the same site over IPv6 is learned apart: the filter often treats the two paths differently */
-			size_t kl = strlen(key);
-			if (dis->ip6 && kl && kl + sizeof(ORCH_V6_TAG) <= sizeof(key)) memcpy(key + kl, ORCH_V6_TAG, sizeof(ORCH_V6_TAG));
-		}
-		else if (!dis->tcp || dis->len_payload)
-			remote_ip(key, sizeof(key), dis, false);
-		else
-			*key = 0;
+		flow_key(key, sizeof(key), ct, dis, op->nld);
 		/* a bare SYN without a known name waits for the first data packet */
 		if (*key && !(syn_only && !(ct->hostname && *ct->hostname)))
 		{
 			snprintf(c->host, sizeof(c->host), "%s", key);
-			if (ct->hostname && *ct->hostname && !ct->hostname_is_ip) snprintf(c->sni, sizeof(c->sni), "%s", ct->hostname);
+			c->cached_name = syn_only && !strchr(key, '/');
+			if (!strchr(key, '/')) snprintf(c->sni, sizeof(c->sni), "%s", ct->hostname);
 			conn_where(c, dis);
 			if (!strchr(c->host, '/')) net_of(c->net, sizeof(c->net), c->ip);
 #if HAS_APPLIST == 1
@@ -1817,6 +1837,24 @@ static void orch_packet(oprofile *op, const t_lua_desync_context *ctx)
 			/* QUIC is off for this site: its packets are dropped, there is nothing to judge */
 			if (c->strat >= 0 && c->strat == orch_pool_off(op->pool)) c->done = true;
 			else if (syn_only && c->strat >= 0 && op->syn_touch && c->strat < op->nsyn_touch && op->syn_touch[c->strat]) syn_mark(dis, c);
+		}
+	}
+	/* the choice was made on a bare SYN by a name of the address cache: the first data says whose flow it really is
+	 * (its own TLS/HTTP name, or a protocol without names: then its server subnet), and the verdict goes there */
+	if (c->cached_name && !in && dis->len_payload && c->strat >= 0)
+	{
+		char key[ORCH_HOST_MAX];
+		c->cached_name = false;
+		flow_key(key, sizeof(key), ct, dis, op->nld);
+		if (*key && strcmp(key, c->host))
+		{
+			snprintf(c->host, sizeof(c->host), "%s", key);
+			if (strchr(key, '/')) c->sni[0] = c->net[0] = 0;
+			else
+			{
+				snprintf(c->sni, sizeof(c->sni), "%s", ct->hostname);
+				net_of(c->net, sizeof(c->net), c->ip);
+			}
 		}
 	}
 	if (c->done && c->watch && c->strat >= 0) { watch_packet(c, dis, in); purge(time(NULL)); return; }
