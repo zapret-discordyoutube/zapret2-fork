@@ -54,6 +54,11 @@ typedef struct host {
 	uint32_t ok_ring[8]; /* the last servers of the site that answered (hashes of orch_server), this run */
 	uint8_t ok_pos;
 	uint8_t lone;        /* failures of the lock kept for their own servers since its last success */
+	double sil_t;        /* the last silent failure (ORCH_PROOF_SILENT) */
+	int undo_idx;        /* the lock dropped by failures in a row, when, its successes and those failures (orch_report_late) */
+	int undo_fails;
+	float undo_ok;
+	double undo_t;
 	double alert_t;      /* the last refusal by TLS alert that was counted against a proven strategy (orch_alert_counts) */
 	bool pinned;         /* lock set by the user : never dropped by failures or a DPI change */
 	bool home;           /* seen on a Russian service's network (orch_choose_home): no bypass is the best strategy here */
@@ -92,7 +97,7 @@ struct orch_pool {
 	excl_t *ex;
 	orch_event_cb cb;
 	void *ud;
-	struct { double t; host_t *h; } recent[RECENT_MAX];
+	struct { double t; host_t *h; bool ok; } recent[RECENT_MAX]; /* locked sites of the last minute and how each ended last */
 	int nrecent;
 	bool changed;         /* something to save since the last snapshot */
 	int off;              /* strategy that turns the protocol off for a site, -1 none (orch_pool_set_off) */
@@ -1040,9 +1045,10 @@ static int choose_impl(orch_pool *p, const char *name, const char *net, const si
 	return besti;
 }
 
-static void dpi_change_check(orch_pool *p, host_t *h, double now)
+/* the last outcome of a locked site */
+static void recent_put(orch_pool *p, host_t *h, bool ok, double now)
 {
-	int i, j, distinct = 0;
+	int i, j;
 	/* drop old entries and the previous entry of the same host */
 	for (i = j = 0; i < p->nrecent; i++)
 		if (now - p->recent[i].t <= p->cfg.dpi_change_window_s && p->recent[i].h != h)
@@ -1055,14 +1061,34 @@ static void dpi_change_check(orch_pool *p, host_t *h, double now)
 	}
 	p->recent[p->nrecent].t = now;
 	p->recent[p->nrecent].h = h;
+	p->recent[p->nrecent].ok = ok;
 	p->nrecent++;
-	distinct = p->nrecent;
-	if (p->cfg.dpi_change_locks <= 0 || distinct < p->cfg.dpi_change_locks) return;
+}
+
+/* The provider changed the filter: many locks fail, and hardly any still works. Five failures a minute alone say nothing on
+ * a busy computer (users' logs 2026-12-22: 230 such events in 464 runs; in 182 of them more than a third as many locked
+ * sites opened in the same minute, and the "broken" strategies went on working, 1062 successes to 555 failures). The
+ * failures must also last DPI_SPAN_S: a line that stands still for some seconds looks the same at first (orch_line) */
+#define DPI_SPAN_S 8.0
+static void dpi_change_check(orch_pool *p, host_t *h, double now)
+{
+	int i, failing = 0, working = 0;
+	double first = now;
+	recent_put(p, h, false, now);
+	for (i = 0; i < p->nrecent; i++)
+	{
+		if (p->recent[i].ok) { working++; continue; }
+		failing++;
+		if (p->recent[i].t < first) first = p->recent[i].t;
+	}
+	if (p->cfg.dpi_change_locks <= 0 || failing < p->cfg.dpi_change_locks) return;
+	if (working * 3 > failing || now - first < DPI_SPAN_S) return;
 
 	int dropped = 0;
 	for (i = 0; i < p->nrecent; i++)
 	{
 		host_t *x = p->recent[i].h;
+		if (p->recent[i].ok) continue;
 		if (x->lock >= 0 && !x->pinned)
 		{
 			x->lock = -1; x->lock_fails = 0; x->dirty = true; p->changed = true;
@@ -1092,6 +1118,11 @@ void orch_report_proof(orch_pool *p, const char *name, int idx, bool success, in
 	if (idx < 0 || idx >= p->n) return;
 	host_t *h = host_get(p, name, true);
 	if (!h || !host_grow(h, p->n)) return;
+	if (proof == ORCH_PROOF_SILENT)
+	{
+		proof = ORCH_PROOF_NONE;
+		if (!success) h->sil_t = now;
+	}
 	host_decay(p, h, now);
 	pool_decay(p, now);
 	h->dirty = true;
@@ -1130,6 +1161,7 @@ void orch_report_proof(orch_pool *p, const char *name, int idx, bool success, in
 		{
 			h->lock_fails = 0;
 			lock_hist_push(h, false);
+			recent_put(p, h, true, now);
 		}
 		/* no bypass worked on a Russian service's network: that is the best strategy there, it takes the lock at once */
 		else if (h->home && !h->pinned && !h->banned[idx] && idx == orch_strategy_find(p, "pass"))
@@ -1193,6 +1225,12 @@ void orch_report_proof(orch_pool *p, const char *name, int idx, bool success, in
 					: flaky ? popcount16(h->lock_hist) : h->lock_fails;
 				p->unlock_ok = (int)(h->ok[idx] + 0.5f);
 				p->unlock_held = h->lone;
+				h->undo_t = 0;
+				if (proof == ORCH_PROOF_NONE)
+				{
+					h->undo_idx = idx; h->undo_t = now; h->undo_ok = h->ok[idx];
+					h->undo_fails = flaky ? 1 : h->lock_fails;
+				}
 				h->lock = -1; h->lock_fails = 0; h->lock_hist = 0; h->lock_n = 0; h->lone = 0;
 				/* the successes that made the lock are stale now : keep at most as many as the
 				 * failures, so after a restart too it does not win over strategies not tried yet */
@@ -1202,6 +1240,21 @@ void orch_report_proof(orch_pool *p, const char *name, int idx, bool success, in
 			dpi_change_check(p, h, now);
 		}
 	}
+}
+
+/* a lock dropped a moment ago by failures that were not the strategy's */
+static bool relock(orch_pool *p, host_t *h, int fails, int why)
+{
+	int idx = h->undo_idx;
+	h->undo_t = 0;
+	if (h->lock >= 0 || idx < 0 || idx >= p->n || idx >= h->cap || h->banned[idx]) return false;
+	h->lock = idx; h->lock_fails = fails; h->lock_hist = 0; h->lock_n = 0;
+	h->miss[idx] = 0;
+	if (h->ok[idx] < h->undo_ok) h->ok[idx] = h->undo_ok;
+	h->dirty = true;
+	p->changed = true;
+	emit(p, ORCH_EV_RELOCK, h, idx, why);
+	return true;
 }
 
 bool orch_report_late(orch_pool *p, const char *name, int idx, double now)
@@ -1230,7 +1283,97 @@ bool orch_report_late(orch_pool *p, const char *name, int idx, double now)
 	}
 	h->dirty = true;
 	p->changed = true;
+	for (int i = 0; i < p->nrecent; i++)
+		if (p->recent[i].h == h) p->recent[i].ok = true; /* slow, not blocked: no sign of a new filter */
 	emit(p, ORCH_EV_LATE, h, idx, 0);
+	if (h->undo_t > 0 && h->undo_idx == idx && now - h->undo_t <= ORCH_UNDO_S)
+	{
+		if (h->undo_fails > 0) h->undo_fails--;
+		relock(p, h, h->undo_fails, 1);
+	}
+	return true;
+}
+
+int orch_pool_line_down(orch_pool *p, double now)
+{
+	host_t *h, *tmp;
+	int back = 0;
+	HASH_ITER(hh, p->hosts, h, tmp)
+	{
+		if (h->sil_t <= 0 || now - h->sil_t > ORCH_LINE_WINDOW_S) continue;
+		if (h->lock >= 0)
+		{
+			h->lock_fails = 0; h->lock_hist = 0; h->lock_n = 0;
+			if (h->lock < h->cap) h->miss[h->lock] = 0;
+		}
+		else if (h->undo_t > 0 && now - h->undo_t <= ORCH_LINE_WINDOW_S && relock(p, h, 0, 0)) back++;
+	}
+	/* the failures of the last seconds were the line's, not a new filter's */
+	int i, j;
+	for (i = j = 0; i < p->nrecent; i++)
+		if (p->recent[i].ok || now - p->recent[i].t > ORCH_LINE_WINDOW_S) p->recent[j++] = p->recent[i];
+	p->nrecent = j;
+	return back;
+}
+
+static uint32_t line_key(const char *s)
+{
+	uint32_t x = 2166136261u;
+	for (; s && *s; s++) x = (x ^ (unsigned char)*s) * 16777619u;
+	return x ? x : 1;
+}
+
+bool orch_line_down(const orch_line *l, double now)
+{
+	return l->since > 0 && now >= l->since && now <= l->until;
+}
+
+int orch_line_note(orch_line *l, const char *key, bool bad, double t_req, double now)
+{
+	const int n = (int)(sizeof(l->e) / sizeof(l->e[0]));
+	uint32_t k = line_key(key);
+	int i, at = 0, nbad = 0, ngood = 0;
+	/* one entry per network, its last word; a new one takes the place of the oldest */
+	for (i = 0; i < n; i++)
+	{
+		if (l->e[i].key == k) { at = i; break; }
+		if (l->e[i].t < l->e[at].t) at = i;
+	}
+	l->e[at].key = k; l->e[at].bad = bad; l->e[at].t_req = t_req; l->e[at].t = now;
+	double first = now;
+	#define LINE_FRESH(x) ((x).key && now - (x).t <= ORCH_LINE_WINDOW_S && (x).t <= now)
+	for (i = 0; i < n; i++)
+		if (LINE_FRESH(l->e[i]) && l->e[i].bad)
+		{
+			nbad++;
+			if (l->e[i].t_req < first) first = l->e[i].t_req;
+		}
+	/* only the answers given while those requests waited speak for the line */
+	for (i = 0; i < n; i++) if (LINE_FRESH(l->e[i]) && !l->e[i].bad && l->e[i].t >= first) ngood++;
+	#undef LINE_FRESH
+	bool stands = nbad >= ORCH_LINE_SITES && ngood < nbad;
+	if (l->since > 0)
+	{
+		if (bad && stands) l->until = now + ORCH_LINE_WINDOW_S;
+		else if (!bad && ngood >= nbad + ORCH_LINE_SITES) l->until = now - 0.001; /* it answers again */
+		return 0;
+	}
+	if (!bad || !stands || now < l->quiet_until) return 0;
+	l->since = now; l->until = now + ORCH_LINE_WINDOW_S; l->held = 0;
+	return nbad;
+}
+
+bool orch_line_over(orch_line *l, double now, double *seconds, int *held)
+{
+	if (l->since <= 0) return false;
+	bool too_long = now - l->since > ORCH_LINE_MAX_S;
+	if (now >= l->since && now <= l->until && !too_long) return false;
+	*seconds = now > l->since ? now - l->since : 0;
+	*held = l->held;
+	/* two minutes of it is no hiccup: let the failures count for a while */
+	double quiet = too_long ? now + ORCH_LINE_MAX_S / 2 : 0;
+	memset(l, 0, sizeof(*l));
+	l->quiet_until = quiet;
 	return true;
 }
 

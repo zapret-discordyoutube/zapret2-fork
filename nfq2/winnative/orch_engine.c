@@ -452,7 +452,7 @@ static void json_str(char *dst, size_t size, const char *s)
 
 static void on_event(void *ud, const orch_event *ev)
 {
-	static const char *names[] = { "choose", "success", "fail", "lock", "unlock", "dpi_changed", "reset", "faster", "server", "late" };
+	static const char *names[] = { "choose", "success", "fail", "lock", "unlock", "dpi_changed", "reset", "faster", "server", "late", "relock" };
 	char host[ORCH_HOST_MAX * 2], strat[ORCH_ID_MAX * 2], line[1000];
 	(void)ud;
 	if (quiet_now) return;
@@ -553,6 +553,7 @@ static void on_event(void *ud, const orch_event *ev)
 				if (!strcmp(orch_pool_key(pools[i]), ev->pool)) orch_store_forget(pools[i], ev->host);
 			break;
 		case ORCH_EV_SERVER: break;
+		case ORCH_EV_RELOCK: if (counters.unlocks) counters.unlocks--; break;
 	}
 }
 
@@ -1305,6 +1306,7 @@ static uint32_t fake_reached(const oconn *c, const struct tcphdr *tcp)
 }
 
 static void addr_blocked_check(oconn *c, bool silent);
+static void line_note(const oconn *c, bool bad);
 static bool addr_silence(oconn *c, bool silent);
 
 /* the server answered a connection already judged "no answer": the failure is taken back, and the address is open */
@@ -1314,11 +1316,54 @@ static void late_answer(oconn *c)
 	if (!c->op || !c->op->pool) return;
 	report_conn = c;
 	orch_server(c->op->pool, c->srv);
+	/* first what it says about the line: the locks come back with it */
+	/* TLS only: other programs keep a connection open and quiet on purpose */
+	if (c->tls_client && c->t_out_ms && now_ms() - c->t_out_ms >= ORCH_LINE_LATE_MS) line_note(c, true);
 	orch_report_late(c->op->pool, c->host, c->strat, now_wall());
 	report_conn = NULL;
 	addr_silence(c, false);
 }
 static bool addr_down(const oconn *c);
+
+/* ---- the line itself (orch_core.h orch_line) ---- */
+static orch_line line_state;
+
+static void line_event(const char *ev, int n, int relocked, double seconds)
+{
+	char line[300];
+	snprintf(line, sizeof(line), "{\"t\":%.0f,\"ev\":\"%s\",\"pool\":\"\",\"host\":\"\",\"strategy\":\"\",\"ok\":0,\"fail\":0,\"n\":%d,\"relocked\":%d,\"sec\":%.0f}",
+		now_wall(), ev, n, relocked, seconds);
+	DLOG("orchestra: %s\n", line);
+	orch_events_put(line);
+}
+
+/* what a connection says about the line: bad - it waited for long though the filter does not touch it, else a quick answer */
+static void line_note(const oconn *c, bool bad)
+{
+	if (!c->t_out_ms) return;
+	double now = now_wall();
+	int n = orch_line_note(&line_state, c->net[0] ? c->net : c->host, bad, now - (double)(now_ms() - c->t_out_ms) / 1000.0, now);
+	if (!n) return;
+	int back = 0;
+	for (int i = 0; i < npools; i++) back += orch_pool_line_down(pools[i], now);
+	line_event("line_down", n, back, 0);
+}
+
+/* silent although it opens here without any bypass every time: not the filter */
+static bool line_witness(const oconn *c)
+{
+	double ok = 0, fail = 0;
+	return !c->udp && c->strat == orch_strategy_find(c->op->pool, "pass") &&
+		orch_host_stat(c->op->pool, c->host, c->strat, now_wall(), &ok, &fail) && ok >= ORCH_LINE_PROVEN && fail * 4 <= ok;
+}
+
+static void line_tick(void)
+{
+	double seconds;
+	int held;
+	if (orch_line_over(&line_state, now_wall(), &seconds, &held)) line_event("line_up", held, 0, seconds);
+}
+
 static void conn_finish(oconn *c, bool success, const char *why)
 {
 	if (c->done || c->strat < 0 || !c->op || !c->op->pool) return;
@@ -1336,7 +1381,12 @@ static void conn_finish(oconn *c, bool success, const char *why)
 	/* no answer at all from an address that is down now: logged, not counted against the strategy */
 	bool silent = !success && !c->in_data && (!strcmp(why, "retrans") || !strcmp(why, "no_answer") || !strcmp(why, "silent"));
 	bool down = silent && addr_down(c);
-	if (down) why = "addr_down";
+	if (silent && !down && line_witness(c)) line_note(c, true);
+	else if (success && c->t_in_ms && c->t_out_ms && c->t_in_ms - c->t_out_ms < ORCH_LINE_LATE_MS / 2) line_note(c, false);
+	/* nothing gets through the line now: no strategy is to blame */
+	bool line_down = silent && !down && orch_line_down(&line_state, now_wall());
+	if (line_down) { line_state.held++; down = true; }
+	if (down) why = line_down ? "line_down" : "addr_down";
 	report_why = why;
 	report_in = c->in_bytes;
 	report_conn = c;
@@ -1377,7 +1427,7 @@ static void conn_finish(oconn *c, bool success, const char *why)
 	}
 	orch_server(c->op->pool, c->srv);
 	report_refused = !success && c->rst_len && (silent || (!strcmp(why, "stalled") && !c->in_after_req));
-	orch_report_proof(c->op->pool, c->host, c->strat, success, proof, now_wall());
+	orch_report_proof(c->op->pool, c->host, c->strat, success, silent && proof == ORCH_PROOF_NONE ? ORCH_PROOF_SILENT : proof, now_wall());
 	if (report_refused) refuse(c);
 	report_refused = false;
 	/* "no answer" is said after QUIET_S, but a slow server may still answer: keep listening, and if it does, the failure
@@ -2027,6 +2077,7 @@ static void purge(time_t now)
 	{
 		last_scan = now;
 		syn_scan();
+		line_tick();
 		/* decisions that need time : once a second over the open connections */
 		HASH_ITER(hh, conns, c, tmp)
 		{

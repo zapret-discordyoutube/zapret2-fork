@@ -281,8 +281,8 @@ static void test_user_lock(void)
 	for (int h = 0; h < 6; h++)
 	{
 		char name[32]; snprintf(name, sizeof(name), "d%d.com", h);
-		orch_report(p, name, s, false, 30);
-		orch_report(p, "u.com", s, false, 30);
+		orch_report(p, name, s, false, 30 + 2 * h);
+		orch_report(p, "u.com", s, false, 30 + 2 * h);
 	}
 	CHECK(ev_count[ORCH_EV_DPI_CHANGED] >= 1);
 	CHECK(orch_host_lock(p, "u.com") == s);
@@ -350,6 +350,127 @@ static void test_decay(void)
 	orch_pool_destroy(p);
 }
 
+/* five locks fail in a minute, but others go on opening: a busy computer, not a new filter */
+static void test_dpi_change_needs_a_majority(void)
+{
+	orch_pool *p = pool_new(10, 0);
+	int s = orch_strategy_find(p, "s3");
+	char h[32];
+	for (int i = 0; i < 10; i++)
+	{
+		snprintf(h, sizeof(h), "lk%d.com", i);
+		for (int k = 0; k < 3; k++) orch_report(p, h, s, true, k);
+	}
+	for (int i = 0; i < 3; i++) { snprintf(h, sizeof(h), "lk%d.com", 7 + i); orch_report(p, h, s, true, 100 + i); }
+	for (int i = 0; i < 6; i++) { snprintf(h, sizeof(h), "lk%d.com", i); orch_report(p, h, s, false, 100 + 3 * i); }
+	CHECK(ev_count[ORCH_EV_DPI_CHANGED] == 0);
+	CHECK(orch_host_lock(p, "lk0.com") == s);
+	/* the same sites open again: their failure is forgotten */
+	for (int i = 0; i < 6; i++) { snprintf(h, sizeof(h), "lk%d.com", i); orch_report(p, h, s, true, 120 + i); }
+	orch_report(p, "lk7.com", s, false, 130);
+	CHECK(ev_count[ORCH_EV_DPI_CHANGED] == 0);
+	orch_pool_destroy(p);
+}
+
+/* three silences dropped the lock, then the server answered: the lock is back, and one more real failure is not enough... */
+static void test_late_answer_returns_the_lock(void)
+{
+	orch_pool *p = pool_new(30, 0);
+	int s = orch_strategy_find(p, "s7");
+	double ok = 0, fail = 0;
+	for (int i = 0; i < 20; i++) orch_report(p, "t.org", s, true, 1 + i);
+	for (int i = 0; i < 3; i++) orch_report_proof(p, "t.org", s, false, ORCH_PROOF_SILENT, 30 + i);
+	CHECK(orch_host_lock(p, "t.org") == -1);
+	CHECK(orch_report_late(p, "t.org", s, 36));
+	CHECK(orch_host_lock(p, "t.org") == s);
+	CHECK(ev_count[ORCH_EV_RELOCK] == 1);
+	CHECK(orch_host_stat(p, "t.org", s, 36, &ok, &fail) && ok > 19 && fail < 2.1);
+	CHECK(orch_report_late(p, "t.org", s, 37));
+	orch_report(p, "t.org", s, false, 40);
+	CHECK(orch_host_lock(p, "t.org") == s);
+	/* an answer much later gives nothing back: another strategy may be chosen by then */
+	for (int i = 0; i < 3; i++) orch_report(p, "t.org", s, false, 50 + i);
+	CHECK(orch_host_lock(p, "t.org") == -1);
+	CHECK(orch_report_late(p, "t.org", s, 50 + ORCH_UNDO_S + 5));
+	CHECK(orch_host_lock(p, "t.org") == -1);
+	/* nor over a new lock, nor when a cut was the proof */
+	int s2 = orch_strategy_find(p, "s8");
+	for (int i = 0; i < 3; i++) orch_report(p, "u.org", s, true, 100 + i);
+	for (int i = 0; i < 3; i++) orch_report(p, "u.org", s, false, 110 + i);
+	for (int i = 0; i < 3; i++) orch_report(p, "u.org", s2, true, 113 + i);
+	CHECK(orch_host_lock(p, "u.org") == s2);
+	CHECK(orch_report_late(p, "u.org", s, 117));
+	CHECK(orch_host_lock(p, "u.org") == s2);
+	orch_pool_destroy(p);
+}
+
+/* the line stands still: three networks answer late or stay silent without a bypass */
+static void test_line(void)
+{
+	orch_line l;
+	double sec = 0; int held = 0;
+	memset(&l, 0, sizeof(l));
+	CHECK(orch_line_note(&l, "77.88.0.0/16", true, 100, 107) == 0);
+	CHECK(orch_line_note(&l, "77.88.0.0/16", true, 100, 107.1) == 0);  /* the same network says nothing new */
+	CHECK(orch_line_note(&l, "87.240.0.0/16", true, 101, 108) == 0);
+	CHECK(!orch_line_down(&l, 108));
+	CHECK(orch_line_note(&l, "95.163.0.0/16", true, 101, 108.5) == 3);
+	CHECK(orch_line_down(&l, 109));
+	CHECK(orch_line_note(&l, "5.255.0.0/16", true, 104, 112) == 0);    /* said once */
+	CHECK(!orch_line_over(&l, 113, &sec, &held));
+	l.held = 7;
+	CHECK(orch_line_down(&l, 123));                                    /* the last evidence prolongs it */
+	CHECK(orch_line_over(&l, 125, &sec, &held));
+	CHECK(held == 7 && sec > 16 && sec < 17);
+	CHECK(!orch_line_over(&l, 126, &sec, &held));
+	/* others answer quickly in the same seconds: these three are slow themselves */
+	memset(&l, 0, sizeof(l));
+	for (int i = 0; i < 4; i++) { char k[16]; snprintf(k, sizeof(k), "10.%d", i); orch_line_note(&l, k, false, 203, 203.2); }
+	for (int i = 0; i < 3; i++) { char k[16]; snprintf(k, sizeof(k), "20.%d", i); CHECK(orch_line_note(&l, k, true, 200, 207) == 0); }
+	/* answers from before it stopped do not hide it */
+	memset(&l, 0, sizeof(l));
+	for (int i = 0; i < 9; i++) { char k[16]; snprintf(k, sizeof(k), "10.%d", i); orch_line_note(&l, k, false, 298, 299); }
+	int n = 0;
+	for (int i = 0; i < 3; i++) { char k[16]; snprintf(k, sizeof(k), "20.%d", i); n += orch_line_note(&l, k, true, 300, 306); }
+	CHECK(n == 3);
+	/* it works again: the state ends before its time */
+	for (int i = 0; i < 6; i++) { char k[16]; snprintf(k, sizeof(k), "30.%d", i); orch_line_note(&l, k, false, 307, 307.1); }
+	CHECK(!orch_line_down(&l, 307.2));
+	CHECK(orch_line_over(&l, 307.2, &sec, &held));
+	/* far apart: nothing */
+	for (int i = 0; i < 5; i++) { char k[16]; snprintf(k, sizeof(k), "40.%d", i); CHECK(orch_line_note(&l, k, true, 400 + i * 10, 407 + i * 10) == 0); }
+	/* not for ever: after ORCH_LINE_MAX_S the failures count again for a while */
+	memset(&l, 0, sizeof(l));
+	bool over = false;
+	int ups = 0;
+	for (int i = 0; i < 160; i++)
+	{
+		char k[16]; snprintf(k, sizeof(k), "50.%d", i % 8);
+		ups += orch_line_note(&l, k, true, 1000 + i - 5, 1000 + i) > 0;
+		if (orch_line_over(&l, 1000 + i, &sec, &held)) { over = true; CHECK(sec > ORCH_LINE_MAX_S); }
+	}
+	CHECK(over && ups == 1);
+}
+
+/* the line went down: the locks it dropped are back, the failures of the last seconds are forgiven, older ones stay */
+static void test_line_gives_the_locks_back(void)
+{
+	orch_pool *p = pool_new(30, 0);
+	int pass = orch_strategy_find(p, "pass"), s = orch_strategy_find(p, "s7");
+	for (int i = 0; i < 3; i++) { orch_report(p, "yandex.ru", pass, true, 1 + i); orch_report(p, "a.org", s, true, 1 + i); orch_report(p, "old.org", s, true, 1 + i); }
+	for (int i = 0; i < 3; i++) orch_report_proof(p, "old.org", s, false, ORCH_PROOF_SILENT, 20 + i);
+	for (int i = 0; i < 3; i++) orch_report_proof(p, "yandex.ru", pass, false, ORCH_PROOF_SILENT, 60 + i);
+	for (int i = 0; i < 2; i++) orch_report_proof(p, "a.org", s, false, ORCH_PROOF_SILENT, 60 + i);
+	CHECK(orch_host_lock(p, "yandex.ru") == -1);
+	CHECK(orch_pool_line_down(p, 63) == 1);
+	CHECK(orch_host_lock(p, "yandex.ru") == pass);
+	CHECK(orch_host_lock(p, "old.org") == -1);
+	CHECK(orch_host_lock(p, "a.org") == s);
+	orch_report(p, "a.org", s, false, 70);
+	CHECK(orch_host_lock(p, "a.org") == s);        /* the two before were forgiven */
+	orch_pool_destroy(p);
+}
+
 static void test_dpi_change(void)
 {
 	orch_pool *p = pool_new(10, 0);
@@ -362,8 +483,8 @@ static void test_dpi_change(void)
 		CHECK(orch_host_lock(p, h) == s);
 	}
 	/* one fail each, 5 different locks within the window */
-	for (int i = 0; i < 4; i++) { snprintf(h, sizeof(h), "lk%d.com", i); orch_report(p, h, s, false, 100 + i); }
-	CHECK(ev_count[ORCH_EV_DPI_CHANGED] == 0);
+	for (int i = 0; i < 5; i++) { snprintf(h, sizeof(h), "lk%d.com", i); orch_report(p, h, s, false, 100 + i); }
+	CHECK(ev_count[ORCH_EV_DPI_CHANGED] == 0);         /* all of them within a few seconds: may be the line */
 	CHECK(orch_host_lock(p, "lk0.com") == s);
 	orch_report(p, "lk4.com", s, false, 110);
 	CHECK(ev_count[ORCH_EV_DPI_CHANGED] == 1);
@@ -1457,6 +1578,10 @@ int main(void)
 	test_exclude_pass();
 	test_decay();
 	test_dpi_change();
+	test_dpi_change_needs_a_majority();
+	test_late_answer_returns_the_lock();
+	test_line();
+	test_line_gives_the_locks_back();
 	test_smarter_every_run();
 	printf("orch_core: %d checks, %d failed\n", checks, failed);
 	return failed ? 1 : 0;

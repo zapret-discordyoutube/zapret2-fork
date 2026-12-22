@@ -32,7 +32,8 @@ enum orch_event_kind {
 	ORCH_EV_FASTER,        /* the lock moved to a faster strategy (from: the old lock, n: how much faster, %) */
 	ORCH_EV_SERVER,        /* one server of the site does not open while others do: it gets a search of its own (from: the
 	                        * server, n: failures in a row there; see orch_server) */
-	ORCH_EV_LATE           /* a failure taken back: the server answered after the verdict (orch_report_late) */
+	ORCH_EV_LATE,          /* a failure taken back: the server answered after the verdict (orch_report_late) */
+	ORCH_EV_RELOCK         /* a lock dropped a moment ago is back (n 1: the server answered after all, 0: the line stood) */
 };
 
 typedef struct {
@@ -162,11 +163,42 @@ enum { ORCH_PROOF_NONE = 0, ORCH_PROOF_BIG = 1, ORCH_PROOF_CUT = 2,
 	/* FAKE - a fake of the strategy reached the server and it answered the fake (iana.org 2026-12-21, the engine's
 	 * fake_reached): final like BROKEN, and other strategies with fakes will most likely do the same here, so a new try
 	 * takes one without fakes (ORCH_WHY_PLAIN) */
-	ORCH_PROOF_FAKE = 6 };
+	ORCH_PROOF_FAKE = 6,
+	/* SILENT - a normal failure, and nothing at all came back: when the line turns out to stand still, this one is
+	 * forgiven (orch_pool_line_down) */
+	ORCH_PROOF_SILENT = 7 };
 void orch_report_proof(orch_pool *p, const char *host, int idx, bool success, int proof, double now);
 /* the server answered after a "no answer" verdict: that failure is taken back (its count, the miss in a row, the lock's
- * failure). An unlock already made stays: the next successes lock again. false: nothing to take back */
+ * failure), and a lock dropped by it in the last ORCH_UNDO_S comes back (users' logs 2026-12-22: 61 of 497 unlocks by failures
+ * in a row were followed by the answer). false: nothing to take back */
 bool orch_report_late(orch_pool *p, const char *host, int idx, double now);
+#define ORCH_UNDO_S 30.0
+
+/* The line itself stands still: a full upload queue, Wi-Fi, the provider for ten seconds. Every site is silent then, and
+ * each silence was charged to a strategy (users' logs 2026-12-22: 38 of 255 "nothing works" reports; yandex.ru lost "no
+ * bypass" after 379 successes, all sites answered 7-8 s later). A filter cannot look like this: it does not slow sites down
+ * and does not touch the ones that open without a bypass. So the evidence is an answer that came long after the request, or
+ * silence of a site that opens without a bypass every time; three server networks of that within ORCH_LINE_WINDOW_S, more
+ * than networks that answered normally since. One object for all pools */
+typedef struct {
+	struct { uint32_t key; bool bad; double t_req, t; } e[32];
+	double since, until;   /* down since (0: not), and until when without new evidence */
+	double quiet_until;    /* no new state before this (after ORCH_LINE_MAX_S in a row) */
+	int held;              /* failures not counted meanwhile */
+} orch_line;
+#define ORCH_LINE_WINDOW_S 12.0
+#define ORCH_LINE_SITES 3
+#define ORCH_LINE_MAX_S 120.0
+#define ORCH_LINE_PROVEN 5.0   /* successes without a bypass that make a silence evidence */
+#define ORCH_LINE_LATE_MS 3000 /* an answer this long after the request is evidence */
+/* bad: evidence, else a normal quick answer. key: the server's network. t_req: when the request went out.
+ * Returns how many networks say so when the line has just gone down, else 0 */
+int orch_line_note(orch_line *l, const char *key, bool bad, double t_req, double now);
+bool orch_line_down(const orch_line *l, double now);
+/* true once when the line works again: how long it stood (s) and the failures not counted */
+bool orch_line_over(orch_line *l, double now, double *seconds, int *held);
+/* the line went down: forgive the silences of the last ORCH_LINE_WINDOW_S and give back the locks they dropped. Returns how many */
+int orch_pool_line_down(orch_pool *p, double now);
 /* a connection judged on a small answer carried a big one later: the strategy passes the cut here */
 void orch_note_big(orch_pool *p, const char *host, int idx);
 /* how fast a successful connection of strategy idx was here: first answer time (ms, 0 unknown) and download speed
