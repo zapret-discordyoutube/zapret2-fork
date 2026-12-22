@@ -187,7 +187,7 @@ typedef struct oconn_s {
 	int rotations;               /* strategies this UDP flow went through (udp_fail_rotate) */
 	int out_since_in;            /* UDP packets the program sent since the server last answered (udp_cut) */
 	bool udp;
-	char srv[64];                /* the server's own subnet ("173.194.165.0/24", TCP of a named site): see orch_server */
+	char srv[64];                /* the server's own subnet ("173.194.165.0/24"; a video server: its address): see orch_server */
 	char net[48];                /* server network of a named site ("92.123.0.0/16"), "" for sites known by address */
 	char sni[ORCH_HOST_MAX];     /* the full name the browser asked for (the key is cut to nld parts) */
 	/* the program that opened the connection (chrome.exe, a game): the log says which program asked for which
@@ -1383,7 +1383,9 @@ static void conn_finish(oconn *c, bool success, const char *why)
 		double kbs = c->in_new >= SPEED_BYTES && span >= 300 ? (double)c->in_new * 1000.0 / 1024.0 / (double)span : 0;
 		orch_report_speed(c->op->pool, c->host, c->strat, ttfb, kbs, now_wall());
 	}
-	if (c->net[0]) orch_note_net(c->op->pool, c->net, c->strat, success, now_wall());
+	/* a failure kept for its server says nothing about the network either: one closed server of 74.125.0.0/16 sent all the video
+	 * servers of that /16 away from the lock (win10 2026-12-22, a server that worked got a strange strategy and failed) */
+	if (c->net[0] && !(!success && orch_server_held(c->op->pool))) orch_note_net(c->op->pool, c->net, c->strat, success, now_wall());
 	if (!success && !c->in_data && !down) addr_blocked_check(c, silent);
 	else if (c->in_data) addr_silence(c, false); /* the address answered: it is open */
 	/* a small answer passes under the volume cut whatever the strategy, and the browser goes on using the
@@ -2387,7 +2389,7 @@ static void orch_packet(oprofile *op, const t_lua_desync_context *ctx)
 			if (!strchr(c->host, '/'))
 			{
 				net_of(c->net, sizeof(c->net), c->ip);
-				if (dis->tcp) srv_of(c->srv, sizeof(c->srv), c->ip, c->host);
+				if (dis->tcp || is_video_site(c->host)) srv_of(c->srv, sizeof(c->srv), c->ip, c->host);
 			}
 #if HAS_APPLIST == 1
 			if (ct->process_name) snprintf(c->app, sizeof(c->app), "%s", ct->process_name);

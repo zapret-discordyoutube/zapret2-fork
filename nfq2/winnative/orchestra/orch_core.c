@@ -693,6 +693,10 @@ static host_t *srv_neighbour(orch_pool *p, const char *host)
 /* another server of the site worked lately: what fails here is this server's own */
 static bool works_elsewhere(const orch_pool *p, const host_t *h, double now)
 {
+	/* a site of many servers told apart by address, with a proven lock: its successes were on other servers, however long
+	 * ago (user log 2026-12-22: the video went over QUIC, the TLS lock with 246 successes of the days before fell to two
+	 * closed servers) */
+	if (p->srv[0] && !strchr(p->srv, '/') && h->lock >= 0 && h->ok[h->lock] >= ORCH_ALERT_PROVEN && !answered_before(p, h)) return true;
 	return h->ok_srv[0] && strcmp(h->ok_srv, p->srv) && now - h->ok_t < ORCH_SERVER_FRESH_S;
 }
 
@@ -896,7 +900,9 @@ static int choose_impl(orch_pool *p, const char *name, const char *net, const si
 		 * network chooses for itself and the lock stays for the others (twitch.tv 2026-12-19: fine on Fastly,
 		 * stalled on CloudFront 3.171/16; four stalls there unlocked the site everywhere and broke the video) */
 		int l = h->lock;
-		host_t *ln = !h->pinned && !strchr(name, '/') ? net_get(p, net, false) : NULL;
+		/* (not for a site whose servers are told apart by address: each has a memory of its own, orch_server) */
+		bool by_address = p->srv[0] && !strchr(p->srv, '/');
+		host_t *ln = !h->pinned && !strchr(name, '/') && !by_address ? net_get(p, net, false) : NULL;
 		if (ln) host_decay(p, ln, now);
 		if (!(ln && ln->fail[l] >= 0.9f && ln->ok[l] < 0.5f && h->ok[l] >= 2.5f))
 		{

@@ -1315,6 +1315,27 @@ static void test_closed_servers_do_not_take_a_proven_lock(void)
 	CHECK(had == 8 && held == ORCH_LONE_FAILS);
 	orch_pool_destroy(p);
 
+	/* the successes are of the days before (a saved lock), none in this run: closed servers do not take it either */
+	p = pool_new(12, 0);
+	orch_server(p, "");
+	for (int i = 0; i < 40; i++) orch_report(p, gv, 5, true, 1 + i * 0.01);
+	CHECK(orch_host_lock(p, gv) == 5);
+	const char *seq[] = { "173.194.182.103", "173.194.182.103", "74.125.154.180", "74.125.154.180", "74.125.154.180", "74.125.154.195" };
+	for (int i = 0; i < 6; i++) { orch_server(p, seq[i]); orch_report(p, gv, 5, false, 50000 + i); }
+	CHECK(orch_host_lock(p, gv) == 5);
+	orch_server(p, "74.125.154.180");
+	CHECK(orch_choose(p, gv, 50010) != 5);   /* the closed one looks for its own */
+	orch_server(p, "74.125.15.34");
+	CHECK(orch_choose(p, gv, 50011) == 5);
+	/* the network of a closed server does not send the others away from the lock */
+	orch_note_net(p, "74.125.0.0/16", 5, false, 50012);
+	CHECK(orch_choose_net(p, gv, "74.125.0.0/16", 50013) == 5);
+	/* a site told by its /24 (one server for all): as before, three failures */
+	for (int i = 0; i < 8; i++) { orch_server(p, "5.5.5.0/24"); orch_report(p, "one.org", 4, true, 1 + i); }
+	for (int i = 0; i < 3; i++) orch_report(p, "one.org", 4, false, 9 + i);
+	CHECK(orch_host_lock(p, "one.org") == -1);
+	orch_pool_destroy(p);
+
 	/* a new address of a /24 starts with what works on its neighbour, a far one goes by the lock */
 	p = pool_new(12, 0);
 	orch_server(p, "1.1.1.1");
