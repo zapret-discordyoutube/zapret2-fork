@@ -748,6 +748,39 @@ static void test_address_neighbours(void)
 	orch_pool_destroy(p);
 }
 
+static void test_call_stays_on_what_works(void)
+{
+	/* ZAP-0488 2026-12-22 20:08..20:26, Discord showed 5000 ms: the voice network 104.29.137.0/24 was new, next door
+	 * 104.29.134.0/24 strategy 3 had carried calls for hours. The first socket got 3 and worked, the parallel one was sent to
+	 * another strategy "to spread", that one died in the middle of the call, and the next choice went to a third one: a
+	 * neighbour's bonus outweighed the success on this very server */
+	orch_pool *p = pool_new(10, 0);
+	for (int i = 0; i < 12; i++) orch_report(p, "104.29.134.0/24", 3, true, 1 + i);
+	for (int i = 0; i < 6; i++) orch_report(p, "104.29.134.0/24", 5, i % 2, 20 + i);  /* half of its calls died there */
+	for (int i = 0; i < 2; i++) orch_report(p, "104.29.132.0/24", 6, true, 30 + i);
+	for (int i = 0; i < 30; i++) orch_report(p, "66.22.1.0/24", 5, true, 40 + i * 0.1);  /* and is fine elsewhere */
+	for (int i = 0; i < 30; i++) orch_report(p, "66.23.1.0/24", 6, true, 50 + i * 0.1);
+	/* a call opens several sockets at once: all of them go by what is proven next door */
+	CHECK(orch_choose(p, "104.29.137.0/24", 100) == 3);
+	CHECK(last_choose_n == ORCH_WHY_NEIGHBOUR);
+	CHECK(orch_choose(p, "104.29.137.0/24", 100.1) == 3);
+	CHECK(orch_choose(p, "104.29.137.0/24", 100.2) == 3);
+	/* one success here is worth more than any neighbour */
+	orch_report(p, "104.29.137.0/24", 3, true, 105);
+	orch_report(p, "104.29.137.0/24", 5, true, 106);
+	orch_report(p, "104.29.137.0/24", 5, false, 300);
+	orch_report(p, "104.29.137.0/24", 5, false, 301);
+	CHECK(orch_choose(p, "104.29.137.0/24", 302) == 3);
+	/* it failed on this server: then the others get their turn */
+	orch_report(p, "104.29.139.0/24", 3, false, 400);
+	CHECK(orch_choose(p, "104.29.139.0/24", 401) != 3);
+	/* a named site the same way: what opened it once is kept, not swapped for what works on the network's other sites */
+	for (int i = 0; i < 4; i++) orch_note_net(p, "151.101.0.0/16", 7, true, 500 + i);
+	orch_report(p, "once.example", 2, true, 510);
+	CHECK(orch_choose_net(p, "once.example", "151.101.0.0/16", 511) == 2);
+	orch_pool_destroy(p);
+}
+
 static void test_server_network(void)
 {
 	/* dw.com and krymr.com on Akamai 2026-12-18: what worked for one site of a server network goes first for the next */
@@ -1340,6 +1373,14 @@ static void test_the_second_name_of_a_video_server(void)
 /* user log ZAP-1995 2026-12-22: two early probes of Windows (0.0-0.1 s) were taken for a blocked site */
 static void test_an_early_probe_is_no_drop(void)
 {
+	/* ZAP-0488 2026-12-22: 58 successes, three "stalls" on a live stream, the lock and the connections gone */
+	CHECK(orch_ask_patience(58, 3, 0) == ORCH_ASK_HELD_MS);
+	CHECK(orch_ask_patience(58, 3, 1) == ORCH_ASK_HELD_MS);  /* one resend: Windows probes the end of a request */
+	CHECK(orch_ask_patience(58, 3, 2) == ORCH_ASK_QUIET_MS); /* the request does not get through */
+	CHECK(orch_ask_patience(0, 0, 0) == ORCH_ASK_HELD_MS);   /* nothing proven yet, but the server has the request */
+	CHECK(orch_ask_patience(9, 8, 0) == ORCH_ASK_HELD_MS);
+	CHECK(orch_ask_patience(0, 0, 1) == ORCH_ASK_QUIET_MS);  /* resent and nothing proven: the search goes on */
+	CHECK(orch_ask_patience(9, 8, 1) == ORCH_ASK_QUIET_MS);
 	CHECK(!orch_resent_is_drop(2, 2, 40)); /* two probes 40 ms after the request prove nothing */
 	CHECK(!orch_resent_is_drop(5, 2, 100));
 	CHECK(!orch_resent_is_drop(1, 2, 900));
@@ -1628,6 +1669,72 @@ static void test_small_answers_leave_the_question_open(void)
 	orch_pool_destroy(p);
 }
 
+/* ZAP-2353 2026-12-22: on every new voice network of Discord the calls died on the strategy that is the best for other people,
+ * though another one had carried them on all the networks next door */
+static void test_new_voice_network_begins_with_the_proven_one(void)
+{
+	for (int once = 0; once < 2; once++)
+	{
+		orch_pool *p = pool_new(12, 0);
+		signed char hint[12] = {0};
+		static const int nets[] = { 154, 151, 144, 155, 157 };
+		char host[40];
+		hint[1] = 5; hint[2] = 4;
+		for (int i = 0; i < 40; i++) orch_report(p, "66.22.1.0/24", 1, true, 1 + i * 0.1);
+		if (once) orch_report(p, "104.29.130.0/24", 1, true, 6); /* it did carry one call here */
+		for (int i = 0; i < 5; i++)
+		{
+			snprintf(host, sizeof(host), "104.29.%d.0/24", nets[i]);
+			orch_report(p, host, 1, false, 10 + i * 60);
+			orch_report(p, host, 2, false, 20 + i * 60);
+			for (int k = 0; k < 3; k++) orch_report(p, host, 7, true, 30 + i * 60 + k);
+		}
+		CHECK(orch_choose_hinted(p, "104.29.149.0/24", NULL, hint, 400) == 7);
+		CHECK(orch_choose_hinted(p, "104.29.149.0/24", NULL, hint, 400.1) == 7); /* the second socket of the call */
+		orch_pool_destroy(p);
+	}
+}
+
+/* Discord's voice websocket: "I am here" every 13.75 s, answered at once (reports 2026-12-20..22) */
+static void test_the_service_channel_of_a_call(void)
+{
+	orch_chat s = { .t_start = 1000, .t_in = 1100, .in_next = 5000, .out_end = 900 };
+	int ok = 0;
+	/* a healthy call: a word without an answer ("I speak") right after an answer, the next "I am here" is answered */
+	for (int i = 0; i < 20; i++)
+	{
+		uint64_t t = 1200 + (uint64_t)i * 13750;
+		orch_chat_out(&s, s.out_end, 60, t);
+		ok += orch_chat_in(&s, s.in_next, 40, t + 60) == ORCH_CHAT_OK;
+		orch_chat_out(&s, s.out_end, 50, t + 100);
+		CHECK(orch_chat_tick(&s, false, t + 13700) == ORCH_CHAT_GO);
+	}
+	CHECK(ok == 1);
+	/* the person leaves: once proves nothing */
+	CHECK(orch_chat_close(&s, true, false, 1200 + 19 * 13750 + 12000) == ORCH_CHAT_SUSPECT);
+	CHECK(orch_chat_close(&s, true, false, 1200 + 19 * 13750 + 3000) == ORCH_CHAT_END);
+	/* the channel froze after 10 s: the words are resent, a repeat of the server is no answer */
+	orch_chat f = { .t_start = 1000, .t_in = 9000, .in_next = 5000, .out_end = 900 };
+	orch_chat_out(&f, 900, 60, 14000);
+	for (int i = 0; i < 3; i++) orch_chat_out(&f, 900, 60, 14300 + (uint64_t)i * 600);
+	CHECK(orch_chat_in(&f, 4900, 100, 15000) == ORCH_CHAT_GO && f.t_ask == 14000);
+	CHECK(orch_chat_tick(&f, false, 17000) == ORCH_CHAT_GO);
+	CHECK(orch_chat_tick(&f, false, 18000) == ORCH_CHAT_CUT);
+	CHECK(orch_chat_close(&f, true, false, 23000) == ORCH_CHAT_CUT);
+	/* the whole line was dead: the wait starts anew */
+	CHECK(orch_chat_tick(&f, true, 60000) == ORCH_CHAT_GO && orch_chat_tick(&f, false, 61000) == ORCH_CHAT_GO);
+	/* taken, never answered, more said since */
+	orch_chat m = { .t_start = 1000, .t_in = 9000, .in_next = 5000, .out_end = 900 };
+	orch_chat_out(&m, 900, 60, 10000);
+	CHECK(orch_chat_tick(&m, false, 40000) == ORCH_CHAT_GO);
+	orch_chat_out(&m, 960, 60, 23750);
+	CHECK(orch_chat_tick(&m, false, 25000) == ORCH_CHAT_GO && orch_chat_tick(&m, false, 26000) == ORCH_CHAT_CUT);
+	/* the server closed, the filter reset it, an old channel was reset */
+	CHECK(orch_chat_close(&m, false, false, 20000) == ORCH_CHAT_END);
+	CHECK(orch_chat_close(&m, false, true, 20000) == ORCH_CHAT_CUT);
+	CHECK(orch_chat_close(&m, false, true, 500000) == ORCH_CHAT_END);
+}
+
 int main(void)
 {
 	test_a_part_of_a_site_in_another_cloud();
@@ -1649,6 +1756,7 @@ int main(void)
 	test_quic_stuck_is_short();
 	test_ipv6_apart();
 	test_address_neighbours();
+	test_call_stays_on_what_works();
 	test_server_network();
 	test_shared_hints();
 	test_lock_fails_on_one_network();
@@ -1686,6 +1794,8 @@ int main(void)
 	test_line();
 	test_line_gives_the_locks_back();
 	test_smarter_every_run();
+	test_the_service_channel_of_a_call();
+	test_new_voice_network_begins_with_the_proven_one();
 	printf("orch_core: %d checks, %d failed\n", checks, failed);
 	return failed ? 1 : 0;
 }

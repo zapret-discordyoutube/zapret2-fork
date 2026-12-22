@@ -65,6 +65,34 @@ void wn_batch_handed(void)
 	hand_time = qpc();
 }
 
+static uint64_t ft64(FILETIME t)
+{
+	return ((uint64_t)t.dwHighDateTime << 32) | t.dwLowDateTime;
+}
+
+// what the time went to: *own = processor time of this thread (ms), *cpu = how busy the computer was (percent), both since
+// the last sample. without "want" the sample is only renewed, once a second. a long "busy" with a small *own means that
+// Windows took the processor away (or a disk was waited for), not that the engine had much to do
+bool wn_load_since(bool want, long *own, int *cpu)
+{
+	static LONGLONG at = 0;
+	static uint64_t was_own, was_idle, was_all;
+	LONGLONG now = qpc();
+	if (!want && at && ticks_ms(now - at) < 1000) return false;
+	FILETIME c, e, k, u, idle, sk, su;
+	if (!GetThreadTimes(GetCurrentThread(), &c, &e, &k, &u) || !GetSystemTimes(&idle, &sk, &su)) return false;
+	uint64_t t_own = ft64(k) + ft64(u), t_idle = ft64(idle), t_all = ft64(sk) + ft64(su); // kernel time includes idle
+	bool ok = at && t_all > was_all;
+	if (ok)
+	{
+		*own = (long)((t_own - was_own) / 10000);
+		*cpu = 100 - (int)((t_idle - was_idle) * 100 / (t_all - was_all));
+		if (*cpu < 0) *cpu = 0;
+	}
+	at = now; was_own = t_own; was_idle = t_idle; was_all = t_all;
+	return ok;
+}
+
 static void lag_check(void)
 {
 	// a receive without new packets (a timeout, a control request) leaves the old bulk in the buffer

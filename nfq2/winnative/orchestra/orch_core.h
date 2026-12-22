@@ -142,6 +142,41 @@ bool orch_alert_counts(orch_pool *p, const char *host, int idx, double now);
  * near server; only a resend by the timer (300 ms and later) means that the packets are gone. Two probes gave "no answer" to
  * twenty live Russian sites 0.0-0.1 s after their hello (user log ZAP-1995 2026-12-22), the answer came at 0.1 s */
 bool orch_resent_is_drop(int resent, int limit, uint64_t ms_since_request);
+/* how long a request to a video server may wait for its answer before that is a failure, ms. YouTube holds a request on
+ * purpose (a live stream until the next piece exists; 9 s was common), and Windows sends a request again when it did not
+ * reach the server. So a request that was never resent gets HELD with any strategy: the server has it. One resend is still
+ * HELD for a strategy that has proven itself here; all others QUIET. A packet log of a user (ZAP-0488 2026-12-22, right after
+ * the learning was cleared): 13 of 13 such "stalled" connections had the whole request acknowledged and the answer came after
+ * the engine had closed them; seven working strategies were thrown away so, the first one 8 s after YouTube was opened, and
+ * the search went on for 80 s more. Automatic reports 2026-12-18..22: of the "stalled" verdicts of proven strategies on googlevideo.com half and more
+ * were taken back (22.0.1.73: 1486 of 1590), and since 2026-12-21 the engine had reset those live connections after 4 s */
+#define ORCH_ASK_QUIET_MS 4000
+#define ORCH_ASK_HELD_MS 20000
+int orch_ask_patience(double ok, double fail, int resent);
+/* the service channel of a Discord call (a websocket to *.discord.media): Discord says "I am here" every 13.75 s and is always
+ * answered at once. It was judged by the first answer, 0.1 s after the start, and never looked at again. Automatic reports
+ * 2026-12-20..22: calls with up to 50 new channels in 10 minutes, each one a "success" of "pass", nobody heard in the call
+ * (ZAP-2353-8191-EACA: a new one every 24 s). So it works only when the server still answers ORCH_CHAT_OK_MS after the start */
+typedef struct {
+	uint64_t t_start, t_in, t_ask; /* the first data, the last answer, the oldest words still unanswered (0 none) */
+	int said, resent;              /* new words and resends since the last answer */
+	uint32_t out_end, in_next;     /* the end of the client's data, the byte the client waits for */
+	bool ok;                       /* ORCH_CHAT_OK was returned */
+} orch_chat;
+enum { ORCH_CHAT_GO = 0, ORCH_CHAT_OK, ORCH_CHAT_CUT, ORCH_CHAT_END,
+	ORCH_CHAT_SUSPECT };           /* the client left with its words unanswered for long: a cut when it happens again at once */
+#define ORCH_CHAT_OK_MS 30000
+#define ORCH_CHAT_LOST_MS 4000   /* unanswered this long and resent ORCH_CHAT_RESENT times: nothing gets through */
+#define ORCH_CHAT_RESENT 3
+#define ORCH_CHAT_MUTE_MS 16000  /* unanswered longer than one "I am here" with more said since */
+#define ORCH_CHAT_LEFT_MS 8000
+#define ORCH_CHAT_RST_MS 120000  /* a reset of the server this early is the filter's */
+int orch_chat_in(orch_chat *s, uint32_t seq, uint32_t len, uint64_t ms);
+void orch_chat_out(orch_chat *s, uint32_t seq, uint32_t len, uint64_t ms);
+/* deaf: nothing came from anywhere, or the engine itself stood. The wait starts anew: after a sleep or a dead line the words
+ * are old, and it is not the strategy's fault */
+int orch_chat_tick(orch_chat *s, bool deaf, uint64_t ms);
+int orch_chat_close(const orch_chat *s, bool client, bool rst, uint64_t ms);
 #define ORCH_RESENT_MIN_MS 200
 #define ORCH_ALERT_PROVEN 5.0
 #define ORCH_ALERT_PAUSE_S 60.0

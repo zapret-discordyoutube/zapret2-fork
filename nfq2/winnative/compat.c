@@ -1473,5 +1473,10 @@ int main(void)
 	WSADATA wsa;
 	WSAStartup(MAKEWORD(2, 2), &wsa);
 
+	// every packet of the computer passes one thread of this process: while it waits for the processor, all sites stand.
+	// with the normal priority they stood up to 11 s on a computer loaded to 100 % (2026-12-22). the engine needs little
+	// processor time (about 1 % of 8 cores), so the other programs do not feel it. WINWS2_NORMAL_PRIORITY=1 turns it off
+	if (!getenv("WINWS2_NORMAL_PRIORITY")) SetPriorityClass(GetCurrentProcess(), HIGH_PRIORITY_CLASS);
+
 	return wn_main(argc, argv);
 }

@@ -169,6 +169,8 @@ typedef struct oconn_s {
 	bool spoke_last;             /* the server sent the last data: the next client data is a new request */
 	uint64_t t_wait_ms;
 	uint64_t t_req_ms;           /* when the browser's first request went out (closed_early) */
+	int ask_resent;              /* resends of the client's last data: none means that it reached the server */
+	uint32_t held_ms;            /* the longest time a request waited for an answer that did come */
 	uint32_t burst;              /* client bytes since the server last spoke: a request only from REQ_MIN on */
 	bool burst_open;             /* that burst is not counted as a request yet */
 	/* the highest end of the server's data: a retransmission brings nothing new. It neither answers a
@@ -289,10 +291,24 @@ static uint64_t now_ms(void)
 	return (uint64_t)ts.tv_sec * 1000u + (uint64_t)ts.tv_nsec / 1000000u;
 }
 
+#define ENGINE_LATE_MS 200
+
+/* the engine stood (no processor), and packets wait in its queue: the time counted meanwhile is no silence of a site.
+ * owner's PC 2026-12-22, a stop of 1.7 s: "QUIC stuck" for the video servers, and QUIC was off there for two minutes.
+ * the verdicts that need time wait until the queue is read, and then as long again as the engine stood */
+static uint64_t judge_from_ms;
+static bool engine_behind(void)
+{
+	return wn_batch_age_ms() >= ENGINE_LATE_MS || now_ms() < judge_from_ms;
+}
+
 /* why the last outcome was decided : goes into the event, the program shows it in its log */
 static const char *report_why;
 static uint64_t report_in;
 static const struct oconn_s *report_conn;
+/* the SYN with a strategy's data that nobody answered (syn_scan): there is no connection to describe its failure by */
+static const char *report_syn_sni, *report_syn_ip, *report_syn_app;
+static uint16_t report_syn_port;
 static const char *report_app;   /* the program of the connection a «choose» event is about */
 /* programs whose connections are bypassed but neither learned nor logged: the GUI's own checks of hosts relays and
  * addresses (owner's log 2026-12-19: 103 of 172 failures were zapret.exe probing dead relays; each one taught the
@@ -334,6 +350,17 @@ static bool is_video_site(const char *host)
 	static const char site[] = "googlevideo.com";
 	const size_t n = sizeof(site) - 1;
 	return !strncmp(host, site, n) && (!host[n] || host[n] == '#');
+}
+
+/* the service channel of a Discord call; latency.discord.media is a plain page */
+static bool chat_site(const oconn *c)
+{
+	static const char zone[] = "discord.media";
+	const size_t z = sizeof(zone) - 1;
+	const char *name = c->sni[0] ? c->sni : c->host;
+	size_t l = strlen(name);
+	if (c->udp || !c->tls_client || c->quiet || l < z || strncasecmp(name, "latency.", 8) == 0) return false;
+	return !strcasecmp(name + l - z, zone) && (l == z || name[l - z - 1] == '.');
 }
 
 static bool has_spare_servers(const oconn *c)
@@ -435,6 +462,20 @@ static bool hello_closed_lately(const char *sni, uint64_t ms)
 	last[old].ms = ms;
 	return false;
 }
+/* the request the server owes an answer to has waited too long (orch_ask_patience for a video server) */
+static bool asked_in_vain(const oconn *c, uint64_t ms)
+{
+	double ok = 0, fail = 0;
+	int patience = QUIET_MS;
+	if (!c->t_wait_ms || ms - c->t_wait_ms < QUIET_MS) return false;
+	if (c->reqs && is_video_site(c->host))
+	{
+		orch_host_stat(c->op->pool, c->host, c->strat, now_wall(), &ok, &fail);
+		patience = orch_ask_patience(ok, fail, c->ask_resent);
+	}
+	return ms - c->t_wait_ms >= (uint64_t)patience;
+}
+
 static void hang_check(oconn *c, uint64_t ms)
 {
 	if (!c->hang) return;
@@ -629,6 +670,11 @@ static void on_event(void *ud, const orch_event *ev)
 		 * to say between its answers, ms (not counted into the speed) */
 		if (c->st.holes && len > 0 && (size_t)len < sizeof(line))
 			len += snprintf(line + len, sizeof(line) - len, ",\"holes\":%d", c->st.holes);
+		/* did the request that got no answer reach the server (0 resends: it did), and how long one waited for an answer that came */
+		if (ev->kind == ORCH_EV_FAIL && c->t_wait_ms && c->reqs && len > 0 && (size_t)len < sizeof(line))
+			len += snprintf(line + len, sizeof(line) - len, ",\"ask_resent\":%d", c->ask_resent);
+		if (c->held_ms >= 2000 && len > 0 && (size_t)len < sizeof(line))
+			len += snprintf(line + len, sizeof(line) - len, ",\"held\":%u", c->held_ms);
 		if (c->gap_ms >= 700 && len > 0 && (size_t)len < sizeof(line))
 			len += snprintf(line + len, sizeof(line) - len, ",\"gap\":%u", c->gap_ms);
 		if (c->idle_ms >= 500 && len > 0 && (size_t)len < sizeof(line))
@@ -641,6 +687,23 @@ static void on_event(void *ud, const orch_event *ev)
 			json_str(s, sizeof(s), c->sni);
 			len += snprintf(line + len, sizeof(line) - len, ",\"sni\":\"%s\"", s);
 		}
+	}
+	/* which server of the site it was decided on: a lock, a lost lock, a choice of its own (owner 2026-12-22: "write the
+	 * exact googlevideo, it has a sub-address") */
+	if ((ev->kind == ORCH_EV_LOCK || ev->kind == ORCH_EV_UNLOCK || ev->kind == ORCH_EV_SERVER || ev->kind == ORCH_EV_FASTER) &&
+	    report_conn && report_conn->sni[0] && strcmp(report_conn->sni, report_conn->host) && len > 0 && (size_t)len < sizeof(line))
+	{
+		char s[ORCH_HOST_MAX * 2];
+		json_str(s, sizeof(s), report_conn->sni);
+		len += snprintf(line + len, sizeof(line) - len, ",\"sni\":\"%s\"", s);
+	}
+	if (report_syn_ip && ev->kind == ORCH_EV_FAIL && len > 0 && (size_t)len < sizeof(line))
+	{
+		char s[ORCH_HOST_MAX * 2], a[100];
+		json_str(s, sizeof(s), report_syn_sni);
+		json_str(a, sizeof(a), report_syn_app);
+		len += snprintf(line + len, sizeof(line) - len, ",\"ip\":\"%s\",\"port\":%u%s%s%s%s%s%s", report_syn_ip, (unsigned)report_syn_port,
+			*s ? ",\"sni\":\"" : "", s, *s ? "\"" : "", *a ? ",\"app\":\"" : "", a, *a ? "\"" : "");
 	}
 	if (ev->kind == ORCH_EV_PART && report_conn && len > 0 && (size_t)len < sizeof(line))
 		len += snprintf(line + len, sizeof(line) - len, ",\"ip\":\"%s\",\"net\":\"%s\"", report_conn->ip, report_conn->net);
@@ -965,7 +1028,9 @@ static void hint_subnet(char *dst, size_t size, const char *ip)
 }
 
 /* ranks of this connection's strategies from the hints: the site's own list first (5..1), then its server subnet
- * (4..1), then the protocol on this provider (2, 1). False when no hint applies */
+ * (4..1); the list of the protocol on this provider (2, 1) only when neither is known: it is made of the sites that open,
+ * and on googlevideo.com its leaders, never good there, went before the site's own ones (ZAP-0488 2026-12-22: 33 strategies
+ * in two minutes). False when no hint applies */
 static bool hints_for(orch_pool *p, const char *host, const char *ip, signed char *out, int n)
 {
 	static const signed char rank_site[5] = { 5, 4, 3, 2, 1 }, rank_net[5] = { 4, 3, 2, 2, 1 }, rank_proto[5] = { 2, 1, 1, 1, 1 };
@@ -977,6 +1042,7 @@ static bool hints_for(orch_pool *p, const char *host, const char *ip, signed cha
 	hint_subnet(subnet, sizeof(subnet), ip);
 	hint_apply(p, hint_ids('T', pool, host), rank_site, out, n);
 	if (*subnet && strcmp(subnet, host)) hint_apply(p, hint_ids('S', pool, subnet), rank_net, out, n);
+	for (int i = 0; i < n; i++) if (out[i] > 0) return true;
 	hint_apply(p, hint_ids('P', pool, "-"), rank_proto, out, n);
 	for (int i = 0; i < n; i++) if (out[i] > 0) return true;
 	return false;
@@ -1415,7 +1481,7 @@ static uint32_t fake_reached(const oconn *c, const struct tcphdr *tcp)
 	return orch_ack_extra(ack, c->out_first, c->out_end, c->hello) ? ack - c->out_first : 0;
 }
 
-static void addr_blocked_check(oconn *c, bool silent);
+static void addr_blocked_check(oconn *c, bool silent, bool mute);
 static void line_note(const oconn *c, bool bad);
 static bool addr_silence(oconn *c, bool silent);
 
@@ -1561,7 +1627,7 @@ static void conn_finish(oconn *c, bool success, const char *why)
 	else if (!success && !strcmp(why, "fake_reached"))
 		proof = ORCH_PROOF_FAKE;
 	/* a call whose voice server fell silent is as final as a broken connection: Discord tries again only a minute later */
-	else if (!success && (!strcmp(why, "client_alert") || !strcmp(why, "client_alert_late") || !strcmp(why, "voice_cut")))
+	else if (!success && (!strcmp(why, "client_alert") || !strcmp(why, "client_alert_late") || !strcmp(why, "voice_cut") || !strcmp(why, "chat_cut")))
 		proof = ORCH_PROOF_BROKEN;
 	else if (!success && !strcmp(why, "dpi_redirect"))
 		proof = ORCH_PROOF_REDIRECT;
@@ -1599,7 +1665,7 @@ static void conn_finish(oconn *c, bool success, const char *why)
 	 * servers of that /16 away from the lock (win10 2026-12-22, a server that worked got a strange strategy and failed) */
 	if (c->net[0] && !(!success && orch_server_held(c->op->pool))) orch_note_net(c->op->pool, c->net, c->strat, success, now_wall());
 	if (c->net[0] && (proof == ORCH_PROOF_BIG || proof == ORCH_PROOF_CUT)) orch_note_net_big(c->op->pool, c->net, c->strat, proof == ORCH_PROOF_BIG);
-	if (!success && !c->in_data && !down) addr_blocked_check(c, silent);
+	if (!success && !c->in_data && !down) addr_blocked_check(c, silent, !strcmp(why, "silent"));
 	else if (c->in_data) addr_silence(c, false); /* the address answered: it is open */
 	/* a small answer passes under the volume cut whatever the strategy, and the browser goes on using the
 	 * connection (HTTP/2 keeps one connection for the whole page): keep watching it until it carries an
@@ -1694,16 +1760,22 @@ static bool addr_down(const oconn *c)
 	return i >= 0 && silent_rows[i].proven && silent_rows[i].n >= SILENT_PROVEN_WITH;
 }
 
-static void addr_blocked_check(oconn *c, bool silent)
+/* mute: the whole QUIET_S passed with not a byte and no resends counted as a drop, as a server with closed TLS behaves */
+static void addr_blocked_check(oconn *c, bool silent, bool mute)
 {
 	static struct { char key[ORCH_HOST_MAX + 48]; time_t t; } said[32];
 	static int said_next;
-	bool worked;
+	bool worked, first = false;
+	double ok = 0, fail = 0;
 	if (!c->sni[0] || !c->ip[0] || strchr(c->host, '/') || c->udp) return;
 	int n = orch_host_failed(c->op->pool, c->host, &worked);
 	/* silence only: a reset is the filter's answer by name, not a closed address */
 	if (silent && addr_silence(c, true)) n = n > SILENT_PROVEN_WITH ? n : SILENT_PROVEN_WITH;
 	else if (silent && worked && silent_count(c) >= ADDR_SILENT_ANY) n = silent_count(c);
+	/* a video server closed for TLS cost 10-30 s of tries before it was checked (ZAP-0488 2026-12-22: 5 servers in 7
+	 * minutes). The strategy opens the other servers and this one says nothing: check the address at once */
+	else if (mute && is_video_site(c->host) && orch_host_stat(c->op->pool, c->host, c->strat, now_wall(), &ok, &fail) &&
+	         ok >= 2.5 && ok > 2 * fail) { n = 1; first = true; }
 	else if (worked || n < ADDR_BLOCKED_STRATEGIES) return;
 	char key[ORCH_HOST_MAX + 48];
 	time_t now = time(NULL);
@@ -1715,8 +1787,8 @@ static void addr_blocked_check(oconn *c, bool silent)
 	char host[ORCH_HOST_MAX * 2], app[100], line[500];
 	json_str(host, sizeof(host), c->sni);
 	json_str(app, sizeof(app), c->app);
-	snprintf(line, sizeof(line), "{\"t\":%.0f,\"ev\":\"addr_blocked\",\"pool\":\"%s\",\"host\":\"%s\",\"strategy\":\"\",\"ok\":0,\"fail\":0,\"n\":%d,\"ip\":\"%s\",\"port\":%u,\"app\":\"%s\"}",
-		now_wall(), orch_pool_key(c->op->pool), host, n, c->ip, (unsigned)c->port, app);
+	snprintf(line, sizeof(line), "{\"t\":%.0f,\"ev\":\"addr_blocked\",\"pool\":\"%s\",\"host\":\"%s\",\"strategy\":\"\",\"ok\":0,\"fail\":0,\"n\":%d,\"ip\":\"%s\",\"port\":%u,\"app\":\"%s\"%s}",
+		now_wall(), orch_pool_key(c->op->pool), host, n, c->ip, (unsigned)c->port, app, first ? ",\"first\":1" : "");
 	DLOG("orchestra: %s\n", line);
 	orch_events_put(line);
 }
@@ -1914,8 +1986,10 @@ static void watch_packet(oconn *c, const struct dissect *dis, bool in)
 			c->out_end = end;
 			c->out_end_set = true;
 			c->t_last_out_ms = ms;
+			c->ask_resent = 0;
 			client_burst(c, (uint32_t)dis->len_payload, ms);
 		}
+		else c->ask_resent++;
 	}
 }
 
@@ -1929,7 +2003,7 @@ static void watch_packet(oconn *c, const struct dissect *dis, bool in)
 static void syn_key(char *dst, size_t size, const struct dissect *dis, bool in, char *ip, size_t ipsize, uint16_t *port);
 static struct syn_slot { char key[72]; char ip[48]; uint16_t port; char pool[32]; uint64_t t0, tl; int n; bool ok, sent;
 	/* the connection got a strategy that puts data into the SYN: no answer is its failure, not a closed address */
-	orch_pool *syn_pool; int syn_strat; char syn_host[ORCH_HOST_MAX]; char syn_srv[64]; char syn_app[48]; } syns[SYN_SLOTS];
+	orch_pool *syn_pool; int syn_strat; char syn_host[ORCH_HOST_MAX]; char syn_srv[64]; char syn_app[48]; char syn_sni[ORCH_HOST_MAX]; } syns[SYN_SLOTS];
 
 /* addresses that answered a SYN lately: only on an address known to be alive is a SYN with the strategy's data that got
  * no answer the strategy's fault (the hosts relays 31.25.239.132 and others were dead for real, 2026-12-19) */
@@ -1970,6 +2044,7 @@ static void syn_mark(const struct dissect *dis, const oconn *c)
 			snprintf(syns[i].syn_host, sizeof(syns[i].syn_host), "%s", c->host);
 			snprintf(syns[i].syn_srv, sizeof(syns[i].syn_srv), "%s", c->srv);
 			snprintf(syns[i].syn_app, sizeof(syns[i].syn_app), "%s", c->app);
+			snprintf(syns[i].syn_sni, sizeof(syns[i].syn_sni), "%s", strcmp(c->sni, c->host) ? c->sni : "");
 			return;
 		}
 }
@@ -2043,13 +2118,17 @@ static void syn_scan(void)
 			/* its own server: without this the failure went to the server of whatever connection was judged before (owner's log
 			 * 2026-12-22 15:56:00: elementagames.com "does not open on" a YouTube address) */
 			orch_server(s->syn_pool, s->syn_srv);
+			report_syn_sni = s->syn_sni; report_syn_ip = s->ip; report_syn_app = s->syn_app; report_syn_port = s->port;
 			orch_report_proof(s->syn_pool, s->syn_host, s->syn_strat, false, ORCH_PROOF_BROKEN, now_wall());
+			report_syn_sni = report_syn_ip = report_syn_app = NULL;
 			report_why = NULL;
-			char host[ORCH_HOST_MAX * 2], app[100], line[400];
+			char host[ORCH_HOST_MAX * 2], app[100], sni[ORCH_HOST_MAX * 2], line[900];
+			json_str(sni, sizeof(sni), s->syn_sni);
 			json_str(host, sizeof(host), s->syn_host);
 			json_str(app, sizeof(app), s->syn_app);
-			snprintf(line, sizeof(line), "{\"t\":%.0f,\"ev\":\"syn_broken\",\"pool\":\"%s\",\"host\":\"%s\",\"strategy\":\"%s\",\"ok\":0,\"fail\":0,\"n\":%d,\"ip\":\"%s\",\"port\":%u,\"app\":\"%s\"}",
-				now_wall(), s->pool, host, orch_strategy_id(s->syn_pool, s->syn_strat), s->n, s->ip, (unsigned)s->port, app);
+			snprintf(line, sizeof(line), "{\"t\":%.0f,\"ev\":\"syn_broken\",\"pool\":\"%s\",\"host\":\"%s\",\"strategy\":\"%s\",\"ok\":0,\"fail\":0,\"n\":%d,\"ip\":\"%s\",\"port\":%u,\"app\":\"%s\"%s%s%s}",
+				now_wall(), s->pool, host, orch_strategy_id(s->syn_pool, s->syn_strat), s->n, s->ip, (unsigned)s->port, app,
+				*sni ? ",\"sni\":\"" : "", sni, *sni ? "\"" : "");
 			DLOG("orchestra: %s\n", line);
 			orch_events_put(line);
 			continue;
@@ -2153,6 +2232,150 @@ static void voice_packet(oconn *c, const uint8_t *p, size_t len, bool in, uint64
 	}
 }
 
+/* ---- the service channel of a Discord call (orch_core.h orch_chat). Once the handshake is over the connection is copied here
+ * and judged by every packet of it (orch_chat_hook): the orchestra instance sees only the first ten the client sends ---- */
+typedef struct { bool used; orch_chat s; oconn c; } chat;
+#define CHATS 16
+static chat chats[CHATS];
+static int nchats;
+static struct { orch_pool *pool; int strat; uint64_t t; } chat_suspect;
+
+static void chat_free(chat *h)
+{
+	if (h->used) nchats--;
+	h->used = false;
+}
+
+static void chat_watch(oconn *c, const struct dissect *dis, uint64_t ms)
+{
+	uint16_t lport = ntohs(dis->tcp->th_sport);
+	int slot = 0;
+	for (int i = 0; i < CHATS; i++)
+	{
+		if (!chats[i].used || same_call(&chats[i].c, c->port, lport, c->ip)) { slot = i; break; }
+		if (chats[i].s.t_start < chats[slot].s.t_start) slot = i;
+	}
+	chat *h = &chats[slot];
+	if (!h->used) nchats++;
+	memset(h, 0, sizeof(*h));
+	h->used = true;
+	h->c = *c;
+	memset(&h->c.hh, 0, sizeof(h->c.hh));
+	memset(&h->c.st, 0, sizeof(h->c.st)); /* its buffer stays with the connection itself */
+	h->c.ct = NULL;
+	h->c.vport = lport;
+	h->s.t_start = c->t_out_ms ? c->t_out_ms : ms;
+	h->s.t_in = c->t_last_in_ms ? c->t_last_in_ms : ms;
+	h->s.in_next = c->in_hi;
+	h->s.out_end = c->out_end;
+	h->s.t_ask = ms;
+	h->s.said = 1;
+	conn_drop(c);
+}
+
+/* it ended before it could be judged: said in the log, or a channel that starts over and over would leave no trace */
+static void chat_end_say(const chat *h, const char *who, uint64_t ms)
+{
+	char host[ORCH_HOST_MAX * 2], app[100], line[600];
+	json_str(host, sizeof(host), h->c.sni[0] ? h->c.sni : h->c.host);
+	json_str(app, sizeof(app), h->c.app);
+	snprintf(line, sizeof(line), "{\"t\":%.0f,\"ev\":\"chat_end\",\"pool\":\"%s\",\"host\":\"%s\",\"strategy\":\"%s\",\"ok\":0,\"fail\":0,\"n\":0,\"by\":\"%s\",\"dur\":%llu,\"wait\":%lld,\"resent\":%d,\"in\":%llu,\"out\":%llu,\"ip\":\"%s\",\"port\":%u,\"app\":\"%s\"}",
+		now_wall(), orch_pool_key(h->c.op->pool), host, orch_strategy_id(h->c.op->pool, h->c.strat), who, (unsigned long long)(ms - h->s.t_start),
+		h->s.t_ask ? (long long)(ms - h->s.t_ask) : -1LL, h->s.resent, (unsigned long long)h->c.in_bytes, (unsigned long long)h->c.out_bytes,
+		h->c.ip, (unsigned)h->c.port, app);
+	DLOG("orchestra: %s\n", line);
+	orch_events_put(line);
+}
+
+/* silence while the engine itself stood, or while nothing at all came in, says nothing about the strategy */
+static bool chat_deaf(uint64_t ms)
+{
+	return engine_behind() || ms - t_alive_ms > 8000;
+}
+
+static void chat_verdict(chat *h, int v, const char *who, uint64_t ms)
+{
+	if (v == ORCH_CHAT_GO) return;
+	if ((v == ORCH_CHAT_CUT || v == ORCH_CHAT_SUSPECT) && chat_deaf(ms)) v = ORCH_CHAT_END;
+	if (v == ORCH_CHAT_SUSPECT)
+	{
+		bool again = chat_suspect.t && chat_suspect.pool == h->c.op->pool && chat_suspect.strat == h->c.strat && ms - chat_suspect.t < 60000;
+		chat_suspect.pool = h->c.op->pool;
+		chat_suspect.strat = h->c.strat;
+		chat_suspect.t = ms;
+		v = again ? ORCH_CHAT_CUT : ORCH_CHAT_END;
+	}
+	h->c.t_last_in_ms = h->s.t_in;
+	h->c.t_wait_ms = h->s.t_ask;
+	h->c.done = false;
+	if (v == ORCH_CHAT_OK) { conn_finish(&h->c, true, "chat_ok"); return; }
+	if (v == ORCH_CHAT_CUT)
+	{
+		conn_finish(&h->c, false, ms - h->s.t_start < ORCH_CHAT_RST_MS ? "chat_cut" : "chat_late");
+		/* Discord would wait for its next "I am here" to notice: with a reset it opens a new channel at once, with another strategy */
+		uint8_t rst[60];
+		size_t n = !who && h->c.rst_len ? wn_make_reset(h->c.rst, h->c.rst_len, h->s.in_next, h->s.out_end, rst, sizeof(rst)) : 0;
+		if (n) wn_send_in(rst, n, h->c.rst_if, h->c.rst_sub);
+	}
+	else if (!h->s.ok && ms - h->s.t_start < 60000) chat_end_say(h, who ? who : "", ms);
+	chat_free(h);
+}
+
+static void chat_tick(uint64_t ms)
+{
+	bool deaf = nchats && chat_deaf(ms);
+	for (int i = 0; i < CHATS && nchats; i++)
+	{
+		chat *h = &chats[i];
+		if (!h->used) continue;
+		if (ms - (h->s.t_ask > h->s.t_in ? h->s.t_ask : h->s.t_in) > 300000) chat_free(h); /* gone without a word */
+		else chat_verdict(h, orch_chat_tick(&h->s, deaf, ms), NULL, ms);
+	}
+}
+
+/* every packet of the engine, before Lua (redirect.c) */
+void orch_chat_hook(const uint8_t *pkt, size_t len, bool out)
+{
+	if (!nchats || len < 40) return;
+	size_t hl, total;
+	char ip[48];
+	if ((pkt[0] >> 4) == 4)
+	{
+		hl = (size_t)(pkt[0] & 15) * 4;
+		if (pkt[9] != 6) return;
+		total = (size_t)pkt[2] << 8 | pkt[3];
+	}
+	else
+	{
+		hl = 40;
+		if ((pkt[0] >> 4) != 6 || pkt[6] != 6) return;
+		total = 40 + ((size_t)pkt[4] << 8 | pkt[5]);
+	}
+	if (total > len || len < hl + 20) return;
+	const uint8_t *t = pkt + hl;
+	uint16_t rport = (uint16_t)(out ? t[2] << 8 | t[3] : t[0] << 8 | t[1]), lport = (uint16_t)(out ? t[0] << 8 | t[1] : t[2] << 8 | t[3]);
+	chat *h = NULL;
+	for (int i = 0; i < CHATS && !h; i++)
+	{
+		if (!chats[i].used || chats[i].c.port != rport || chats[i].c.vport != lport) continue;
+		if (hl == 40) inet_ntop(AF_INET6, pkt + (out ? 24 : 8), ip, sizeof(ip));
+		else inet_ntop(AF_INET, pkt + (out ? 16 : 12), ip, sizeof(ip));
+		if (!strcmp(chats[i].c.ip, ip)) h = &chats[i];
+	}
+	if (!h) return;
+	size_t thl = (size_t)(t[12] >> 4) * 4;
+	if (thl < 20 || hl + thl > total) return;
+	uint32_t seq = (uint32_t)t[4] << 24 | (uint32_t)t[5] << 16 | (uint32_t)t[6] << 8 | t[7], n = (uint32_t)(total - hl - thl);
+	uint64_t ms = now_ms();
+	if (n && !(t[13] & TH_RST))
+	{
+		if (out) { orch_chat_out(&h->s, seq, n, ms); h->c.out_bytes += n; }
+		else { t_alive_ms = ms; h->c.in_bytes += n; chat_verdict(h, orch_chat_in(&h->s, seq, n, ms), NULL, ms); }
+	}
+	if (h->used && (t[13] & (TH_FIN | TH_RST)))
+		chat_verdict(h, orch_chat_close(&h->s, out, t[13] & TH_RST, ms), out ? "client" : t[13] & TH_RST ? "reset" : "server", ms);
+}
+
 static void ping_sent(oconn *c, uint32_t id, uint64_t ms)
 {
 	c->vping++;
@@ -2244,10 +2467,12 @@ static void purge(time_t now)
 	if (now != last_scan)
 	{
 		last_scan = now;
-		syn_scan();
-		line_tick();
+		/* while the engine stood, the answers waited in its queue: that is no silence of the sites (engine_behind) */
+		bool behind = engine_behind();
+		if (!behind) { syn_scan(); line_tick(); }
+		chat_tick(now_ms());
 		/* decisions that need time : once a second over the open connections */
-		HASH_ITER(hh, conns, c, tmp)
+		if (!behind) HASH_ITER(hh, conns, c, tmp)
 		{
 			if (c->strat < 0 || !c->op) continue;
 			uint64_t ms = now_ms();
@@ -2259,7 +2484,7 @@ static void purge(time_t now)
 				/* the answer stopped inside a TLS record, or the browser asked and got nothing, with the
 				 * total in the cut zone: frozen by volume after the "success" */
 				if (c->in_bytes >= THROTTLE_HEAD * 3 / 4 && c->in_bytes < CUT_MAX && tls_incomplete(c)) conn_late_fail(c, "cut_late");
-				else if (in_cut_zone(c) && c->t_wait_ms && ms - c->t_wait_ms >= QUIET_MS)
+				else if (in_cut_zone(c) && asked_in_vain(c, ms))
 					conn_late_fail(c, "stalled_late");
 				else if (ms - c->t_last_in_ms >= 60000) c->watch = false; /* an idle keep-alive: nothing to judge */
 				continue;
@@ -2307,7 +2532,7 @@ static void purge(time_t now)
 				/* the answer ended on a record boundary, then the browser asked for more and got nothing for
 				 * QUIET_S: the stream froze (the TSPU volume block can stop right after a whole record;
 				 * store.steampowered.com 2026-12-17 showed "complete" at 7-17 KB while the page never loaded) */
-				else if (c->t_wait_ms && ms - c->t_wait_ms >= QUIET_MS) conn_finish(c, false, "stalled");
+				else if (asked_in_vain(c, ms)) conn_finish(c, false, "stalled");
 				/* the browser resent its hello after a whole answer: it did not take it (see fake_reached) */
 				else if (c->tls_client && c->retrans_in && !c->out_after_in && c->strat != orch_strategy_find(c->op->pool, "pass"))
 					conn_finish(c, false, "unheard");
@@ -2561,7 +2786,6 @@ static void alert_say(const oconn *c, int code)
 
 /* the engine is late: one line in ten seconds with the worst case since the last one. "busy" is the time spent on the bulk
  * here (the rest the packets waited in the driver or Windows gave no processor), "orch" the part of the choice itself */
-#define ENGINE_LATE_MS 200
 static uint64_t orch_us;
 static int orch_fresh;
 
@@ -2572,24 +2796,30 @@ static uint64_t now_us(void)
 	return (uint64_t)ts.tv_sec * 1000000u + (uint64_t)ts.tv_nsec / 1000u;
 }
 
+bool wn_load_since(bool want, long *own, int *cpu); /* batch.c */
+
 static void engine_lag(long age, long busy, unsigned packets)
 {
-	static struct { long age, busy, orch; unsigned packets; int fresh, times; } worst;
+	static struct { long age, busy, orch, own; unsigned packets; int fresh, times, cpu; } worst;
 	static uint64_t said;
 	long orch = (long)(orch_us / 1000);
 	int fresh = orch_fresh;
 	orch_us = 0;
 	orch_fresh = 0;
 	uint64_t now = now_ms();
+	long own = -1;
+	int cpu = -1;
+	wn_load_since(age >= ENGINE_LATE_MS, &own, &cpu);
+	if (age >= 500 && judge_from_ms < now + (age < 4000 ? (uint64_t)age : 4000)) judge_from_ms = now + (age < 4000 ? (uint64_t)age : 4000);
 	if (age >= ENGINE_LATE_MS)
 	{
 		worst.times++;
-		if (age > worst.age) { worst.age = age; worst.busy = busy; worst.orch = orch; worst.packets = packets; worst.fresh = fresh; }
+		if (age > worst.age) { worst.age = age; worst.busy = busy; worst.orch = orch; worst.packets = packets; worst.fresh = fresh; worst.own = own; worst.cpu = cpu; }
 	}
 	if (!worst.times || (said && now - said < 10000)) return;
 	char line[300];
-	snprintf(line, sizeof(line), "{\"t\":%.0f,\"ev\":\"lag\",\"pool\":\"\",\"host\":\"\",\"strategy\":\"\",\"ok\":0,\"fail\":0,\"n\":%d,\"ms\":%ld,\"busy\":%ld,\"orch\":%ld,\"packets\":%u,\"fresh\":%d}",
-		now_wall(), worst.times, worst.age, worst.busy, worst.orch, worst.packets, worst.fresh);
+	snprintf(line, sizeof(line), "{\"t\":%.0f,\"ev\":\"lag\",\"pool\":\"\",\"host\":\"\",\"strategy\":\"\",\"ok\":0,\"fail\":0,\"n\":%d,\"ms\":%ld,\"busy\":%ld,\"orch\":%ld,\"packets\":%u,\"fresh\":%d,\"own\":%ld,\"cpu\":%d}",
+		now_wall(), worst.times, worst.age, worst.busy, worst.orch, worst.packets, worst.fresh, worst.own, worst.cpu);
 	DLOG("orchestra: %s\n", line);
 	orch_events_put(line);
 	memset(&worst, 0, sizeof(worst));
@@ -2809,6 +3039,7 @@ static void orch_packet(oprofile *op, const t_lua_desync_context *ctx)
 				c->in_short = fresh && dis->len_payload < ORCH_STREAM_SHORT;
 				if (fresh)
 				{
+					if (c->reqs && c->t_wait_ms && ms - c->t_wait_ms > c->held_ms) c->held_ms = (uint32_t)(ms - c->t_wait_ms);
 					c->t_wait_ms = 0;
 					c->spoke_last = true;
 					if (c->reqs) c->in_after_req += fresh;
@@ -2844,7 +3075,7 @@ static void orch_packet(oprofile *op, const t_lua_desync_context *ctx)
 				}
 				/* an unknown protocol: the server answered the client's first data, the path is open (see start_only);
 				 * what the connection does later is its own business, not the strategy's */
-				else if (op->start_only && c->out_data)
+				else if (op->start_only && c->out_data && !chat_site(c))
 				{
 					conn_finish(c, true, "answered");
 					c->watch = false;
@@ -2916,6 +3147,7 @@ static void orch_packet(oprofile *op, const t_lua_desync_context *ctx)
 			if (c->out_end_set && (int32_t)(end - c->out_end) <= 0)
 			{
 				c->retrans++;
+				c->ask_resent++;
 				if (c->in_data && !c->out_after_in && seq == c->out_first) c->retrans_in++;
 			}
 			else if ((c->in_data && client_fatal_alert(dis->data_payload, dis->len_payload)) ||
@@ -2939,6 +3171,7 @@ static void orch_packet(oprofile *op, const t_lua_desync_context *ctx)
 				c->out_end = end;
 				c->out_end_set = true;
 				c->out_data++;
+				c->ask_resent = 0;
 				c->out_bytes += dis->len_payload;
 				if (!c->first_out) c->first_out = time(NULL);
 				if (!c->t_out_ms) c->t_out_ms = now_ms();
@@ -2952,6 +3185,7 @@ static void orch_packet(oprofile *op, const t_lua_desync_context *ctx)
 			/* the server speaks, and the browser still resends its hello: it does not take the answer */
 			else if (c->tls_client && c->retrans_in >= 3 && c->strat != orch_strategy_find(c->op->pool, "pass"))
 				conn_finish(c, false, "unheard");
+			else if (!c->done && c->out_after_in && chat_site(c)) chat_watch(c, dis, now_ms());
 		}
 	}
 	else
@@ -3025,6 +3259,9 @@ void __wrap_lua_shutdown(void)
 	orch_store_close(&counters, now_wall());
 	memset(vcalls, 0, sizeof(vcalls));
 	nvcalls = 0;
+	memset(chats, 0, sizeof(chats)); /* they point into the pools destroyed below */
+	nchats = 0;
+	memset(&chat_suspect, 0, sizeof(chat_suspect));
 	memset(&counters, 0, sizeof(counters));
 	memset(pool_loaded, 0, sizeof(pool_loaded));
 	HASH_ITER(hh, conns, c, tmp) { HASH_DEL(conns, c); conn_free(c); }

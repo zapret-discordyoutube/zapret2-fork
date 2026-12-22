@@ -416,13 +416,16 @@ static size_t addr_prefix_len(const char *name)
 }
 
 /* what the neighbours of a site known by address say about each strategy: nb[i] = 1 it works on one of
- * them, -1 it failed on one and works on none, 0 nothing known. False when the site has no neighbours */
+ * them, 2 it is proven there (NB_PROVEN successes and hardly a failure), -1 it failed on one and works on none, 0 nothing
+ * known or it works on one of them and breaks as often on others. False when the site has no neighbours */
+#define NB_PROVEN 3.0f
 static bool neighbours_scan(orch_pool *p, const host_t *h, signed char *nb)
 {
 	size_t l = addr_prefix_len(h->name);
 	if (!l) return false;
 	bool any = false;
 	memset(nb, 0, (size_t)p->n);
+	float *sum = calloc((size_t)p->n * 2, sizeof(float)); /* all the neighbours together: successes, failures */
 	for (host_t *s = p->hosts; s; s = s->hh.next)
 	{
 		if (s == h || addr_prefix_len(s->name) != l || strncmp(s->name, h->name, l)) continue;
@@ -431,10 +434,19 @@ static bool neighbours_scan(orch_pool *p, const host_t *h, signed char *nb)
 		for (int i = 0; i < n; i++)
 		{
 			if (s->banned[i]) continue;
+			if (sum) { sum[i * 2] += s->ok[i]; sum[i * 2 + 1] += s->fail[i]; }
 			if (s->lock == i || (s->ok[i] >= 0.5f && s->miss[i] < 2 && s->ok[i] > s->fail[i])) nb[i] = 1;
 			else if (!nb[i] && s->fail[i] >= 0.5f && s->ok[i] < 0.5f) nb[i] = -1;
 		}
 	}
+	/* (a call that broke half of the time next door is no recommendation: ZAP-0488 2026-12-22, fake_x6_stun_discord) */
+	for (int i = 0; sum && i < p->n; i++)
+	{
+		if (nb[i] <= 0) continue;
+		if (sum[i * 2] >= NB_PROVEN && sum[i * 2] >= 4 * sum[i * 2 + 1]) nb[i] = 2;
+		else if (sum[i * 2 + 1] >= 1.8f && sum[i * 2] < 2 * sum[i * 2 + 1]) nb[i] = 0;
+	}
+	free(sum);
 	return any;
 }
 
@@ -807,6 +819,11 @@ static bool works_elsewhere(const orch_pool *p, const host_t *h, double now)
 	return h->ok_srv[0] && strcmp(h->ok_srv, p->srv) && now - h->ok_t < ORCH_SERVER_FRESH_S;
 }
 
+/* what a hint of the report server adds to a strategy not tried here. Rank 5 (the first for this very site) outweighs the
+ * best of this computer, which is the best for other sites: on googlevideo.com at Rostelecom (automatic reports 2026-12-22)
+ * the five hinted strategies carried about half of the tries, the ones that open everything else one in twenty */
+static double hint_gain(int rank) { return 0.5 + 0.16 * rank; }
+
 /* the strategy for a server with a memory of its own: what worked on it, then the shared hints, then the best of the pool;
  * what failed on it goes last, however good it is for the rest of the site */
 static int server_choose(orch_pool *p, host_t *h, host_t *s, const signed char *hint, double now)
@@ -825,7 +842,7 @@ static int server_choose(orch_pool *p, host_t *h, host_t *s, const signed char *
 		double v = (h->ok[i] + w * pool_mean(p, i)) / (h->ok[i] + h->fail[i] + w);
 		if (s->ok[i] >= 0.5f && s->miss[i] < 2) v += 1.5 * s->ok[i] / (s->ok[i] + s->fail[i]);
 		else if (s->fail[i] >= 0.5f || s->miss[i]) v -= 1.5 + 0.1 * fmin(5.0, s->fail[i]);
-		else if (hint && hint[i] > 0) v += 0.4 + 0.12 * hint[i];
+		else if (hint && hint[i] > 0) v += hint_gain(hint[i]);
 		if (h->late[i] && s->ok[i] < 0.5f) v -= 0.9;
 		v -= cost_pen(p, h, i);
 		if (!known) for (int k = 0; k < s->nfly; k++) if (s->fly[k].idx == i) v -= 0.5;
@@ -1047,7 +1064,8 @@ static int choose_impl(orch_pool *p, const char *name, const char *net, const si
 	 * starts with what worked on another server of the same network, not with what works on unblocked
 	 * servers elsewhere, and skips what already failed next door */
 	signed char nbs[1024], *nb = p->n <= (int)sizeof(nbs) ? nbs : malloc((size_t)p->n);
-	bool has_nb = nb && neighbours_scan(p, h, nb);
+	bool has_nb = nb && neighbours_scan(p, h, nb), nb_proven = false;
+	for (int i = 0; has_nb && i < p->n; i++) nb_proven |= nb[i] > 1;
 	/* a named site learns from the other sites on servers of the same network: a CDN answers a trick the same
 	 * way whatever the site (dw.com and krymr.com on Akamai 2026-12-18: the same strategy failed on both and
 	 * the same one worked, each found it again from scratch) */
@@ -1091,9 +1109,12 @@ static int choose_impl(orch_pool *p, const char *name, const char *net, const si
 		}
 		/* not tried here yet and it works for this site over the other IP family: the filter is often the same */
 		bool fresh = (h->ok[i] < 0.5f && h->fail[i] < 0.5f && !h->miss[i]) || open;
+		/* it works on this very site: a bonus for "works next door", "on this network" or "for this kind of block" must not
+		 * send the next connection away from it (a Discord call went through three strategies that way, ZAP-0488 2026-12-22) */
+		if (h->ok[i] >= 0.5f && h->miss[i] < 2 && h->ok[i] > h->fail[i] && (!h->cut_seen || h->big[i])) v += 1.0;
 		if (fresh && !known && plain_first(p, h, i)) v += 1.2;
 		else if (fresh && sibling_works(sib, i)) v += 0.35;
-		else if (fresh && has_nb && nb[i] > 0) v += 0.35;
+		else if (fresh && has_nb && nb[i] > 0) v += nb[i] > 1 ? 0.9 : 0.35;
 		else if (fresh && has_nb && nb[i] < 0) v -= 0.8; /* failed next door and worked on no neighbour */
 		else if (fresh && nh && nh->ok[i] >= 0.9f && nh->ok[i] > nh->fail[i]) v += 0.5;
 		else if (fresh && nh && nh->fail[i] >= 1.8f && nh->ok[i] < 0.5f) v -= 0.6; /* (counts decay: 0.9, 1.8) */
@@ -1101,7 +1122,9 @@ static int choose_impl(orch_pool *p, const char *name, const char *net, const si
 		 * server's hints for the site, its server subnet or the protocol, owner 2026-12-21: «у людей будет сразу
 		 * использоваться лучшие стратегии для сайтов отдельных или подсетей»). Never over this computer's own experience */
 		/* rank 5 (the best for this very site or subnet) outweighs the pool's best: a wrong hint costs one try */
-		if (hint && !known && fresh && hint[i] > 0) v += 0.4 + 0.12 * hint[i];
+		/* ... nor over what is proven next door (ZAP-2353 2026-12-22: each new voice network of Discord began with the strategy
+		 * other people like, dead here on five networks in a row) */
+		if (hint && !known && fresh && hint[i] > 0 && !(nb_proven && nb[i] < 2)) v += hint_gain(hint[i]);
 		if ((h->fail[i] > 0.5f && h->ok[i] < 0.5f) || h->miss[i] >= 2) v -= 1.0;
 		else if (h->late[i] && h->ok[i] < 0.5f) v -= 0.9;
 		/* of the strategies that work here the faster goes first: twice slower loses SPEED_W, which reorders
@@ -1111,7 +1134,8 @@ static int choose_impl(orch_pool *p, const char *name, const char *net, const si
 		v -= cost_pen(p, h, i);
 		if (v > best_nofly || besti_nofly < 0) { best_nofly = v; besti_nofly = i; }
 		/* already being tried by a parallel connection : the next one tries the next candidate */
-		if (!known && h->nfly) { int f = 0; for (int k = 0; k < h->nfly; k++) f += h->fly[k].idx == i; v -= 0.5 * f; }
+		/* (not for what is proven next door: a call opens several sockets at once, and the one that got something else died) */
+		if (!known && h->nfly && !(fresh && has_nb && nb[i] > 1)) { int f = 0; for (int k = 0; k < h->nfly; k++) f += h->fly[k].idx == i; v -= 0.5 * f; }
 		if (v > best || besti < 0) { best = v; besti = i; }
 	}
 	if (besti >= 0) fly_add(h, besti, now);
@@ -1499,6 +1523,51 @@ bool orch_host_stat(orch_pool *p, const char *name, int idx, double now, double 
 	double f = h->t < 0 ? 1.0 : decay_factor(p, h->t, now);
 	*ok = h->ok[idx] * f; *fail = h->fail[idx] * f;
 	return true;
+}
+
+int orch_ask_patience(double ok, double fail, int resent)
+{
+	if (resent <= 0) return ORCH_ASK_HELD_MS;
+	return resent < 2 && ok >= 2.5 && ok > 2 * fail ? ORCH_ASK_HELD_MS : ORCH_ASK_QUIET_MS;
+}
+
+int orch_chat_in(orch_chat *s, uint32_t seq, uint32_t len, uint64_t ms)
+{
+	uint32_t end = seq + len;
+	if (s->t_in && (int32_t)(end - s->in_next) <= 0) return ORCH_CHAT_GO; /* a repeat of the server: it answers nothing */
+	s->in_next = end;
+	s->t_in = ms;
+	s->t_ask = 0;
+	s->said = s->resent = 0;
+	if (s->ok || ms - s->t_start < ORCH_CHAT_OK_MS) return ORCH_CHAT_GO;
+	s->ok = true;
+	return ORCH_CHAT_OK;
+}
+
+void orch_chat_out(orch_chat *s, uint32_t seq, uint32_t len, uint64_t ms)
+{
+	uint32_t end = seq + len;
+	if ((int32_t)(end - s->out_end) <= 0) { if (s->t_ask) s->resent++; return; }
+	s->out_end = end;
+	s->said++;
+	if (!s->t_ask) s->t_ask = ms;
+}
+
+int orch_chat_tick(orch_chat *s, bool deaf, uint64_t ms)
+{
+	if (deaf && s->t_ask) { s->t_ask = ms; s->said = 1; s->resent = 0; }
+	if (!s->t_ask) return ORCH_CHAT_GO;
+	uint64_t wait = ms - s->t_ask;
+	return (wait >= ORCH_CHAT_LOST_MS && s->resent >= ORCH_CHAT_RESENT) || (wait >= ORCH_CHAT_MUTE_MS && s->said >= 2)
+		? ORCH_CHAT_CUT : ORCH_CHAT_GO;
+}
+
+int orch_chat_close(const orch_chat *s, bool client, bool rst, uint64_t ms)
+{
+	if (!client) return rst && ms - s->t_start < ORCH_CHAT_RST_MS ? ORCH_CHAT_CUT : ORCH_CHAT_END;
+	/* a person leaves a call with a word unanswered too (Discord's "I speak" gets no reply), so once proves nothing */
+	if (s->t_ask && ms - s->t_ask >= ORCH_CHAT_LEFT_MS) return s->resent >= 2 ? ORCH_CHAT_CUT : ORCH_CHAT_SUSPECT;
+	return ORCH_CHAT_END;
 }
 
 bool orch_is_youtube_video(const char *host)
