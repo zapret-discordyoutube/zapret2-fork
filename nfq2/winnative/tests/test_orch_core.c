@@ -1274,8 +1274,67 @@ static void test_a_server_of_its_own(void)
 	orch_pool_destroy(p);
 }
 
+static void test_closed_servers_do_not_take_a_proven_lock(void)
+{
+	/* user log 2026-12-22: 64 successes, then one failure on each of three closed servers, and the lock was gone */
+	const char *gv = "googlevideo.com";
+	orch_pool *p = pool_new(12, 0);
+	orch_server(p, "213.59.237.161");
+	for (int i = 0; i < 8; i++) orch_report(p, gv, 5, true, 1 + i);
+	CHECK(orch_host_lock(p, gv) == 5);
+	const char *closed[] = { "85.234.4.108", "74.125.110.166", "74.125.104.198", "74.125.104.233" };
+	for (int i = 0; i < 4; i++)
+	{
+		orch_server(p, closed[i]);
+		orch_report(p, gv, 5, false, 20 + i);
+		CHECK(orch_server_held(p));
+	}
+	CHECK(orch_host_lock(p, gv) == 5);
+	/* a server that answered before fails: the lock is to blame, three failures are enough */
+	orch_server(p, "213.59.237.150");
+	orch_report(p, gv, 5, true, 30);
+	orch_server(p, "213.59.237.161");
+	for (int i = 0; i < 2; i++) { orch_report(p, gv, 5, false, 31 + i); CHECK(i || !orch_server_held(p)); }
+	orch_pool_destroy(p);
+
+	/* the filter changed: every new server is silent, the lock goes after a bounded number of them */
+	p = pool_new(12, 0);
+	orch_server(p, "1.1.1.1");
+	for (int i = 0; i < 8; i++) orch_report(p, gv, 5, true, 1 + i);
+	int n = 0;
+	for (; n < 30 && orch_host_lock(p, gv) == 5; n++)
+	{
+		char s[24];
+		snprintf(s, sizeof(s), "2.2.%d.1", n);
+		orch_server(p, s);
+		orch_report(p, gv, 5, false, 20 + n);
+	}
+	CHECK(n == ORCH_LONE_FAILS + 3);
+	int had, held;
+	orch_unlock_facts(p, &had, &held);
+	CHECK(had == 8 && held == ORCH_LONE_FAILS);
+	orch_pool_destroy(p);
+
+	/* a new address of a /24 starts with what works on its neighbour, a far one goes by the lock */
+	p = pool_new(12, 0);
+	orch_server(p, "1.1.1.1");
+	for (int i = 0; i < 8; i++) orch_report(p, gv, 5, true, 1 + i);
+	orch_server(p, "46.61.170.76");
+	for (int i = 0; i < 2; i++) orch_report(p, gv, 5, false, 20 + i);
+	orch_report(p, gv, 7, true, 23);
+	CHECK(orch_server_apart(p, gv) && orch_choose(p, gv, 24) == 7);
+	orch_server(p, "46.61.170.80");
+	CHECK(orch_choose(p, gv, 25) == 7);
+	orch_server(p, "46.61.17.80");
+	CHECK(orch_choose(p, gv, 26) == 5);
+	orch_server(p, "1.1.1.1");
+	CHECK(orch_choose(p, gv, 27) == 5);
+	orch_pool_destroy(p);
+}
+
 int main(void)
 {
+	test_closed_servers_do_not_take_a_proven_lock();
 	test_the_second_name_of_a_video_server();
 	test_an_early_probe_is_no_drop();
 	test_a_refusing_server_does_not_burn_a_proven_strategy();

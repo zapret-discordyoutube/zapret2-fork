@@ -108,6 +108,8 @@ int orch_choose_home(orch_pool *p, const char *host, const char *net, double now
 void orch_server(orch_pool *p, const char *server);
 /* the last failure reported counted only for its server */
 bool orch_server_held(const orch_pool *p);
+/* inside the unlock event: the successes the strategy had, and the failures on new servers that were not counted before it */
+void orch_unlock_facts(const orch_pool *p, int *ok, int *held);
 /* the server the last orch_server() named has a memory of its own */
 bool orch_server_apart(orch_pool *p, const char *host);
 /* a video server under its second name: rr5---sn-u15hn5-58.c.youtube.com (the first one is googlevideo.com) */
@@ -125,6 +127,7 @@ bool orch_resent_is_drop(int resent, int limit, uint64_t ms_since_request);
 #define ORCH_ALERT_PAUSE_S 60.0
 #define ORCH_SERVER_FAILS 2
 #define ORCH_SERVER_FRESH_S 1800.0
+#define ORCH_LONE_FAILS 5
 
 int orch_choose_hinted(orch_pool *p, const char *host, const char *net, const signed char *hint, double now);
 int orch_choose_home_hinted(orch_pool *p, const char *host, const char *net, const signed char *hint, double now);

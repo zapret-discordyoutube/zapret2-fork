@@ -321,11 +321,16 @@ size_t wn_make_refusal(const uint8_t *pkt, size_t len, uint8_t *out, size_t cap)
 static bool report_refused;
 static int report_alert; /* the code of the server's TLS alert (RFC 8446 6.2), 0 none */
 
-static bool has_spare_servers(const oconn *c)
+static bool is_video_site(const char *host)
 {
 	static const char site[] = "googlevideo.com";
 	const size_t n = sizeof(site) - 1;
-	return !c->udp && !c->quiet && !strncmp(c->host, site, n) && (!c->host[n] || c->host[n] == '#');
+	return !strncmp(host, site, n) && (!host[n] || host[n] == '#');
+}
+
+static bool has_spare_servers(const oconn *c)
+{
+	return !c->udp && !c->quiet && is_video_site(c->host);
 }
 
 /* an outgoing packet: the refusal of the server as it would look now */
@@ -477,6 +482,13 @@ static void on_event(void *ud, const orch_event *ev)
 		len += snprintf(line + len, sizeof(line) - len, ",\"alert\":%d", report_alert);
 	if (report_refused && ev->kind == ORCH_EV_FAIL && len > 0 && (size_t)len < sizeof(line))
 		len += snprintf(line + len, sizeof(line) - len, ",\"refused\":1");
+	/* a lost lock: what it had and which server took it (a user's log 2026-12-22 showed only "3 failures in a row") */
+	if (report_conn && report_conn->op && report_conn->op->pool && ev->kind == ORCH_EV_UNLOCK && ev->n && ev->n != -2 && len > 0 && (size_t)len < sizeof(line))
+	{
+		int had, held;
+		orch_unlock_facts(report_conn->op->pool, &had, &held);
+		len += snprintf(line + len, sizeof(line) - len, ",\"had\":%d,\"held\":%d,\"ip\":\"%s\"", had, held, report_conn->ip);
+	}
 	if (report_off > 0 && ev->kind == ORCH_EV_FAIL && len > 0 && (size_t)len < sizeof(line))
 		len += snprintf(line + len, sizeof(line) - len, ",\"off\":%.0f", report_off);
 	{
@@ -2067,11 +2079,13 @@ static void net_of(char *dst, size_t size, const char *ip)
 		snprintf(dst, size, "%u.%u.0.0/16", a, b);
 }
 
-/* one server of a site for orch_server: the /24 of IPv4, the /64 of IPv6 (a rack of a video service) */
-static void srv_of(char *dst, size_t size, const char *ip)
+/* one server of a site for orch_server: the /24 of IPv4, the /64 of IPv6. A video server by its whole address: the provider
+ * closes them one by one (74.125.104.201 answered, .198 and .233 beside it were silent, user log 2026-12-22) */
+static void srv_of(char *dst, size_t size, const char *ip, const char *host)
 {
 	unsigned a, b, c;
 	*dst = 0;
+	if (is_video_site(host)) { snprintf(dst, size, "%s", ip); return; }
 	if (strchr(ip, ':'))
 	{
 		struct in6_addr v6;
@@ -2373,7 +2387,7 @@ static void orch_packet(oprofile *op, const t_lua_desync_context *ctx)
 			if (!strchr(c->host, '/'))
 			{
 				net_of(c->net, sizeof(c->net), c->ip);
-				if (dis->tcp) srv_of(c->srv, sizeof(c->srv), c->ip);
+				if (dis->tcp) srv_of(c->srv, sizeof(c->srv), c->ip, c->host);
 			}
 #if HAS_APPLIST == 1
 			if (ct->process_name) snprintf(c->app, sizeof(c->app), "%s", ct->process_name);
@@ -2446,7 +2460,7 @@ static void orch_packet(oprofile *op, const t_lua_desync_context *ctx)
 			{
 				snprintf(c->sni, sizeof(c->sni), "%s", ct->hostname);
 				net_of(c->net, sizeof(c->net), c->ip);
-				srv_of(c->srv, sizeof(c->srv), c->ip);
+				srv_of(c->srv, sizeof(c->srv), c->ip, c->host);
 			}
 		}
 	}

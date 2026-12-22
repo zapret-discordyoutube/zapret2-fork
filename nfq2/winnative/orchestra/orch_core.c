@@ -51,6 +51,9 @@ typedef struct host {
 	int down;            /* a server's record: failures in a row */
 	char ok_srv[64];     /* the server that answered last, and when: a failure of another one is that server's own */
 	double ok_t;
+	uint32_t ok_ring[8]; /* the last servers of the site that answered (hashes of orch_server), this run */
+	uint8_t ok_pos;
+	uint8_t lone;        /* failures of the lock kept for their own servers since its last success */
 	double alert_t;      /* the last refusal by TLS alert that was counted against a proven strategy (orch_alert_counts) */
 	bool pinned;         /* lock set by the user : never dropped by failures or a DPI change */
 	bool home;           /* seen on a Russian service's network (orch_choose_home): no bypass is the best strategy here */
@@ -85,6 +88,7 @@ struct orch_pool {
 	int nsrvs;
 	char srv[64];         /* the server of the next choice or verdict */
 	bool srv_held;
+	int unlock_ok, unlock_held; /* of the last unlock (orch_unlock_facts) */
 	excl_t *ex;
 	orch_event_cb cb;
 	void *ud;
@@ -647,11 +651,43 @@ void orch_server(orch_pool *p, const char *server)
 }
 
 bool orch_server_held(const orch_pool *p) { return p->srv_held; }
+void orch_unlock_facts(const orch_pool *p, int *ok, int *held) { *ok = p->unlock_ok; *held = p->unlock_held; }
 
 bool orch_server_apart(orch_pool *p, const char *host)
 {
 	host_t *s = srv_get(p, host, false);
 	return s && s->apart;
+}
+
+static uint32_t srv_hash(const char *s)
+{
+	uint32_t v = 2166136261u;
+	while (*s) v = (v ^ (unsigned char)*s++) * 16777619u;
+	return v ? v : 1;
+}
+
+static bool answered_before(const orch_pool *p, const host_t *h)
+{
+	uint32_t v = srv_hash(p->srv);
+	for (size_t i = 0; i < sizeof(h->ok_ring) / sizeof(*h->ok_ring); i++) if (h->ok_ring[i] == v) return true;
+	return false;
+}
+
+/* a new server given by its whole address: the memory of another one of its /24 that knows what works there (the caches of
+ * one provider need the same trick: 46.61.170.76 and .80 in a user's log 2026-12-22) */
+static host_t *srv_neighbour(orch_pool *p, const char *host)
+{
+	char key[ORCH_HOST_MAX];
+	const char *dot = strrchr(p->srv, '.');
+	if (!dot || strchr(p->srv, '/')) return NULL;
+	int len = snprintf(key, sizeof(key), "%s|%.*s.", host, (int)(dot - p->srv), p->srv);
+	if (len >= (int)sizeof(key)) return NULL;
+	for (host_t *s = p->srvs; s; s = s->hh.next)
+	{
+		if (!s->apart || strncmp(s->name, key, (size_t)len) || !host_grow(s, p->n)) continue;
+		for (int i = 0; i < p->n; i++) if (s->ok[i] >= 0.5f && s->miss[i] < 2 && s->ok[i] > s->fail[i]) return s;
+	}
+	return NULL;
 }
 
 /* another server of the site worked lately: what fails here is this server's own */
@@ -703,7 +739,13 @@ static bool server_report(orch_pool *p, host_t *h, int idx, bool success, double
 	}
 	if (success)
 	{
-		if (p->srv[0]) { snprintf(h->ok_srv, sizeof(h->ok_srv), "%s", p->srv); h->ok_t = now; }
+		if (p->srv[0])
+		{
+			snprintf(h->ok_srv, sizeof(h->ok_srv), "%s", p->srv);
+			h->ok_t = now;
+			if (!answered_before(p, h)) h->ok_ring[h->ok_pos++ % (sizeof(h->ok_ring) / sizeof(*h->ok_ring))] = srv_hash(p->srv);
+		}
+		if (h->lock == idx) h->lone = 0;
 		if (s) { s->ok[idx] += 1; s->miss[idx] = 0; s->down = 0; }
 		return false;
 	}
@@ -721,7 +763,13 @@ static bool server_report(orch_pool *p, host_t *h, int idx, bool success, double
 			emit_ev(p, &ev, h, idx);
 		}
 	}
-	return s->apart;
+	if (s->apart) return true;
+	/* the first failure of a proven lock on a server that never answered before says nothing about the lock: three closed
+	 * servers of googlevideo.com, one failure each, took away a strategy with 64 successes and no failure in 5 s (user log
+	 * 2026-12-22). A server that did answer counts at once, and so do too many silent ones in a row: then the filter changed */
+	if (h->lock != idx || h->ok[idx] < ORCH_ALERT_PROVEN || answered_before(p, h) || h->lone >= ORCH_LONE_FAILS) return false;
+	h->lone++;
+	return true;
 }
 
 /* A probe of a locked site: now and then a parallel connection (another one of the page is under way, so the page
@@ -831,6 +879,7 @@ static int choose_impl(orch_pool *p, const char *name, const char *net, const si
 	host_t *h = host_get(p, name, true);
 	if (!h || !host_grow(h, p->n)) return 0;
 	host_t *srv = h->pinned ? NULL : srv_get(p, name, false);
+	if (!srv && !h->pinned && !answered_before(p, h)) srv = srv_neighbour(p, name);
 	if (srv && srv->apart) return server_choose(p, h, srv, hint, now);
 	/* the protocol is off for this site for a while: a clean refusal beats a half-working one (QUIC whose
 	 * handshake gets stuck makes the browser wait ~10 s; with no answer at all it goes to TCP at once).
@@ -1128,7 +1177,9 @@ void orch_report_proof(orch_pool *p, const char *name, int idx, bool success, in
 				 * refused the answer */
 				int n = proof == ORCH_PROOF_CUT ? -1 : proof == ORCH_PROOF_BROKEN ? -3 : proof == ORCH_PROOF_REDIRECT ? -4
 					: flaky ? popcount16(h->lock_hist) : h->lock_fails;
-				h->lock = -1; h->lock_fails = 0; h->lock_hist = 0; h->lock_n = 0;
+				p->unlock_ok = (int)(h->ok[idx] + 0.5f);
+				p->unlock_held = h->lone;
+				h->lock = -1; h->lock_fails = 0; h->lock_hist = 0; h->lock_n = 0; h->lone = 0;
 				/* the successes that made the lock are stale now : keep at most as many as the
 				 * failures, so after a restart too it does not win over strategies not tried yet */
 				if (h->ok[idx] > h->fail[idx]) h->ok[idx] = h->fail[idx];
