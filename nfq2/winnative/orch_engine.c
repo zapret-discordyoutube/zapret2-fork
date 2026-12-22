@@ -149,6 +149,8 @@ typedef struct oconn_s {
 	bool in_short;               /* the last new packet of the answer was not full: the server had said what it had */
 	uint64_t idle_ms, idle_16k;  /* silence with nothing owed, not a slow answer; its part before 16 KB */
 	uint64_t t_idle_ms;          /* the silence is counted up to here (the client broke it) */
+	uint32_t gap_ms;             /* the longest silence inside a record that ended by itself */
+	bool hang;                   /* judged cut inside a record, the program still waits on it (hang_check) */
 	orch_stream st;              /* the answer as TLS records, in order : a cut stream ends inside a record */
 	bool quic;                   /* began with a QUIC Initial : success only when the handshake ends */
 	uint8_t rst[60];             /* the server's refusal for this connection, ready to send (refuse), rst_len 0 none */
@@ -323,6 +325,7 @@ uint32_t wn_rst_seq, wn_rst_ack;
 bool wn_out_if(unsigned *idx, unsigned *sub);
 void wn_send_in(const uint8_t *pkt, size_t len, unsigned idx, unsigned sub);
 size_t wn_make_refusal(const uint8_t *pkt, size_t len, uint8_t *out, size_t cap);
+size_t wn_make_reset(const uint8_t *pkt, size_t len, uint32_t seq, uint32_t ack, uint8_t *out, size_t cap);
 static bool report_refused;
 static int report_alert; /* the code of the server's TLS alert (RFC 8446 6.2), 0 none */
 
@@ -341,13 +344,109 @@ static bool has_spare_servers(const oconn *c)
 /* an outgoing packet: the refusal of the server as it would look now */
 static void refusal_note(oconn *c, const struct dissect *dis)
 {
-	if (!has_spare_servers(c) || !dis->tcp || !dis->data_pkt) return;
+	if (!(has_spare_servers(c) || (c->tls_client && !c->udp && !c->quiet && !c->rst_len)) || !dis->tcp || !dis->data_pkt) return;
 	c->rst_len = wn_out_if(&c->rst_if, &c->rst_sub) ? (uint8_t)wn_make_refusal(dis->data_pkt, dis->len_pkt, c->rst, sizeof(c->rst)) : 0;
 }
 
 static void refuse(oconn *c)
 {
 	if (c->rst_len) wn_send_in(c->rst, c->rst_len, c->rst_if, c->rst_sub);
+	c->rst_len = 0;
+}
+
+/* who sent data when, by half-seconds of the last 32 s : whether the line lived while one connection stood */
+#define HEARD_STEP_MS 500
+static struct { uint64_t step; uint32_t ip[2]; } heard[64];
+static uint32_t ip_mark(const char *ip)
+{
+	uint32_t h = 2166136261u;
+	while (*ip) h = (h ^ (uint8_t)*ip++) * 16777619u;
+	return h ? h : 1;
+}
+static void heard_note(const char *ip, uint64_t ms)
+{
+	uint64_t step = ms / HEARD_STEP_MS;
+	uint32_t m = ip_mark(ip);
+	int i = (int)(step % 64);
+	if (heard[i].step != step) { heard[i].step = step; heard[i].ip[0] = m; heard[i].ip[1] = 0; }
+	else if (heard[i].ip[0] != m) heard[i].ip[1] = m;
+}
+/* another server was heard early in this silence. Not "since it began" : when the whole line stood and came back, the others
+ * are heard first and this server only at its next retransmission, up to twice the pause later (win10 2026-12-22: the line
+ * stood 6 s, a connection that was about to go on was closed at 6.4 s) */
+static bool others_heard(const char *ip, uint64_t quiet_from)
+{
+	uint32_t m = ip_mark(ip);
+	for (uint64_t s = (quiet_from + 1000) / HEARD_STEP_MS + 1; s < (quiet_from + QUIET_MS - 500) / HEARD_STEP_MS; s++)
+	{
+		int i = (int)(s % 64);
+		if (heard[i].step == s && (heard[i].ip[0] != m || heard[i].ip[1])) return true;
+	}
+	return false;
+}
+
+static void json_str(char *dst, size_t size, const char *s);
+static void hang_say(const oconn *c, bool resumed, uint64_t ms)
+{
+	char host[ORCH_HOST_MAX * 2], app[100], line[600];
+	json_str(host, sizeof(host), c->sni[0] ? c->sni : c->host);
+	json_str(app, sizeof(app), c->app);
+	snprintf(line, sizeof(line), "{\"t\":%.0f,\"ev\":\"%s\",\"pool\":\"%s\",\"host\":\"%s\",\"strategy\":\"%s\",\"ok\":0,\"fail\":0,\"n\":0,\"in\":%llu,\"wait\":%llu,\"whole\":%d,\"ip\":\"%s\",\"port\":%u,\"app\":\"%s\"}",
+		now_wall(), resumed ? "resumed" : "hung", orch_pool_key(c->op->pool), host, orch_strategy_id(c->op->pool, c->strat),
+		(unsigned long long)c->in_bytes, (unsigned long long)(ms - c->t_last_in_ms), !tls_incomplete(c), c->ip, (unsigned)c->port, app);
+	DLOG("orchestra: %s\n", line);
+	orch_events_put(line);
+}
+
+/* a stream cut inside a record: nothing will come on it any more, but the program is not told. The browser keeps the
+ * connection for the whole site (HTTP/2) and waits on it: in users' logs 2026-12-22 after 41 % of the cuts the program did
+ * nothing at that site for two minutes, the strategy found meanwhile was of no use until the page was reloaded by hand. The
+ * connection is closed for it, and it opens a new one at once. Only while other servers answer: a line that stands is no
+ * cut, and the answer may go on. Silence before an answer is left alone: 3.6-30 % of such servers answered after all */
+#define HANG_GIVE_UP_MS 20000
+/* a request with no answer is the filter's work when nothing came after the handshake, or the answer stands in the cut zone,
+ * and the strategy has not proven itself here: 9 % of such servers answered later, of a proven strategy 51 % (users' logs
+ * 2026-12-22). After real answers a page may hold its request open on purpose */
+static bool in_cut_zone(const oconn *c);
+static bool swallowed(const oconn *c)
+{
+	double ok = 0, fail = 0;
+	if (c->in_after_req >= ANSWER_MIN && !in_cut_zone(c)) return false;
+	return !orch_host_stat(c->op->pool, c->host, c->strat, now_wall(), &ok, &fail) || ok < 5 || ok <= 4 * fail;
+}
+/* a handshake cut half-way: the browser takes one reset silently and tries again, after the second it shows an error page
+ * (win10 2026-12-22: page in 7.5 s after one, "connection reset" after two). One per site in a minute, then it waits as before */
+#define HELLO_CLOSE_MS 60000
+static bool hello_closed_lately(const char *sni, uint64_t ms)
+{
+	static struct { char sni[128]; uint64_t ms; } last[32];
+	int old = 0;
+	for (int i = 0; i < 32; i++)
+	{
+		if (last[i].ms && !strcmp(last[i].sni, sni))
+		{
+			if (ms - last[i].ms < HELLO_CLOSE_MS) return true;
+			last[i].ms = ms;
+			return false;
+		}
+		if (last[i].ms < last[old].ms) old = i;
+	}
+	snprintf(last[old].sni, sizeof(last[old].sni), "%.127s", sni);
+	last[old].ms = ms;
+	return false;
+}
+static void hang_check(oconn *c, uint64_t ms)
+{
+	if (!c->hang) return;
+	uint64_t quiet = ms - c->t_last_in_ms;
+	if (c->client_fin || c->st.off || !c->rst_len || quiet >= HANG_GIVE_UP_MS) { c->hang = false; return; }
+	if (quiet < QUIET_MS || !others_heard(c->ip, c->t_last_in_ms)) return;
+	if (!c->out_after_in && hello_closed_lately(c->sni[0] ? c->sni : c->host, ms)) { c->hang = false; return; }
+	uint8_t rst[60];
+	/* the reset is taken only at the byte the client waits for: the end of what came in order, not the highest one */
+	size_t n = wn_make_reset(c->rst, c->rst_len, c->st.next, c->out_end, rst, sizeof(rst));
+	if (n) { wn_send_in(rst, n, c->rst_if, c->rst_sub); hang_say(c, false, ms); }
+	c->hang = false;
 	c->rst_len = 0;
 }
 
@@ -530,6 +629,8 @@ static void on_event(void *ud, const orch_event *ev)
 		 * to say between its answers, ms (not counted into the speed) */
 		if (c->st.holes && len > 0 && (size_t)len < sizeof(line))
 			len += snprintf(line + len, sizeof(line) - len, ",\"holes\":%d", c->st.holes);
+		if (c->gap_ms >= 700 && len > 0 && (size_t)len < sizeof(line))
+			len += snprintf(line + len, sizeof(line) - len, ",\"gap\":%u", c->gap_ms);
 		if (c->idle_ms >= 500 && len > 0 && (size_t)len < sizeof(line))
 			len += snprintf(line + len, sizeof(line) - len, ",\"idle\":%llu", (unsigned long long)c->idle_ms);
 		/* the full name the browser asked for: the key is cut to the site (ei.phncdn.com is learned as phncdn.com),
@@ -1474,10 +1575,12 @@ static void conn_finish(oconn *c, bool success, const char *why)
 		orch_note_block(c->op->pool, c->host, kind, now_wall());
 	}
 	orch_server(c->op->pool, c->srv);
-	report_refused = !success && c->rst_len && (silent || (!strcmp(why, "stalled") && !c->in_after_req));
+	report_refused = !success && c->rst_len && has_spare_servers(c) && (silent || (!strcmp(why, "stalled") && !c->in_after_req));
 	orch_report_proof(c->op->pool, c->host, c->strat, success, silent && proof == ORCH_PROOF_NONE ? ORCH_PROOF_SILENT : proof, now_wall());
 	if (report_refused) refuse(c);
 	report_refused = false;
+	c->hang = !success && c->tls_client && c->rst_len && (!strcmp(why, "cut") || (!strcmp(why, "stalled") && swallowed(c)));
+	hang_check(c, now_ms());
 	/* "no answer" is said after QUIET_S, but a slow server may still answer: keep listening, and if it does, the failure
 	 * is taken back (owner 2026-12-19 «если сервер всё же ответил позже, неудача снимается»: a torrent tracker answered in
 	 * 0.5-0.9 s most times and stayed silent past 4.5 s now and then, four such silences unlocked the fastest strategy) */
@@ -1739,6 +1842,8 @@ static void conn_late_fail(oconn *c, const char *why)
 	orch_report_proof(c->op->pool, c->host, c->strat, false, proof, now_wall());
 	if (c->net[0] && proof == ORCH_PROOF_CUT) orch_note_net_big(c->op->pool, c->net, c->strat, false);
 	if (c->net[0]) orch_note_net(c->op->pool, c->net, c->strat, false, now_wall());
+	c->hang = !strcmp(why, "cut_late") && c->tls_client && c->rst_len;
+	hang_check(c, now_ms());
 	report_why = NULL;
 	report_conn = NULL;
 }
@@ -2149,6 +2254,7 @@ static void purge(time_t now)
 			if (c->done)
 			{
 				if (!c->watch) orch_stream_free(&c->st);
+				hang_check(c, ms);
 				if (!c->watch || !c->t_last_in_ms || ms - c->t_last_in_ms < QUIET_MS) continue;
 				/* the answer stopped inside a TLS record, or the browser asked and got nothing, with the
 				 * total in the cut zone: frozen by volume after the "success" */
@@ -2635,6 +2741,12 @@ static void orch_packet(oprofile *op, const t_lua_desync_context *ctx)
 			}
 		}
 	}
+	if (in && dis->tcp && dis->len_payload && c->ip[0]) heard_note(c->ip, now_ms());
+	if (c->hang && dis->tcp)
+	{
+		if (!in && (dis->tcp->th_flags & (TH_FIN | TH_RST))) c->hang = false;
+		else if (in && dis->len_payload && in_fresh(c, ntohl(dis->tcp->th_seq), (uint32_t)dis->len_payload)) { hang_say(c, true, now_ms()); c->hang = false; }
+	}
 	if (c->done && c->watch && c->strat >= 0) { watch_packet(c, dis, in); purge(time(NULL)); return; }
 	if (c->done && c->late_check && in && dis->tcp && dis->len_payload && c->strat >= 0) late_answer(c);
 	if (c->done || c->strat < 0) { purge(time(NULL)); return; }
@@ -2686,6 +2798,8 @@ static void orch_packet(oprofile *op, const t_lua_desync_context *ctx)
 				c->last_in = time(NULL);
 				if (!c->t_in_ms) c->t_in_ms = ms;
 				/* nothing was missing and the last packet was not full: the server had nothing more to send then */
+				/* the longest silence inside a record after which the answer went on: how long a cut has to be waited for */
+				if (c->t_last_in_ms && tls_incomplete(c) && ms - c->t_last_in_ms > c->gap_ms) c->gap_ms = (uint32_t)(ms - c->t_last_in_ms);
 				if (c->in_short && !tls_incomplete(c)) c->idle_ms += ms - (c->t_idle_ms > c->t_last_in_ms ? c->t_idle_ms : c->t_last_in_ms);
 				c->t_last_in_ms = ms;
 				if (!c->t_16k_ms && c->in_bytes >= THROTTLE_HEAD) { c->t_16k_ms = ms; c->idle_16k = c->idle_ms; }
@@ -2816,7 +2930,10 @@ static void orch_packet(oprofile *op, const t_lua_desync_context *ctx)
 			else
 			{
 				if (!c->out_data && dis->len_payload >= 3 && dis->data_payload[0] == 0x16 && dis->data_payload[1] == 0x03)
+				{
 					c->tls_client = true;
+					refusal_note(c, dis); /* the hello may be all the client ever sends : a handshake cut half-way */
+				}
 				if (c->in_data) c->out_after_in = true;
 				if (!c->out_end_set) { c->out_first = seq; c->hello = orch_hello_size(dis->data_payload, dis->len_payload); }
 				c->out_end = end;
