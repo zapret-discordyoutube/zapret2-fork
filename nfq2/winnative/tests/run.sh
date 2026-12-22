@@ -8,6 +8,8 @@ ${HOSTCC:-cc} -O1 -Wall -o "$TMP/test_args" "$HERE/test_args.c" "$HERE/../args.c
 python3 "$HERE/test_args.py" "$TMP/test_args"
 ${HOSTCC:-cc} -std=gnu99 -O1 -Wall -Wextra -o "$TMP/test_orch_core" "$HERE/test_orch_core.c" "$HERE/../orchestra/orch_core.c" -lm
 "$TMP/test_orch_core"
+${HOSTCC:-cc} -std=gnu99 -O1 -Wall -Wextra -fsanitize=address,undefined -o "$TMP/test_orch_stream" "$HERE/test_orch_stream.c" "$HERE/../orchestra/orch_stream.c"
+"$TMP/test_orch_stream"
 ${HOSTCC:-cc} -std=gnu99 -O1 -Wall -Wextra -o "$TMP/test_redirect" "$HERE/test_redirect.c" "$HERE/../redirect_core.c"
 "$TMP/test_redirect"
 # the store needs the sqlite amalgamation that build.sh downloads

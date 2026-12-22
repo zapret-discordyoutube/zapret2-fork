@@ -128,6 +128,7 @@ if [ "$WN_ENGINE" = winws2 ]; then
 	WRAP="-Wl,--wrap=app_process_for_conn -Wl,--wrap=app_cleanup -Wl,--wrap=windivert_init"
 	# native orchestrator : choice of the strategy per connection, learning, locks (orchestra/, orch_engine.c)
 	$TRIPLE-clang $CFLAGS -c "$W/orchestra/orch_core.c" -o "$OBJ/winnative_orch_core.o"
+	$TRIPLE-clang $CFLAGS -c "$W/orchestra/orch_stream.c" -o "$OBJ/winnative_orch_stream.o"
 	$TRIPLE-clang $CFLAGS -c "$W/orchestra/orch_events.c" -o "$OBJ/winnative_orch_events.o"
 	$TRIPLE-clang $CFLAGS -I"$SQLITE_DIR" -c "$W/orchestra/orch_store.c" -o "$OBJ/winnative_orch_store.o"
 	$TRIPLE-clang $(echo "$CFLAGS" | sed 's/-flto//') -DSQLITE_THREADSAFE=1 -DSQLITE_OMIT_LOAD_EXTENSION -DSQLITE_DQS=0 -DSQLITE_DEFAULT_MEMSTATUS=0 \
