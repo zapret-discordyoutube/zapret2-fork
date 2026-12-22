@@ -889,6 +889,32 @@ static void test_failed_probes_leave_the_site_alone(void)
 	orch_pool_destroy(p);
 }
 
+static int probes_against(double lock_ms, double lock_kbs, const char *srv)
+{
+	orch_pool *p = speed_pool();
+	const double ms[3] = { lock_ms, lock_ms / 3, 50 };
+	const bool works[3] = { true, true, false };
+	for (int s = 0; s < 6; s++) { char n[32]; snprintf(n, sizeof(n), "other%d.com", s); orch_report(p, n, 1, true, 10); }
+	double t = 100;
+	for (int i = 0; i < 3; i++, t += 10) { orch_report(p, "site.com", 0, true, t); orch_report_speed(p, "site.com", 0, lock_ms, lock_kbs, t); }
+	for (int i = 0; i < 40; i++, t += 20) { if (srv) orch_server(p, srv); page(p, "site.com", t, ms, works); }
+	int n = ev_probe;
+	orch_pool_destroy(p);
+	return n;
+}
+
+/* owner's PC 2026-12-22: both stalls of 32 requests to YouTube were probes against a lock answering in 13 ms */
+static void test_a_quick_lock_is_not_probed(void)
+{
+	CHECK(probes_against(13, 0, NULL) == 0);
+	CHECK(probes_against(55, 0, NULL) == 0);
+	CHECK(probes_against(400, 0, NULL) > 0);
+	/* quick to answer and loading at a crawl: worth a probe */
+	CHECK(probes_against(30, 40, NULL) > 0);
+	/* a site told apart by address: the time to answer is the distance to that server */
+	CHECK(probes_against(400, 0, "173.194.165.8") == 0);
+}
+
 static void test_chooser_prefers_the_faster_of_working_ones(void)
 {
 	orch_pool *p = speed_pool();
@@ -1384,6 +1410,7 @@ static void test_torrent_packets(void)
 int main(void)
 {
 	test_torrent_packets();
+	test_a_quick_lock_is_not_probed();
 	test_closed_servers_do_not_take_a_proven_lock();
 	test_the_second_name_of_a_video_server();
 	test_an_early_probe_is_no_drop();

@@ -472,6 +472,7 @@ static void emit(orch_pool *p, enum orch_event_kind kind, const host_t *h, int i
  * 222 ms, yandex.net 10 vs 12 ms on the owner's PC 2026-12-19) */
 #define FASTER_MIN_MS 25.0
 #define FASTER_MIN_KBS 200.0
+#define PROBE_MIN_MS 60.0  /* a lock that answers quicker is fast enough: no probes */
 #define CH_EVERY 10        /* one probe per this many connections of a locked site (owner 2026-12-19: 1 of 10) */
 #define CH_OFF_S 86400.0   /* two failed probes: the site is left alone for a day */
 
@@ -788,6 +789,13 @@ static int probe_choose(orch_pool *p, host_t *h, int l, const char *net, double 
 	/* a lock on "no bypass" is the best a site can have: a trick adds only risk (owner PC 2026-12-19: yandex.ru on pass at
 	 * 10 ms was probed with three bypass strategies at 23-28 ms) */
 	if (l == orch_strategy_find(p, "pass")) return -1;
+	/* nothing to win: a lock moves only for FASTER_MIN_MS, and the one here answers quicker than PROBE_MIN_MS already (or it
+	 * loads at a crawl: then a probe is worth it). One probe in eight fails and costs the person up to 5 s of waiting (users'
+	 * logs 2026-12-22: 18 of 140 below 60 ms; owner's PC: both stalls of 32 requests to YouTube were probes against a lock
+	 * answering in 13 ms). A site told apart by address: its servers stand at different distances, the time to answer
+	 * says which server it was, not how good the strategy is */
+	if (ms_of(h->lat[l]) < PROBE_MIN_MS && !(h->nrate[l] >= 2 && exp2(h->rate[l]) < FASTER_MIN_KBS)) return -1;
+	if (p->srv[0] && !strchr(p->srv, '/')) return -1;
 	fly_count(h, -1, now);
 	if (!h->nfly) return -1;              /* the first connection of a page always goes by the lock */
 	if (++h->ch_tick % CH_EVERY) return -1;
