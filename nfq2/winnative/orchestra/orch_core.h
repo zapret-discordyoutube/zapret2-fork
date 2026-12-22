@@ -122,7 +122,7 @@ bool orch_server_apart(orch_pool *p, const char *host);
  * on a network of its own gets a memory of its own, kept on disk like any site, once there is a proof that the two differ:
  *  - its stream is cut by volume while another name of the site on another network carried a big answer;
  *  - the strategy that works for the other name there breaks here;
- *  - or three failures in a row here of what works there.
+ *  - or three failures in a row here of what works there (always three when this name carried big answers with it itself).
  * orch_part: the name to learn this connection under, NULL when it is the site itself. orch_part_ok: a success of full on the
  * network net. orch_part_fail: called before a failure is reported; true: the part was just made, the failure is its own */
 const char *orch_part(orch_pool *p, const char *site, const char *full);

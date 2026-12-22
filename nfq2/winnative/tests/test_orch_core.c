@@ -1590,6 +1590,11 @@ static void test_a_part_needs_a_proof(void)
 	CHECK(!orch_part_fail(p, site, b, N2, 9, ORCH_PROOF_NONE, 7)); /* s9 works nowhere: no difference between the names */
 	CHECK(!orch_part_fail(p, site, b, N2, 3, ORCH_PROOF_HOLD, 8)); /* the address or the line is down */
 	CHECK(orch_part_fail(p, site, b, N2, 3, ORCH_PROOF_NONE, 9));
+	/* it carried big answers with this strategy itself: one cut is an accident, three in a row are not */
+	orch_part_ok(p, site, "e.big.com", N2, 3, true, 9);
+	CHECK(!orch_part_fail(p, site, "e.big.com", N2, 3, ORCH_PROOF_CUT, 9));
+	CHECK(!orch_part_fail(p, site, "e.big.com", N2, 3, ORCH_PROOF_CUT, 9));
+	CHECK(orch_part_fail(p, site, "e.big.com", N2, 3, ORCH_PROOF_CUT, 9));
 	/* a broken connection at once, an old success not at all */
 	CHECK(orch_part_fail(p, site, "c.big.com", N2, 3, ORCH_PROOF_BROKEN, 10));
 	CHECK(!orch_part_fail(p, site, "d.big.com", N2, 3, ORCH_PROOF_CUT, 10 + ORCH_SERVER_FRESH_S + 1));

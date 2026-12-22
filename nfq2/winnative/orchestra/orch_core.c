@@ -750,8 +750,12 @@ bool orch_part_fail(orch_pool *p, const char *site, const char *full, const char
 	}
 	if (!same && !big) return false;
 	bool cut = proof == ORCH_PROOF_CUT;
-	if (same && h->names[own].bad < 255) h->names[own].bad++;
-	if (!(cut && big) && !(same && (cut || proof == ORCH_PROOF_BROKEN || proof == ORCH_PROOF_FAKE)) && h->names[own].bad < ORCH_PART_FAILS) return false;
+	if ((same || (cut && big)) && h->names[own].bad < 255) h->names[own].bad++;
+	/* it carried big answers here with this very strategy: one break is an accident, not a difference between the clouds (users'
+	 * logs 2026-12-22: 29 of 206 first cuts), only a row of them counts */
+	bool proven = h->names[own].big && h->names[own].idx == idx && now - h->names[own].t <= ORCH_SERVER_FRESH_S;
+	bool at_once = (cut && big) || (same && (cut || proof == ORCH_PROOF_BROKEN || proof == ORCH_PROOF_FAKE));
+	if ((!at_once || proven) && h->names[own].bad < ORCH_PART_FAILS) return false;
 	if (!(part = host_get(p, full, true)) || !host_grow(part, p->n)) return false;
 	h->parts++;
 	/* what it is known to need: the strategy of its own big answer */
