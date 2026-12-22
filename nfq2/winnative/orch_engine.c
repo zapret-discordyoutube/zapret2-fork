@@ -19,7 +19,8 @@
  *   success_bytes (64 KB: well past the ~16 KB a DPI lets through before cutting a stream), tcp_out (6 outgoing data packets with no answer = silent drop),
  *   retrans (2 retransmissions of the request, not the early probes = drop), udp_out (4), udp_in (1), skip_pass (file of domains
  *   where the 'pass' strategy is never chosen), hints (file of the report server's shared hints, see load_hints), closed_ips (file "ip until-epoch" per line: addresses the program
- *   proved closed by IP, they get no strategy; re-read when it changes).
+ *   proved closed by IP, they get no strategy; re-read when it changes), torrent_apps (exe names joined by '+': their
+ *   connections to servers without a name get no strategy, see torrent_flow).
  */
 /* paths relative to this file : a bare "lua.h" would find the header of luajit first */
 #include "../params.h"
@@ -296,14 +297,17 @@ static const char *report_app;   /* the program of the connection a «choose» e
 static char quiet_apps[256];
 static bool quiet_now;
 
-static bool app_is_quiet(const char *app)
+static bool app_in(const char *list, const char *app)
 {
-	if (!app || !*app || !quiet_apps[0]) return false;
+	if (!app || !*app || !list[0]) return false;
 	size_t n = strlen(app);
-	for (const char *p = quiet_apps; (p = strstr(p, app)); p += n)
-		if ((p == quiet_apps || p[-1] == ',') && (p[n] == ',' || !p[n])) return true;
+	for (const char *p = list; (p = strstr(p, app)); p += n)
+		if ((p == list || p[-1] == ',') && (p[n] == ',' || !p[n])) return true;
 	return false;
 }
+static bool app_is_quiet(const char *app) { return app_in(quiet_apps, app); }
+/* torrent clients: their connections to nameless peers get no strategy (torrent_flow). Trackers have names and keep theirs */
+static char torrent_apps[1024];
 static char report_loc[ORCH_HOST_MAX]; /* where a provider's redirect sent the browser (orch_http_dpi_redirect) */
 static uint32_t report_sent, report_acked; /* fake_reached: bytes the browser sent and bytes the server says it got */
 /* a reset for the browser's side of a dead connection, sent by the packet hook (redirect.c) after this packet: seq is
@@ -1045,6 +1049,13 @@ static oprofile *profile_get(const struct desync_profile *dp)
 			snprintf(quiet_apps, sizeof(quiet_apps), "%s", qa);
 			for (char *q = quiet_apps; *q; q++) *q = (char)tolower((unsigned char)*q);
 		}
+		const char *ta = arg_get(orch, "torrent_apps");
+		if (ta && *ta)
+		{
+			snprintf(torrent_apps, sizeof(torrent_apps), "%s", ta);
+			/* the names come joined by '+': a comma splits the arguments of the program's config */
+			for (char *q = torrent_apps; *q; q++) *q = *q == '+' ? ',' : (char)tolower((unsigned char)*q);
+		}
 		/* what earlier runs learned. db= of the first orchestra instance opens the database */
 		const char *dbp = arg_get(orch, "db");
 		if (dbp && *dbp && !orch_store_is_open() && !orch_store_open(dbp, now_wall()))
@@ -1531,6 +1542,41 @@ static bool storm_skip(oconn *c)
 		orch_events_put(line);
 	}
 	return skip;
+}
+
+/* a connection between torrent peers: left without a strategy (owner 2026-12-22: «пускай торренты без обхода»). Every tenth
+ * user's log was full of it: hundreds of peers, most of them switched off, each silence charged to a strategy and every peer
+ * thrown fakes at. A provider filters sites, not these peers. Two signs, both only where no site name is known (a tracker over
+ * HTTP(S) has one and keeps its bypass): the program is a torrent client, or the packet itself is of the torrent protocol */
+static bool torrent_flow(const oconn *c, const struct dissect *dis)
+{
+	const char *pool = orch_pool_key(c->op->pool);
+	if (!strchr(c->host, '/') || (strcmp(pool, "unknown") && strcmp(pool, "tcp_other"))) return false;
+	bool by_app = app_in(torrent_apps, c->app);
+	if (!by_app && !orch_torrent_packet(dis->data_payload, dis->len_payload, !dis->tcp)) return false;
+	/* one line per program in ten minutes, with the number of connections since the last one */
+	static struct { char app[64]; time_t t; int n; } said[8];
+	time_t now = time(NULL);
+	int i, old = 0;
+	for (i = 0; i < 8 && !(said[i].t && !strcmp(said[i].app, c->app)); i++) if (said[i].t < said[old].t) old = i;
+	if (i == 8)
+	{
+		i = old;
+		memset(&said[i], 0, sizeof(said[i]));
+		snprintf(said[i].app, sizeof(said[i].app), "%s", c->app);
+	}
+	said[i].n++;
+	if (now - said[i].t < 600) return true;
+	char host[ORCH_HOST_MAX * 2], app[140], line[600];
+	json_str(host, sizeof(host), c->host);
+	json_str(app, sizeof(app), c->app);
+	snprintf(line, sizeof(line), "{\"t\":%.0f,\"ev\":\"torrent\",\"pool\":\"%s\",\"host\":\"%s\",\"strategy\":\"\",\"ok\":0,\"fail\":0,\"n\":%d,\"by\":\"%s\",\"ip\":\"%s\",\"port\":%u,\"app\":\"%s\"}",
+		now_wall(), pool, host, said[i].n, by_app ? "app" : "packet", c->ip, (unsigned)c->port, app);
+	DLOG("orchestra: %s\n", line);
+	orch_events_put(line);
+	said[i].t = now;
+	said[i].n = 0;
+	return true;
 }
 
 /* a UDP flow got no answer: the failure is reported, and while rotations are left (rotate=, off by default)
@@ -2420,6 +2466,12 @@ static void orch_packet(oprofile *op, const t_lua_desync_context *ctx)
 				/* the engine was restarted in the middle of a call: the filter has already let it through or has not, a
 				 * fake thrown into live voice changes nothing for the better, and the call says nothing about the
 				 * strategies of other protocols (ZAP-0488 2026-12-22: 40 restarts, Discord servers learned as "unknown") */
+				c->strat = -1;
+				c->done = true;
+				c->left_alone = true;
+			}
+			else if (torrent_flow(c, dis))
+			{
 				c->strat = -1;
 				c->done = true;
 				c->left_alone = true;

@@ -293,6 +293,12 @@ uint32_t orch_ack_extra(uint32_t ack, uint32_t first, uint32_t end, uint32_t hel
 /* size of the TLS hello by the header of its first record, 0 when the data is not one */
 uint32_t orch_hello_size(const uint8_t *data, size_t len);
 
+/* the first packet of a connection between torrent peers. UDP: the opening packet of uTP (BEP 29: type 4, version 1, 20
+ * bytes, an extension may follow; no time difference and nothing acknowledged yet), its answer (type 2, 20 bytes, taken when
+ * the engine started in the middle), the request to a UDP tracker (BEP 15) and DHT (BEP 5). TCP: the plain handshake.
+ * An encrypted TCP handshake is random bytes: only the name of the program tells it */
+bool orch_torrent_packet(const uint8_t *data, size_t len, bool udp);
+
 /* QUIC datagrams (RFC 9000 17.2-17.3): an Initial of a client starts a QUIC connection; a short header
  * packet from the server means the handshake is over and the page data flows. Until then a QUIC
  * answer proves nothing : the server can answer the Initial and the handshake still never finishes

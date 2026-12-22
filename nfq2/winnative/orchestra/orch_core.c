@@ -1717,3 +1717,21 @@ uint32_t orch_ack_extra(uint32_t ack, uint32_t first, uint32_t end, uint32_t hel
 	if (hello > sent) sent = hello;
 	return (int32_t)(ack - first) > (int32_t)sent + 1 ? ack - first - sent : 0;
 }
+
+bool orch_torrent_packet(const uint8_t *d, size_t len, bool udp)
+{
+	static const uint8_t tracker[12] = { 0, 0, 4, 0x17, 0x27, 0x10, 0x19, 0x80, 0, 0, 0, 0 };
+	if (!d) return false;
+	if (!udp) return len >= 20 && !memcmp(d, "\x13" "BitTorrent protocol", 20);
+	if (len == 16 && !memcmp(d, tracker, sizeof(tracker))) return true;
+	if (len >= 12 && d[0] == 'd' && (!memcmp(d, "d1:ad2:id20:", 12) || !memcmp(d, "d1:rd2:id20:", 12))) return true;
+	if (len < 20) return false;
+	bool window = d[12] | d[13] | d[14] | d[15];
+	if (d[0] == 0x41 && window && !d[8] && !d[9] && !d[10] && !d[11] && !d[18] && !d[19])
+	{
+		if (!d[1]) return len == 20;
+		/* one extension: its next is 0 (or 1, 2), its length takes the packet to its end */
+		return d[1] <= 2 && len >= 22 && len <= 64 && d[20] <= 2 && (size_t)d[21] + 22 <= len;
+	}
+	return d[0] == 0x21 && !d[1] && len == 20 && window && (d[4] | d[5] | d[6] | d[7]) && (d[16] | d[17]);
+}

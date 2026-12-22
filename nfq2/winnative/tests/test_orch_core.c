@@ -1353,8 +1353,37 @@ static void test_closed_servers_do_not_take_a_proven_lock(void)
 	orch_pool_destroy(p);
 }
 
+static void test_torrent_packets(void)
+{
+	/* uTP SYN of libtorrent (extension bits) and of libutp, as they go out */
+	uint8_t syn[20] = { 0x41, 0, 0x5a, 0x11, 1, 2, 3, 4, 0, 0, 0, 0, 0, 0x10, 0, 0, 0, 1, 0, 0 };
+	uint8_t ext[30] = { 0x41, 2, 0x5a, 0x11, 1, 2, 3, 4, 0, 0, 0, 0, 0, 0x10, 0, 0, 0, 1, 0, 0, 0, 8 };
+	uint8_t state[20] = { 0x21, 0, 0x5a, 0x11, 1, 2, 3, 4, 0, 0, 9, 9, 0, 0x10, 0, 0, 0, 1, 0, 1 };
+	uint8_t trk[16] = { 0, 0, 4, 0x17, 0x27, 0x10, 0x19, 0x80, 0, 0, 0, 0, 7, 7, 7, 7 };
+	CHECK(orch_torrent_packet(syn, 20, true));
+	CHECK(orch_torrent_packet(ext, 30, true));
+	CHECK(orch_torrent_packet(state, 20, true));
+	CHECK(orch_torrent_packet(trk, 16, true));
+	CHECK(orch_torrent_packet((const uint8_t *)"d1:ad2:id20:abcdefghij0123456789e1:q4:ping1:t2:aa1:y1:qe", 56, true));
+	CHECK(orch_torrent_packet((const uint8_t *)"\x13" "BitTorrent protocol12345678", 28, false));
+	/* the same bytes over the other transport, a game and a voice packet are none */
+	CHECK(!orch_torrent_packet(syn, 20, false));
+	CHECK(!orch_torrent_packet((const uint8_t *)"\x13" "BitTorrent protocol12345678", 28, true));
+	uint8_t game[20] = { 0x41, 0, 0x5a, 0x11, 1, 2, 3, 4, 5, 6, 7, 8, 0, 0x10, 0, 0, 0, 1, 0, 0 };
+	uint8_t voice[74] = { 0, 1, 0, 70 };
+	uint8_t wg[148] = { 1 };
+	CHECK(!orch_torrent_packet(game, 20, true));
+	CHECK(!orch_torrent_packet(voice, 74, true));
+	CHECK(!orch_torrent_packet(wg, 148, true));
+	CHECK(!orch_torrent_packet(syn, 19, true));
+	CHECK(!orch_torrent_packet(NULL, 0, true));
+	ext[21] = 40; /* the extension would leave the packet */
+	CHECK(!orch_torrent_packet(ext, 30, true));
+}
+
 int main(void)
 {
+	test_torrent_packets();
 	test_closed_servers_do_not_take_a_proven_lock();
 	test_the_second_name_of_a_video_server();
 	test_an_early_probe_is_no_drop();
