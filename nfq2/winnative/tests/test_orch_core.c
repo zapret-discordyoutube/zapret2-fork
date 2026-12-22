@@ -1528,8 +1528,106 @@ static void test_torrent_packets(void)
 	CHECK(!orch_torrent_packet(ext, 30, true));
 }
 
+/* the page and the pictures of one site in two clouds, the second one cut by volume (elementagames.com 2026-12-22) */
+static char part_from[64], part_host[64];
+static int part_n;
+static void part_cb(void *ud, const orch_event *ev)
+{
+	(void)ud;
+	if (ev->kind != ORCH_EV_PART) return;
+	part_n++;
+	snprintf(part_host, sizeof(part_host), "%s", ev->host);
+	snprintf(part_from, sizeof(part_from), "%s", ev->from);
+}
+
+static void test_a_part_of_a_site_in_another_cloud(void)
+{
+	const char *site = "game.com", *page = "www.game.com", *cdn = "s.game.com", *N1 = "43.169.0.0/16", *N2 = "13.33.0.0/16";
+	orch_pool *p = pool_new(20, 0);
+	part_n = 0;
+	orch_pool_set_event_cb(p, part_cb, NULL);
+	CHECK(!orch_part(p, site, cdn));
+	/* the page loads with s3 (a big answer), the pictures are cut with s4 */
+	orch_part_ok(p, site, page, N1, 3, true, 1); orch_report_proof(p, site, 3, true, ORCH_PROOF_BIG, 1);
+	CHECK(orch_part_fail(p, site, cdn, N2, 4, ORCH_PROOF_CUT, 2));
+	CHECK(part_n == 1 && !strcmp(part_host, cdn) && !strcmp(part_from, site));
+	CHECK(orch_part(p, site, cdn) && !strcmp(orch_part(p, site, cdn), cdn));
+	CHECK(!orch_part(p, site, page) && !orch_part(p, site, site) && !orch_part(p, site, NULL));
+	orch_report_proof(p, cdn, 4, false, ORCH_PROOF_CUT, 2);
+	/* the page keeps its lock, whatever fails for the pictures */
+	for (int i = 0; i < 3; i++) orch_report_proof(p, site, 3, true, ORCH_PROOF_BIG, 3 + i);
+	CHECK(orch_host_lock(p, site) == 3);
+	orch_report_proof(p, cdn, 3, false, ORCH_PROOF_CUT, 7);
+	CHECK(orch_host_lock(p, site) == 3 && orch_choose(p, site, 8) == 3);
+	int c = orch_choose(p, cdn, 8);
+	CHECK(c != 3 && c != 4);
+	/* a second proof makes no second part */
+	CHECK(!orch_part_fail(p, site, cdn, N2, 5, ORCH_PROOF_CUT, 9) && part_n == 1);
+	/* what the user forbade for the site is never taken for its part; lifted again when the user lifts it */
+	for (int i = 0; i < 20; i++) if (i != 7) orch_host_ban(p, site, i);
+	orch_part(p, site, cdn);
+	for (int i = 0; i < 10; i++) CHECK(orch_choose(p, cdn, 10 + i) == 7);
+	/* forgetting the site forgets the part */
+	orch_host_reset(p, site);
+	CHECK(!orch_part(p, site, cdn));
+	orch_pool_destroy(p);
+}
+
+static void test_a_part_needs_a_proof(void)
+{
+	const char *site = "big.com", *a = "a.big.com", *b = "b.big.com", *N1 = "1.1.0.0/16", *N2 = "2.2.0.0/16";
+	orch_pool *p = pool_new(20, 0);
+	/* the same network: one cloud, one filter */
+	orch_part_ok(p, site, a, N1, 3, true, 1);
+	orch_report(p, site, 3, true, 1);
+	CHECK(!orch_part_fail(p, site, b, N1, 3, ORCH_PROOF_CUT, 2));
+	/* ordinary failures: only the third in a row of what works for the other name */
+	CHECK(!orch_part_fail(p, site, b, N2, 3, ORCH_PROOF_NONE, 3));
+	CHECK(!orch_part_fail(p, site, b, N2, 3, ORCH_PROOF_SILENT, 4));
+	orch_part_ok(p, site, b, N2, 3, false, 5);             /* it opened: the count starts again */
+	CHECK(!orch_part_fail(p, site, b, N2, 3, ORCH_PROOF_NONE, 6));
+	CHECK(!orch_part_fail(p, site, b, N2, 3, ORCH_PROOF_NONE, 7));
+	CHECK(!orch_part_fail(p, site, b, N2, 9, ORCH_PROOF_NONE, 7)); /* s9 works nowhere: no difference between the names */
+	CHECK(!orch_part_fail(p, site, b, N2, 3, ORCH_PROOF_HOLD, 8)); /* the address or the line is down */
+	CHECK(orch_part_fail(p, site, b, N2, 3, ORCH_PROOF_NONE, 9));
+	/* a broken connection at once, an old success not at all */
+	CHECK(orch_part_fail(p, site, "c.big.com", N2, 3, ORCH_PROOF_BROKEN, 10));
+	CHECK(!orch_part_fail(p, site, "d.big.com", N2, 3, ORCH_PROOF_CUT, 10 + ORCH_SERVER_FRESH_S + 1));
+	/* the user's lock is for the whole site */
+	orch_load_user_lock(p, site, 5);
+	CHECK(!orch_part(p, site, b));
+	/* never more than a handful */
+	orch_part_ok(p, "many.com", "x.many.com", N1, 3, true, 1);
+	orch_report(p, "many.com", 3, true, 1);
+	int made = 0;
+	for (int i = 0; i < 40; i++) { char n[32]; snprintf(n, sizeof(n), "h%d.many.com", i); made += orch_part_fail(p, "many.com", n, N2, 3, ORCH_PROOF_CUT, 2); }
+	CHECK(made == ORCH_PARTS_MAX);
+	orch_pool_destroy(p);
+}
+
+/* s.elementagames.com 2026-12-22: a small answer first, then the picture; and what carries one site of a cloud goes first on
+ * the next one cut there */
+static void test_small_answers_leave_the_question_open(void)
+{
+	orch_pool *p = pool_new(20, 0);
+	orch_report_proof(p, "cdn.org", 0, false, ORCH_PROOF_CUT, 1);
+	int c = orch_choose(p, "cdn.org", 2);
+	orch_report(p, "cdn.org", c, true, 3);
+	CHECK(orch_choose(p, "cdn.org", 10) == c); /* kept until a big answer decides */
+	CHECK(orch_host_lock(p, "cdn.org") == -1);
+	orch_report_proof(p, "cdn.org", c, false, ORCH_PROOF_CUT, 11);
+	CHECK(orch_choose(p, "cdn.org", 20) != c);
+	orch_note_net_big(p, "13.33.0.0/16", 15, true);
+	orch_report_proof(p, "new.org", 0, false, ORCH_PROOF_CUT, 30);
+	CHECK(orch_choose_net(p, "new.org", "13.33.0.0/16", 31) == 15);
+	orch_pool_destroy(p);
+}
+
 int main(void)
 {
+	test_a_part_of_a_site_in_another_cloud();
+	test_a_part_needs_a_proof();
+	test_small_answers_leave_the_question_open();
 	test_torrent_packets();
 	test_a_quick_lock_is_not_probed();
 	test_closed_servers_do_not_take_a_proven_lock();

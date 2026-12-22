@@ -33,7 +33,9 @@ enum orch_event_kind {
 	ORCH_EV_SERVER,        /* one server of the site does not open while others do: it gets a search of its own (from: the
 	                        * server, n: failures in a row there; see orch_server) */
 	ORCH_EV_LATE,          /* a failure taken back: the server answered after the verdict (orch_report_late) */
-	ORCH_EV_RELOCK         /* a lock dropped a moment ago is back (n 1: the server answered after all, 0: the line stood) */
+	ORCH_EV_RELOCK,        /* a lock dropped a moment ago is back (n 1: the server answered after all, 0: the line stood) */
+	ORCH_EV_PART           /* a part of a site with servers of its own is learned apart from now on (host: the part, from: the
+	                        * site, n 1: a stream cut by volume was the proof, 0: failures; see orch_part) */
 };
 
 typedef struct {
@@ -113,6 +115,23 @@ bool orch_server_held(const orch_pool *p);
 void orch_unlock_facts(const orch_pool *p, int *ok, int *held);
 /* the server the last orch_server() named has a memory of its own */
 bool orch_server_apart(orch_pool *p, const char *host);
+/* One site, two clouds: silverpalace.elementagames.com is a page on 43.169.37.106, its pictures and scripts come from
+ * s.elementagames.com, which is CloudFront, and the provider cuts CloudFront by volume and nothing else (owner 2026-12-22,
+ * «некоторые сайты не грузят»). Both were learned as elementagames.com: what carried the page counted as "worked here" for the
+ * pictures, got the lock and was cut at 28 KB again and again, and a new page load started the circle once more. So a full name
+ * on a network of its own gets a memory of its own, kept on disk like any site, once there is a proof that the two differ:
+ *  - its stream is cut by volume while another name of the site on another network carried a big answer;
+ *  - the strategy that works for the other name there breaks here;
+ *  - or three failures in a row here of what works there.
+ * orch_part: the name to learn this connection under, NULL when it is the site itself. orch_part_ok: a success of full on the
+ * network net. orch_part_fail: called before a failure is reported; true: the part was just made, the failure is its own */
+const char *orch_part(orch_pool *p, const char *site, const char *full);
+void orch_part_ok(orch_pool *p, const char *site, const char *full, const char *net, int idx, bool big, double now);
+bool orch_part_fail(orch_pool *p, const char *site, const char *full, const char *net, int idx, int proof, double now);
+#define ORCH_PART_FAILS 3
+#define ORCH_PARTS_MAX 8
+/* this strategy carried an answer past the volume cut on this server network: goes first on other sites cut there */
+void orch_note_net_big(orch_pool *p, const char *net, int idx, bool big);
 /* a video server under its second name: rr5---sn-u15hn5-58.c.youtube.com (the first one is googlevideo.com) */
 bool orch_is_youtube_video(const char *host);
 /* a TLS alert as the first answer, to a strategy that has opened this site many times: the server itself refuses (doh.sb in a

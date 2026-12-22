@@ -452,7 +452,7 @@ static void json_str(char *dst, size_t size, const char *s)
 
 static void on_event(void *ud, const orch_event *ev)
 {
-	static const char *names[] = { "choose", "success", "fail", "lock", "unlock", "dpi_changed", "reset", "faster", "server", "late", "relock" };
+	static const char *names[] = { "choose", "success", "fail", "lock", "unlock", "dpi_changed", "reset", "faster", "server", "late", "relock", "part" };
 	char host[ORCH_HOST_MAX * 2], strat[ORCH_ID_MAX * 2], line[1000];
 	(void)ud;
 	if (quiet_now) return;
@@ -534,6 +534,8 @@ static void on_event(void *ud, const orch_event *ev)
 			len += snprintf(line + len, sizeof(line) - len, ",\"sni\":\"%s\"", s);
 		}
 	}
+	if (ev->kind == ORCH_EV_PART && report_conn && len > 0 && (size_t)len < sizeof(line))
+		len += snprintf(line + len, sizeof(line) - len, ",\"ip\":\"%s\",\"net\":\"%s\"", report_conn->ip, report_conn->net);
 	if (len > 0 && (size_t)len < sizeof(line) - 1) { line[len] = '}'; line[len + 1] = 0; }
 	if (ev->kind != ORCH_EV_CHOOSE) DLOG("orchestra: %s\n", line);
 	/* a choice is written only while a site is being learned (a locked site emits none), with its reason */
@@ -552,7 +554,7 @@ static void on_event(void *ud, const orch_event *ev)
 			for (int i = 0; i < npools; i++)
 				if (!strcmp(orch_pool_key(pools[i]), ev->pool)) orch_store_forget(pools[i], ev->host);
 			break;
-		case ORCH_EV_SERVER: break;
+		case ORCH_EV_SERVER: case ORCH_EV_PART: break;
 		case ORCH_EV_RELOCK: if (counters.unlocks) counters.unlocks--; break;
 	}
 }
@@ -1364,6 +1366,40 @@ static void line_tick(void)
 	if (orch_line_over(&line_state, now_wall(), &seconds, &held)) line_event("line_up", held, 0, seconds);
 }
 
+/* the full name of the connection as a site of its own ("s.elementagames.com", with the tag of IPv6), false for a site known by
+ * its address or a video server: those are told apart by address already (orch_server) */
+static bool part_key(char *dst, size_t size, const char *key, const char *full)
+{
+	size_t l = 0, kl = strlen(key), tl = sizeof(ORCH_V6_TAG) - 1;
+	*dst = 0;
+	if (!full || !*full || !kl || strchr(key, '/') || is_video_site(key)) return false;
+	bool v6 = kl > tl && !strcmp(key + kl - tl, ORCH_V6_TAG);
+	if (strlen(full) + tl >= size) return false;
+	for (; full[l]; l++) dst[l] = (char)tolower((unsigned char)full[l]);
+	while (l && dst[l - 1] == '.') l--;
+	snprintf(dst + l, size - l, "%s", v6 ? ORCH_V6_TAG : "");
+	return true;
+}
+
+/* the part of the site learned apart, if there is one (orch_core.h orch_part) */
+static void key_part(orch_pool *pool, char *key, size_t size, const char *full)
+{
+	char name[ORCH_HOST_MAX];
+	const char *part = pool && part_key(name, sizeof(name), key, full) ? orch_part(pool, key, name) : NULL;
+	if (part) snprintf(key, size, "%s", part);
+}
+
+/* before a verdict: a success tells the core which name of the site works on which network, a failure may show that this
+ * name has to be learned apart; the verdict goes there then */
+static void conn_part(oconn *c, bool success, bool big, int proof)
+{
+	char name[ORCH_HOST_MAX];
+	key_part(c->op->pool, c->host, sizeof(c->host), c->sni);
+	if (!part_key(name, sizeof(name), c->host, c->sni)) return;
+	if (success) orch_part_ok(c->op->pool, c->host, name, c->net, c->strat, big, now_wall());
+	else if (orch_part_fail(c->op->pool, c->host, name, c->net, c->strat, proof, now_wall())) snprintf(c->host, sizeof(c->host), "%s", name);
+}
+
 static void conn_finish(oconn *c, bool success, const char *why)
 {
 	if (c->done || c->strat < 0 || !c->op || !c->op->pool) return;
@@ -1418,6 +1454,7 @@ static void conn_finish(oconn *c, bool success, const char *why)
 	else if (!success && !strcmp(why, "dpi_redirect"))
 		proof = ORCH_PROOF_REDIRECT;
 	if (down) proof = ORCH_PROOF_HOLD;
+	if (!down) conn_part(c, success, proof == ORCH_PROOF_BIG, proof);
 	/* how the site is blocked: the pool learns strategies per kind of block, not only per site */
 	if (!success && !down)
 	{
@@ -1447,6 +1484,7 @@ static void conn_finish(oconn *c, bool success, const char *why)
 	/* a failure kept for its server says nothing about the network either: one closed server of 74.125.0.0/16 sent all the video
 	 * servers of that /16 away from the lock (win10 2026-12-22, a server that worked got a strange strategy and failed) */
 	if (c->net[0] && !(!success && orch_server_held(c->op->pool))) orch_note_net(c->op->pool, c->net, c->strat, success, now_wall());
+	if (c->net[0] && (proof == ORCH_PROOF_BIG || proof == ORCH_PROOF_CUT)) orch_note_net_big(c->op->pool, c->net, c->strat, proof == ORCH_PROOF_BIG);
 	if (!success && !c->in_data && !down) addr_blocked_check(c, silent);
 	else if (c->in_data) addr_silence(c, false); /* the address answered: it is open */
 	/* a small answer passes under the volume cut whatever the strategy, and the browser goes on using the
@@ -1684,8 +1722,11 @@ static void conn_late_fail(oconn *c, const char *why)
 	report_why = why;
 	report_in = c->in_bytes;
 	report_conn = c;
+	int proof = !strcmp(why, "client_alert_late") ? ORCH_PROOF_BROKEN : ORCH_PROOF_CUT;
+	conn_part(c, false, false, proof);
 	orch_server(c->op->pool, c->srv);
-	orch_report_proof(c->op->pool, c->host, c->strat, false, !strcmp(why, "client_alert_late") ? ORCH_PROOF_BROKEN : ORCH_PROOF_CUT, now_wall());
+	orch_report_proof(c->op->pool, c->host, c->strat, false, proof, now_wall());
+	if (c->net[0] && proof == ORCH_PROOF_CUT) orch_note_net_big(c->op->pool, c->net, c->strat, false);
 	if (c->net[0]) orch_note_net(c->op->pool, c->net, c->strat, false, now_wall());
 	report_why = NULL;
 	report_conn = NULL;
@@ -1734,7 +1775,9 @@ static void watch_packet(oconn *c, const struct dissect *dis, bool in)
 		if (c->in_bytes >= THROTTLE_HEAD + 4096)
 		{
 			c->watch = false;
+			conn_part(c, true, true, ORCH_PROOF_BIG);
 			orch_note_big(c->op->pool, c->host, c->strat);
+			if (c->net[0]) orch_note_net_big(c->op->pool, c->net, c->strat, true);
 		}
 	}
 	else
@@ -1765,7 +1808,7 @@ static void watch_packet(oconn *c, const struct dissect *dis, bool in)
 static void syn_key(char *dst, size_t size, const struct dissect *dis, bool in, char *ip, size_t ipsize, uint16_t *port);
 static struct syn_slot { char key[72]; char ip[48]; uint16_t port; char pool[32]; uint64_t t0, tl; int n; bool ok, sent;
 	/* the connection got a strategy that puts data into the SYN: no answer is its failure, not a closed address */
-	orch_pool *syn_pool; int syn_strat; char syn_host[ORCH_HOST_MAX]; char syn_app[48]; } syns[SYN_SLOTS];
+	orch_pool *syn_pool; int syn_strat; char syn_host[ORCH_HOST_MAX]; char syn_srv[64]; char syn_app[48]; } syns[SYN_SLOTS];
 
 /* addresses that answered a SYN lately: only on an address known to be alive is a SYN with the strategy's data that got
  * no answer the strategy's fault (the hosts relays 31.25.239.132 and others were dead for real, 2026-12-19) */
@@ -1804,6 +1847,7 @@ static void syn_mark(const struct dissect *dis, const oconn *c)
 			syns[i].syn_pool = c->op->pool;
 			syns[i].syn_strat = c->strat;
 			snprintf(syns[i].syn_host, sizeof(syns[i].syn_host), "%s", c->host);
+			snprintf(syns[i].syn_srv, sizeof(syns[i].syn_srv), "%s", c->srv);
 			snprintf(syns[i].syn_app, sizeof(syns[i].syn_app), "%s", c->app);
 			return;
 		}
@@ -1875,6 +1919,9 @@ static void syn_scan(void)
 			 * learns it from this line and does not look for another address either) */
 			report_why = "syn_broken";
 			report_in = 0;
+			/* its own server: without this the failure went to the server of whatever connection was judged before (owner's log
+			 * 2026-12-22 15:56:00: elementagames.com "does not open on" a YouTube address) */
+			orch_server(s->syn_pool, s->syn_srv);
 			orch_report_proof(s->syn_pool, s->syn_host, s->syn_strat, false, ORCH_PROOF_BROKEN, now_wall());
 			report_why = NULL;
 			char host[ORCH_HOST_MAX * 2], app[100], line[400];
@@ -2476,6 +2523,7 @@ static void orch_packet(oprofile *op, const t_lua_desync_context *ctx)
 		char key[ORCH_HOST_MAX];
 		bool syn_only = dis->tcp && (dis->tcp->th_flags & TH_SYN) && !dis->len_payload;
 		flow_key(key, sizeof(key), ct, dis, op->nld);
+		key_part(op->pool, key, sizeof(key), ct->hostname);
 		/* a bare SYN without a known name waits for the first data packet */
 		if (*key && !(syn_only && !(ct->hostname && *ct->hostname)))
 		{
@@ -2557,6 +2605,7 @@ static void orch_packet(oprofile *op, const t_lua_desync_context *ctx)
 		char key[ORCH_HOST_MAX];
 		c->cached_name = false;
 		flow_key(key, sizeof(key), ct, dis, op->nld);
+		key_part(op->pool, key, sizeof(key), ct->hostname);
 		if (*key && strcmp(key, c->host))
 		{
 			snprintf(c->host, sizeof(c->host), "%s", key);

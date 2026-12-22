@@ -54,6 +54,9 @@ typedef struct host {
 	uint32_t ok_ring[8]; /* the last servers of the site that answered (hashes of orch_server), this run */
 	uint8_t ok_pos;
 	uint8_t lone;        /* failures of the lock kept for their own servers since its last success */
+	/* the full names of the site that answered lately, each with its server network and strategy (orch_part), this run */
+	struct { uint32_t name; char net[48]; double t; int idx; bool big; uint8_t bad; } names[8];
+	uint8_t parts;
 	double sil_t;        /* the last silent failure (ORCH_PROOF_SILENT) */
 	int undo_idx;        /* the lock dropped by failures in a row, when, its successes and those failures (orch_report_late) */
 	int undo_fails;
@@ -623,6 +626,13 @@ void orch_note_net(orch_pool *p, const char *net, int idx, bool success, double 
 	if (success) h->ok[idx] += 1; else h->fail[idx] += 1;
 }
 
+void orch_note_net_big(orch_pool *p, const char *net, int idx, bool big)
+{
+	if (idx < 0 || idx >= p->n) return;
+	host_t *h = net_get(p, net, true);
+	if (h) h->big[idx] = big;
+}
+
 /* the record of one server of a site (orch_server) */
 #define SERVERS_MAX 400
 static host_t *srv_get(orch_pool *p, const char *host, bool create)
@@ -670,6 +680,93 @@ static uint32_t srv_hash(const char *s)
 	uint32_t v = 2166136261u;
 	while (*s) v = (v ^ (unsigned char)*s++) * 16777619u;
 	return v ? v : 1;
+}
+
+/* ---- a part of a site with servers of its own (orch_part) ---- */
+#define VETO 2 /* host_t.late: the user forbade it for the site, so for its part too (not saved as a ban of the part) */
+
+static int name_row(host_t *h, const char *full, bool create)
+{
+	uint32_t v = srv_hash(full);
+	int n = (int)(sizeof(h->names) / sizeof(*h->names));
+	for (int i = 0; i < n; i++) if (h->names[i].name == v) return i;
+	if (!create) return -1;
+	/* the place of a name that never answered, else of the oldest answer: a page of forty broken names must not push out the one
+	 * that works, it is the evidence */
+	int i = 0;
+	for (int k = 1; k < n; k++)
+		if (h->names[i].name && (!h->names[k].name || h->names[k].t < h->names[i].t)) i = k;
+	memset(&h->names[i], 0, sizeof(h->names[i]));
+	h->names[i].name = v;
+	h->names[i].idx = -1;
+	return i;
+}
+
+static bool part_allowed(const char *site, const char *full)
+{
+	return full && *full && strcmp(site, full) && !strchr(site, '/') && strlen(full) < ORCH_HOST_MAX;
+}
+
+const char *orch_part(orch_pool *p, const char *site, const char *full)
+{
+	if (!part_allowed(site, full)) return NULL;
+	host_t *part = host_get(p, full, false), *h;
+	if (!part || !host_grow(part, p->n)) return NULL;
+	if (!(h = host_get(p, site, false)) || !host_grow(h, p->n)) return part->name;
+	if (h->pinned && !part->pinned) return NULL; /* the user's own choice for the whole site */
+	for (int i = 0; i < p->n; i++)
+		if (h->banned[i]) part->late[i] = VETO;
+		else if (part->late[i] == VETO) part->late[i] = 0;
+	return part->name;
+}
+
+void orch_part_ok(orch_pool *p, const char *site, const char *full, const char *net, int idx, bool big, double now)
+{
+	host_t *h;
+	if (!net || !*net || !full || !*full || strchr(site, '/') || !(h = host_get(p, site, true))) return;
+	int i = name_row(h, full, true);
+	/* a big answer stays known: small ones after it (another strategy too) say nothing against it */
+	if (h->names[i].big && !big && now - h->names[i].t < ORCH_SERVER_FRESH_S && h->names[i].idx != idx) return;
+	h->names[i].big = big || (h->names[i].big && h->names[i].idx == idx);
+	h->names[i].idx = idx;
+	h->names[i].t = now;
+	h->names[i].bad = 0;
+	snprintf(h->names[i].net, sizeof(h->names[i].net), "%s", net);
+}
+
+bool orch_part_fail(orch_pool *p, const char *site, const char *full, const char *net, int idx, int proof, double now)
+{
+	host_t *h, *part;
+	if (!net || !*net || idx < 0 || idx >= p->n || proof == ORCH_PROOF_HOLD || !part_allowed(site, full)) return false;
+	if (!(h = host_get(p, site, false)) || h->pinned || h->parts >= ORCH_PARTS_MAX || host_get(p, full, false)) return false;
+	int own = name_row(h, full, true);
+	uint32_t v = srv_hash(full);
+	bool same = false, big = false;
+	for (int i = 0; i < (int)(sizeof(h->names) / sizeof(*h->names)); i++)
+	{
+		if (!h->names[i].name || h->names[i].name == v || h->names[i].idx < 0 || !strcmp(h->names[i].net, net) || now - h->names[i].t > ORCH_SERVER_FRESH_S) continue;
+		same = same || h->names[i].idx == idx;
+		big = big || h->names[i].big;
+	}
+	if (!same && !big) return false;
+	bool cut = proof == ORCH_PROOF_CUT;
+	if (same && h->names[own].bad < 255) h->names[own].bad++;
+	if (!(cut && big) && !(same && (cut || proof == ORCH_PROOF_BROKEN || proof == ORCH_PROOF_FAKE)) && h->names[own].bad < ORCH_PART_FAILS) return false;
+	if (!(part = host_get(p, full, true)) || !host_grow(part, p->n)) return false;
+	h->parts++;
+	/* what it is known to need: the strategy of its own big answer */
+	int good = h->names[own].big && h->names[own].idx != idx ? h->names[own].idx : -1;
+	if (good >= 0 && good < p->n) { part->ok[good] = 1; part->big[good] = 1; }
+	part->t = now;
+	if (cut) h->cut_seen = false; /* the cut was this part's, not the site's */
+	part->dirty = true;
+	p->changed = true;
+	if (p->cb)
+	{
+		orch_event ev = { ORCH_EV_PART, p->key, part->name, orch_strategy_id(p, idx), 0, 0, cut ? 1 : 0, h->name, 0, 0, 0, 0 };
+		emit_ev(p, &ev, part, idx);
+	}
+	return true;
 }
 
 static bool answered_before(const orch_pool *p, const host_t *h)
@@ -720,7 +817,7 @@ static int server_choose(orch_pool *p, host_t *h, host_t *s, const signed char *
 	int besti = -1;
 	for (int i = 0; i < p->n; i++)
 	{
-		if (h->banned[i] || i == p->off) continue;
+		if (h->banned[i] || h->late[i] == VETO || i == p->off) continue;
 		double v = (h->ok[i] + w * pool_mean(p, i)) / (h->ok[i] + h->fail[i] + w);
 		if (s->ok[i] >= 0.5f && s->miss[i] < 2) v += 1.5 * s->ok[i] / (s->ok[i] + s->fail[i]);
 		else if (s->fail[i] >= 0.5f || s->miss[i]) v -= 1.5 + 0.1 * fmin(5.0, s->fail[i]);
@@ -907,7 +1004,7 @@ static int choose_impl(orch_pool *p, const char *name, const char *net, const si
 		return p->off;
 	}
 	int avoid = -1;
-	if (h->lock >= 0 && h->lock < p->n && !h->banned[h->lock])
+	if (h->lock >= 0 && h->lock < p->n && !h->banned[h->lock] && h->late[h->lock] != VETO)
 	{
 		/* the lock never worked on this server network and failed there, while it is proven on the site: this
 		 * network chooses for itself and the lock stays for the others (twitch.tv 2026-12-19: fine on Fastly,
@@ -936,7 +1033,9 @@ static int choose_impl(orch_pool *p, const char *name, const char *net, const si
 	bool known = false;
 	/* an old success of a strategy that failed twice since proves nothing now (cdnx365.com 2026-12-19: one stale success
 	 * stopped the spread, four parallel connections got the same failing strategy, 15 tried in 3 minutes) */
-	for (int i = 0; i < p->n && !known; i++) known = h->ok[i] >= 0.5f && !h->banned[i] && h->miss[i] < 2 && h->ok[i] > h->fail[i];
+	/* (on a site cut by volume only a big answer means that something works: small ones pass under the cut whatever the strategy) */
+	for (int i = 0; i < p->n && !known; i++)
+		known = h->ok[i] >= 0.5f && !h->banned[i] && h->miss[i] < 2 && h->ok[i] > h->fail[i] && (!h->cut_seen || h->big[i]);
 	/* (failures in a row are not saved: after a restart 1 success against 7 failures looked "known" again and five
 	 * parallel connections of pic.cdnx365.com got the same strategy on 22.0.1.20; the saved counts decide) */
 	host_t *sib = host_sibling(p, h);
@@ -957,9 +1056,13 @@ static int choose_impl(orch_pool *p, const char *name, const char *net, const si
 	int besti = -1;
 	for (int i = 0; i < p->n; i++)
 	{
-		if (h->banned[i] || i == p->off || i == avoid) continue; /* "off" is not a way to reach the site, only a refusal */
+		if (h->banned[i] || h->late[i] == VETO || i == p->off || i == avoid) continue; /* "off" is not a way to reach the site, only a refusal */
 		double m = pool_mean(p, i);
-		double a = h->ok[i] + w * m, b = h->fail[i] + w * (1.0 - m);
+		/* only small answers so far on a site cut by volume: neither proven nor refused, the same as not tried yet. It keeps
+		 * its place, so the next big answer decides (s.elementagames.com 2026-12-22: the strategy that carries 255 KB there
+		 * loaded a 15 KB script first, went behind the untried ones for it and was not taken again for six minutes) */
+		bool open = h->cut_seen && !h->big[i] && h->fail[i] < 0.5f && !h->miss[i];
+		double a = (open ? 0 : h->ok[i]) + w * m, b = h->fail[i] + w * (1.0 - m);
 		/* greedy on the expected rate; sometimes a Thompson draw lets a less known strategy show itself */
 		double v = explore ? rnd_beta(p, a + 0.01, b + 0.01) : a / (a + b);
 		/* failed here and never worked here : behind everything not tried yet for this site,
@@ -977,11 +1080,13 @@ static int choose_impl(orch_pool *p, const char *name, const char *net, const si
 		}
 		if (h->cut_seen)
 		{
-			if (h->ok[i] >= 0.5f && !h->big[i]) v -= 0.3;
+			if (h->ok[i] >= 0.5f && !h->big[i] && !open) v -= 0.3;
 			v += 0.25 * fmin(1.0, p->s[i].gbig / 5.0);
+			/* it carried a big answer from the same server network, for whatever site */
+			if (nh && nh->big[i] && !h->miss[i]) v += 0.5;
 		}
 		/* not tried here yet and it works for this site over the other IP family: the filter is often the same */
-		bool fresh = h->ok[i] < 0.5f && h->fail[i] < 0.5f && !h->miss[i];
+		bool fresh = (h->ok[i] < 0.5f && h->fail[i] < 0.5f && !h->miss[i]) || open;
 		if (fresh && !known && plain_first(p, h, i)) v += 1.2;
 		else if (fresh && sibling_works(sib, i)) v += 0.35;
 		else if (fresh && has_nb && nb[i] > 0) v += 0.35;
@@ -1448,6 +1553,19 @@ bool orch_host_reset(orch_pool *p, const char *name)
 			p->nsrvs--;
 		}
 	HASH_DEL(p->hosts, h);
+	/* its parts too (orch_part) */
+	host_t *q, *qtmp;
+	HASH_ITER(hh, p->hosts, q, qtmp)
+	{
+		size_t lq = strlen(q->name);
+		if (lq > len + 1 && q->name[lq - len - 1] == '.' && !strcmp(q->name + lq - len, h->name))
+		{
+			recent_forget(p, q);
+			HASH_DEL(p->hosts, q);
+			emit(p, ORCH_EV_RESET, q, -1, 0);
+			host_free(q);
+		}
+	}
 	emit(p, ORCH_EV_RESET, h, -1, 0);
 	host_free(h);
 	return true;
