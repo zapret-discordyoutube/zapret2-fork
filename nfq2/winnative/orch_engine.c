@@ -61,6 +61,14 @@ void __real_lua_shutdown(void);
 /* a policer often lets the first ~16 KB go at full speed and caps the rest: from 16 KB to 64 KB (48 KB)
  * slower than THROTTLE_TAIL_MS (= under 24 KB/s) is throttling too */
 #define THROTTLE_HEAD 16384
+/* an answer proves that the strategy passes the volume cut only from here on. It was 16 KB, but the cut comes later on many
+ * networks: 2280 cuts in users' logs 2026-12-22, 77 % below 16 KB, 88 % below 28 KB, 95 % below 40 KB; at the owner's the
+ * pictures of s.elementagames.com stopped at 27-29 KB, and files of 20-23 KB gave the lock to a strategy that is cut there */
+#define CUT_MAX 40960
+/* no handshake is that large: a client whose request is shorter than REQ_MIN (curl, updaters) got its answer all the same */
+#define ANSWER_SURE 24576
+/* a program that has everything closes at once, one that waited for the rest of a frozen answer closes after its timeout */
+#define CLOSE_PROMPT_MS 1000
 /* a download speed is measured only over this much of an answer: a small one says more about the server than the path */
 #define SPEED_BYTES (48 * 1024)
 #define THROTTLE_TAIL_MS 2000
@@ -235,7 +243,7 @@ static bool tls_incomplete(const oconn *c)
 static bool answered(const oconn *c)
 {
 	/* tls_off means "not TLS, any answer counts" - only for a connection that did not begin with a TLS hello */
-	return (c->tls_off && !c->tls_client) || c->in_after_req >= ANSWER_MIN;
+	return (c->tls_off && !c->tls_client) || c->in_after_req >= ANSWER_MIN || (c->tls_client && c->in_new > ANSWER_SURE);
 }
 static void tls_feed(oconn *c, uint32_t seq, const uint8_t *p, size_t len)
 {
@@ -1429,7 +1437,7 @@ static void conn_finish(oconn *c, bool success, const char *why)
 	/* an answer past the volume cut proves the strategy carries big answers; a stream cut by volume
 	 * proves it does not (the TSPU cuts foreign hosts after ~16 KB) */
 	int proof = ORCH_PROOF_NONE;
-	if (success && c->in_bytes >= THROTTLE_HEAD) proof = ORCH_PROOF_BIG;
+	if (success && c->in_bytes >= CUT_MAX) proof = ORCH_PROOF_BIG;
 	else if (!success && c->in_bytes >= THROTTLE_HEAD * 3 / 4 && (!strcmp(why, "cut") || !strcmp(why, "throttled")))
 		proof = ORCH_PROOF_CUT;
 	/* a request left with no answer when nothing came after the handshake: the filter let the handshake
@@ -1772,7 +1780,7 @@ static void watch_packet(oconn *c, const struct dissect *dis, bool in)
 		if (in_fresh(c, ntohl(dis->tcp->th_seq), (uint32_t)dis->len_payload)) { c->t_wait_ms = 0; c->spoke_last = true; }
 		tls_feed(c, ntohl(dis->tcp->th_seq), dis->data_payload, dis->len_payload);
 		/* it carried the page past the cut: the strategy passes the volume block here */
-		if (c->in_bytes >= THROTTLE_HEAD + 4096)
+		if (c->in_bytes >= CUT_MAX)
 		{
 			c->watch = false;
 			conn_part(c, true, true, ORCH_PROOF_BIG);
@@ -2135,7 +2143,7 @@ static void purge(time_t now)
 				if (!c->watch || !c->t_last_in_ms || ms - c->t_last_in_ms < QUIET_MS) continue;
 				/* the answer stopped inside a TLS record, or the browser asked and got nothing, with the
 				 * total in the cut zone: frozen by volume after the "success" */
-				if (in_cut_zone(c) && tls_incomplete(c)) conn_late_fail(c, "cut_late");
+				if (c->in_bytes >= THROTTLE_HEAD * 3 / 4 && c->in_bytes < CUT_MAX && tls_incomplete(c)) conn_late_fail(c, "cut_late");
 				else if (in_cut_zone(c) && c->t_wait_ms && ms - c->t_wait_ms >= QUIET_MS)
 					conn_late_fail(c, "stalled_late");
 				else if (ms - c->t_last_in_ms >= 60000) c->watch = false; /* an idle keep-alive: nothing to judge */
@@ -2767,6 +2775,14 @@ static void orch_packet(oprofile *op, const t_lua_desync_context *ctx)
 			if (sibling_answered(c, now_ms())) conn_finish(c, false, "retrans");
 			/* the browser closed before a complete answer : no verdict (see conn_drop) */
 			else if (!c->in_data || tls_incomplete(c)) conn_drop(c);
+			/* it has the whole answer, asks nothing more and leaves: that is a success, and nobody will say it later. The record
+			 * lives as long as the engine's own connection entry, the next connection often gets the same one within the 4 s of
+			 * silence, so launchers, updaters and curl taught the orchestrator nothing (owner's PC 2026-12-22: five pages of
+			 * www.ncei.noaa.gov, 34 KB each, no verdict, five different strategies). Where the volume cut may
+			 * come, a stream frozen at the end of a record looks the same, but there the program waits for the rest first */
+			else if (!c->t_wait_ms && !c->tls_off && answered(c) && (c->in_bytes < THROTTLE_HEAD * 3 / 4 || c->in_bytes >= CUT_MAX ||
+			         now_ms() - c->t_last_in_ms < CLOSE_PROMPT_MS))
+				conn_finish(c, true, "client_closed");
 		}
 		else if (dis->len_payload)
 		{
