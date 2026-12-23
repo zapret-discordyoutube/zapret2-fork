@@ -136,7 +136,7 @@ if [ "$WN_ENGINE" = winws2 ]; then
 	$TRIPLE-clang $(echo "$CFLAGS" | sed 's/-flto//') -DSQLITE_THREADSAFE=1 -DSQLITE_OMIT_LOAD_EXTENSION -DSQLITE_DQS=0 -DSQLITE_DEFAULT_MEMSTATUS=0 \
 		-w -c "$SQLITE_DIR/sqlite3.c" -o "$OBJ/winnative_sqlite3.o"
 	$TRIPLE-clang $CFLAGS -include "$W/compat.h" -I"$W/include" -Iwindows -I. -I"$W" -c "$W/orch_engine.c" -o "$OBJ/winnative_orch_engine.o"
-	WRAP="$WRAP -Wl,--wrap=lua_instance_cutoff_check -Wl,--wrap=lua_shutdown -Wl,--wrap=lua_init -Wl,--wrap=win_sandbox"
+	WRAP="$WRAP -Wl,--wrap=lua_instance_cutoff_check -Wl,--wrap=lua_shutdown -Wl,--wrap=lua_init -Wl,--wrap=win_sandbox -Wl,--wrap=lua_dlog_error"
 	# a closed server address replaced by a working one of the same operator (redirect.c, WN_REDIRECT)
 	$TRIPLE-clang $CFLAGS -Iwindows -c "$W/redirect.c" -o "$OBJ/winnative_redirect.o"
 	$TRIPLE-clang $CFLAGS -c "$W/redirect_core.c" -o "$OBJ/winnative_redirect_core.o"

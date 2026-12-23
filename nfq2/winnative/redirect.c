@@ -140,6 +140,7 @@ extern uint32_t wn_rst_seq, wn_rst_ack;
 bool windivert_send(const uint8_t *packet, size_t len, const WINDIVERT_ADDRESS *wa);
 
 void orch_voice_hook(const uint8_t *pkt, size_t len, bool out);
+void orch_call_end(void);
 void orch_chat_hook(const uint8_t *pkt, size_t len, bool out);
 
 static void send_reset(const char *ifin, const uint8_t *pkt, size_t len)
@@ -182,6 +183,7 @@ uint8_t __wrap_dpi_desync_packet(uint32_t fwmark, const char *ifin, const char *
 	orch_voice_hook(data_pkt, len_pkt, ifout && *ifout);
 	orch_chat_hook(data_pkt, len_pkt, ifout && *ifout);
 	uint8_t v = redirect_packet(fwmark, ifin, ifout, data_pkt, len_pkt, mod_pkt, len_mod_pkt);
+	orch_call_end();
 	if (wn_rst_want)
 	{
 		wn_rst_want = false;

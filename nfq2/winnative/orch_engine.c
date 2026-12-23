@@ -51,6 +51,7 @@ bool __real_lua_instance_cutoff_check(lua_State *L, const t_lua_desync_context *
 bool __real_win_sandbox(void);
 bool __real_lua_init(void);
 void __real_lua_shutdown(void);
+void __real_lua_dlog_error(void);
 
 #define ORCH_FUNC "orchestra"
 /* seconds of silence before a connection is judged */
@@ -3299,26 +3300,74 @@ static void orch_packet(oprofile *op, const t_lua_desync_context *ctx)
 	purge(time(NULL));
 }
 
+/* The strategy function running right now: a Lua error names it. User reports of 2026-12-23 had «ip_ttl and ip6_ttl
+ * require valid value» without a word about which of 800 strategies had failed and what it was given. */
+static const t_lua_desync_context *run_ctx;
+
+static bool runs(const t_lua_desync_context *ctx, bool cut)
+{
+	run_ctx = cut ? NULL : ctx;
+	return cut;
+}
+
+/* the packet is done (redirect.c): an error after it comes from a timer, not from the last function */
+void orch_call_end(void) { run_ctx = NULL; }
+
+void __wrap_lua_dlog_error(void)
+{
+	static const struct func_list *last;
+	static uint64_t last_ms;
+	const t_lua_desync_context *ctx = run_ctx;
+	const struct func_list *f = NULL;
+	unsigned n = 0;
+
+	run_ctx = NULL;
+	size_t text_len = 0;
+	const char *text = lua_isstring(params.L, -1) ? lua_tolstring(params.L, -1, &text_len) : NULL;
+	if (text && text_len >= 9 && !strcmp(text + text_len - 9, "INTERRUPT"))
+	{
+		/* the engine was asked to stop while Lua ran (lua.c): an ordinary stop, it looked like a failure in every report */
+		lua_pop(params.L, 1);
+		return;
+	}
+	__real_lua_dlog_error();
+	if (!ctx || !ctx->dp || !ctx->dis) return;
+	LIST_FOREACH(f, &ctx->dp->lua_desync, next)
+		if (++n == ctx->func_n) break;
+	if (!f || (f == last && now_ms() - last_ms < 60000)) return;
+	last = f;
+	last_ms = now_ms();
+
+	char line[700];
+	size_t len = (size_t)snprintf(line, sizeof(line), "%s", f->func);
+	const struct str2_list *a;
+	LIST_FOREACH(a, &f->args, next)
+		if (len < sizeof(line))
+			len += (size_t)snprintf(line + len, sizeof(line) - len, ":%s%s%s", a->str1, a->str2 ? "=" : "", a->str2 ? a->str2 : "");
+	DLOG_ERR("LUA ERROR in %s | %s ipv%c %s, headers %zu, data %zu\n", line, ctx->incoming ? "in" : "out", ctx->dis->ip6 ? '6' : '4',
+		ctx->dis->tcp ? "tcp" : ctx->dis->udp ? "udp" : "other", ctx->dis->len_l3 + ctx->dis->len_l4, ctx->dis->len_payload);
+}
+
 bool __wrap_lua_instance_cutoff_check(lua_State *L, const t_lua_desync_context *ctx, bool bIn)
 {
 	oprofile *op = ctx->dp ? profile_get(ctx->dp) : NULL;
 	if (!op || !op->orch_n || ctx->func_n < op->orch_n || ctx->func_n > op->nfunc)
-		return __real_lua_instance_cutoff_check(L, ctx, bIn);
+		return runs(ctx, __real_lua_instance_cutoff_check(L, ctx, bIn));
 	if (ctx->func_n == op->orch_n)
 	{
 		uint64_t t0 = now_us();
 		wn_lag_hook = engine_lag;
 		orch_packet(op, ctx);
 		orch_us += now_us() - t0;
-		return __real_lua_instance_cutoff_check(L, ctx, bIn);
+		return runs(ctx, __real_lua_instance_cutoff_check(L, ctx, bIn));
 	}
 	if (op->dns_drop_n && ctx->func_n == op->dns_drop_n)
-		return ctx->dis != dns_drop_dis || !dns_drop_dis ? true : __real_lua_instance_cutoff_check(L, ctx, bIn);
+		return runs(ctx, ctx->dis != dns_drop_dis || !dns_drop_dis ? true : __real_lua_instance_cutoff_check(L, ctx, bIn));
 	int idx = op->strat_of[ctx->func_n];
 	oconn *c = NULL;
 	if (ctx->ctrack) HASH_FIND_PTR(conns, &ctx->ctrack, c);
 	if (idx < 0 || !c || c->strat != idx) return true;
-	return __real_lua_instance_cutoff_check(L, ctx, bIn);
+	return runs(ctx, __real_lua_instance_cutoff_check(L, ctx, bIn));
 }
 
 /* profiles and saved knowledge are loaded at start, not on the first packet of a profile */
