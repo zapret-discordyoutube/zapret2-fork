@@ -369,6 +369,16 @@ bool orch_storm_open(const char *key, double now, int *say);
 /* the server sent data on a connection of key */
 void orch_storm_answer(const char *key);
 
+/* Connections that end with no verdict: a short answer, a program that left early, a server that refused the connection
+ * itself. One is nothing, a site that never gets a verdict learns nothing and no line of the log said why (users' logs
+ * 2026-12-22: 1.2 % of the sites, up to hundreds of tries). Returns how many there were since the last line when it is time
+ * for one: ORCH_UNJUDGED_N in a row, then at most every ORCH_UNJUDGED_SAY_S; else 0. key: the pool and the site */
+#define ORCH_UNJUDGED_N 4
+#define ORCH_UNJUDGED_SAY_S 600.0
+int orch_unjudged(const char *key, double now);
+/* the site got a verdict: the row starts anew */
+void orch_judged(const char *key);
+
 /* bytes the server acknowledges beyond what the browser can have sent: they are a fake of the strategy. first and end: seq
  * of the browser's first data and of the end of what the engine has seen from it; hello: the size of the browser's TLS
  * hello by its own header (0 unknown). The engine may have seen only the first packet of the hello, the server

@@ -125,6 +125,7 @@ typedef struct oconn_s {
 	struct timespec t_start;   /* a ctrack freed and allocated again at the same address is another connection */
 	oprofile *op;
 	char host[ORCH_HOST_MAX];
+	bool name_undone;            /* quiet_name_undo is done */
 	bool cached_name;            /* chosen on a bare SYN by a name of the address cache: re-keyed by the first data */
 	int strat;                 /* -1 not chosen yet */
 	bool done;                 /* outcome reported */
@@ -309,6 +310,7 @@ static const struct oconn_s *report_conn;
 /* the SYN with a strategy's data that nobody answered (syn_scan): there is no connection to describe its failure by */
 static const char *report_syn_sni, *report_syn_ip, *report_syn_app;
 static uint16_t report_syn_port;
+static bool report_guess;        /* the site of a «choose» event is a guess by the address, the program has said nothing yet */
 static const char *report_app;   /* the program of the connection a «choose» event is about */
 /* programs whose connections are bypassed but neither learned nor logged: the GUI's own checks of hosts relays and
  * addresses (owner's log 2026-12-19: 103 of 172 failures were zapret.exe probing dead relays; each one taught the
@@ -601,6 +603,8 @@ static void on_event(void *ud, const orch_event *ev)
 	json_str(strat, sizeof(strat), ev->strategy ? ev->strategy : "");
 	int len = snprintf(line, sizeof(line), "{\"t\":%.0f,\"ev\":\"%s\",\"pool\":\"%s\",\"host\":\"%s\",\"strategy\":\"%s\",\"ok\":%.2f,\"fail\":%.2f,\"n\":%d",
 		now_wall(), names[ev->kind], ev->pool, host, strat, ev->ok, ev->fail, ev->n);
+	if (report_guess && ev->kind == ORCH_EV_CHOOSE && len > 0 && (size_t)len < sizeof(line))
+		len += snprintf(line + len, sizeof(line) - len, ",\"guess\":1");
 	/* the lock moved to a faster strategy, or a probe tries one: which one it beats and how fast both are here */
 	if (ev->from && len > 0 && (size_t)len < sizeof(line))
 	{
@@ -1317,10 +1321,22 @@ static const char *video_name(const char *name)
 	return orch_is_youtube_video(name) ? "googlevideo.com" : name;
 }
 
+/* a whole TLS hello with no name in it: the name of the connection table is the one of the address cache, some other site on
+ * the same server (hydra.exe on Cloudflare, users' logs 2026-12-22: 45 successes learned as «example.com») */
+static bool hello_without_name(const t_ctrack *ct, const struct dissect *dis)
+{
+	const uint8_t *p = dis->data_payload;
+	size_t len = dis->len_payload;
+	char name[256];
+	if (!dis->tcp) return false;
+	if (ct->reasm_client.size) { p = ct->reasm_client.packet; len = ct->reasm_client.size_present; }
+	return IsTLSClientHello(p, len, false) && !TLSHelloExtractHost(p, len, name, sizeof(name), false);
+}
+
 static void flow_key(char *key, size_t size, const t_ctrack *ct, const struct dissect *dis, int nld)
 {
 	bool named = ct->hostname && *ct->hostname && !ct->hostname_is_ip;
-	if (named && dis->len_payload && !l7_names_site(ct->l7proto)) named = false;
+	if (named && dis->len_payload && (!l7_names_site(ct->l7proto) || hello_without_name(ct, dis))) named = false;
 	if (named)
 	{
 		host_key(key, size, video_name(ct->hostname), nld);
@@ -1397,9 +1413,42 @@ static bool remote_is_local(const struct dissect *dis)
  * streamed answers (chatgpt.com) : counting them as failures pushed working strategies away
  * (owner log 2026-12-17: 23 "gave_up" and 26 "cut" of chatgpt.com). A real block is silence,
  * and "silent" already catches it after QUIET_S, before a browser gives up on a handshake. */
+static const char *judged_key(const oconn *c, char *key, size_t size)
+{
+	snprintf(key, size, "%s|%s", orch_pool_key(c->op->pool), c->host);
+	return key;
+}
+/* a site whose connections end with no verdict again and again: said once in a while, with the last one as the example */
+static void unjudged_say(const oconn *c, const char *why)
+{
+	char key[ORCH_HOST_MAX + 24];
+	if (c->quiet || c->udp || c->done || c->strat < 0 || !c->host[0] || !c->op || !c->op->pool) return;
+	int n = orch_unjudged(judged_key(c, key, sizeof(key)), now_wall());
+	if (!n) return;
+	char host[ORCH_HOST_MAX * 2], sni[ORCH_HOST_MAX * 2], app[100], strat[ORCH_ID_MAX * 2], line[1000];
+	json_str(host, sizeof(host), c->host);
+	json_str(sni, sizeof(sni), c->sni);
+	json_str(app, sizeof(app), c->app);
+	json_str(strat, sizeof(strat), orch_strategy_id(c->op->pool, c->strat));
+	snprintf(line, sizeof(line), "{\"t\":%.0f,\"ev\":\"unjudged\",\"pool\":\"%s\",\"host\":\"%s\",\"strategy\":\"%s\",\"ok\":0,\"fail\":0,\"n\":%d,\"why\":\"%s\",\"in\":%llu,\"out\":%llu,\"dur\":%ld,\"ip\":\"%s\",\"port\":%u,\"sni\":\"%s\",\"app\":\"%s\"}",
+		now_wall(), orch_pool_key(c->op->pool), host, strat, n, why, (unsigned long long)c->in_bytes, (unsigned long long)c->out_bytes,
+		c->t_out_ms ? (long)(now_ms() - c->t_out_ms) : -1, c->ip, (unsigned)c->port, sni, app);
+	DLOG("orchestra: %s\n", line);
+	orch_events_put(line);
+}
+
 static void conn_drop(oconn *c)
 {
+	/* opened and closed without a word: a spare connection of the browser, not worth a count */
+	if (c->out_data || c->in_data)
+		unjudged_say(c, !c->in_data ? "gave_up" : tls_incomplete(c) ? "left" : c->tls_client && !c->reqs ? "unused" : "short");
 	c->done = true;
+}
+
+/* the strategy has put its data into the SYN of this connection */
+static bool syn_touched(const oconn *c)
+{
+	return c->op && c->op->syn_touch && c->strat >= 0 && c->strat < c->op->nsyn_touch && c->op->syn_touch[c->strat];
 }
 
 /* no bypass to a Russian service's network (the home ipset): the provider's filter does not touch these */
@@ -1588,6 +1637,10 @@ static void conn_finish(oconn *c, bool success, const char *why)
 	}
 	c->done = true;
 	if (c->quiet) return;
+	{
+		char key[ORCH_HOST_MAX + 24];
+		orch_judged(judged_key(c, key, sizeof(key)));
+	}
 	/* the program never spoke here: the connection was joined in its middle (it was open before the engine started, or stood
 	 * idle until its entry was forgotten). The strategy did nothing to it and the record count began at a random byte:
 	 * bedrockservers.ru 2026-12-22, 155 "cut" answers of 48 bytes, the keep-alives of one old connection */
@@ -2600,6 +2653,18 @@ static void conn_where(oconn *c, const struct dissect *dis)
 	else if (dis->udp) c->port = ntohs(dis->udp->uh_dport);
 }
 
+/* the program's own check asks an address under a foreign name (example.com, orchestra.address_fallback), and the engine kept
+ * that name for the address for hours: the next connections of the browser, Steam, games to it were started and logged as
+ * «example.com» (63 people's logs, 2026-12-22). The name the address had before comes back, or none */
+static void quiet_name_undo(const oconn *c, const struct dissect *dis)
+{
+	ip_cache_item *it = ipcacheFind(&params.ipcache, dis->ip ? &dis->ip->ip_dst : NULL, dis->ip6 ? &dis->ip6->ip6_dst : NULL, NULL);
+	if (!it || !it->hostname) return;
+	free(it->hostname);
+	it->hostname = c->cached_name && c->sni[0] ? strdup(c->sni) : NULL;
+	it->hostname_is_ip = false;
+}
+
 static oconn *conn_get(const t_ctrack *ct, oprofile *op)
 {
 	oconn *c;
@@ -2877,8 +2942,9 @@ static void orch_packet(oprofile *op, const t_lua_desync_context *ctx)
 		bool syn_only = dis->tcp && (dis->tcp->th_flags & TH_SYN) && !dis->len_payload;
 		flow_key(key, sizeof(key), ct, dis, op->nld);
 		key_part(op->pool, key, sizeof(key), ct->hostname);
-		/* a bare SYN without a known name waits for the first data packet */
-		if (*key && !(syn_only && !(ct->hostname && *ct->hostname)))
+		/* a bare SYN without a known name waits for the first data packet, and so does any other packet without data: an old
+		 * connection seen for the first time (the engine was restarted) is no choice by a name of the address cache */
+		if (*key && (!dis->tcp || dis->len_payload || syn_only) && !(syn_only && !(ct->hostname && *ct->hostname)))
 		{
 			snprintf(c->host, sizeof(c->host), "%s", key);
 			c->cached_name = syn_only && !strchr(key, '/');
@@ -2893,6 +2959,7 @@ static void orch_packet(oprofile *op, const t_lua_desync_context *ctx)
 			if (ct->process_name) snprintf(c->app, sizeof(c->app), "%s", ct->process_name);
 #endif
 			report_app = c->app;
+			report_guess = c->cached_name;
 			orch_fresh++;
 			c->quiet = app_is_quiet(c->app);
 			quiet_now = c->quiet;
@@ -2946,11 +3013,13 @@ static void orch_packet(oprofile *op, const t_lua_desync_context *ctx)
 			}
 			quiet_now = false;
 			report_app = NULL;
+			report_guess = false;
 			/* QUIC is off for this site: its packets are dropped, there is nothing to judge */
 			if (c->strat >= 0 && c->strat == orch_pool_off(op->pool)) c->done = true;
 			else if (syn_only && c->strat >= 0 && op->syn_touch && c->strat < op->nsyn_touch && op->syn_touch[c->strat]) syn_mark(dis, c);
 		}
 	}
+	if (c->quiet && !c->name_undone && !in && dis->len_payload) { c->name_undone = true; quiet_name_undo(c, dis); }
 	/* the choice was made on a bare SYN by a name of the address cache: the first data says whose flow it really is
 	 * (its own TLS/HTTP name, or a protocol without names: then its server subnet), and the verdict goes there */
 	if (c->cached_name && !in && dis->len_payload && c->strat >= 0)
@@ -2987,6 +3056,15 @@ static void orch_packet(oprofile *op, const t_lua_desync_context *ctx)
 		{
 			if (dis->tcp->th_flags & TH_RST)
 			{
+				/* refused before the program said a word: the strategy has done nothing yet, unless it puts data into the
+				 * SYN. A closed port, a dead tracker or a closed address, the same for every strategy (users' logs
+				 * 2026-12-22: 673 of 1343 "reset" failures, 100 of them on discord.com) */
+				if (!c->udp && !c->in_data && !c->out_data && !ct->pos.client.pdcounter && !syn_touched(c))
+				{
+					unjudged_say(c, "refused");
+					c->done = true;
+					return;
+				}
 				/* no bypass to a Russian service's network, and the server had already answered: the provider's filter does
 				 * not cut these, the server or the program closed it its own way; no strategy would change that (xray.exe
 				 * going "direct" to yandex.net 2026-12-19: pass got 20 resets after a full handshake, Russian sites slow) */

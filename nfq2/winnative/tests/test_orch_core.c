@@ -1342,6 +1342,23 @@ static void test_storm(void)
 	for (int i = 0; i < 100; i++) { snprintf(key, sizeof(key), "n%d|9", i); CHECK(!orch_storm_open(key, 1300 + i, &say)); }
 }
 
+static void test_no_verdict_is_said(void)
+{
+	/* one or two short answers are nothing; the fourth in a row is said, then nothing for ten minutes */
+	for (int i = 0; i < ORCH_UNJUDGED_N - 1; i++) CHECK(!orch_unjudged("tls|a", 100 + i));
+	CHECK(orch_unjudged("tls|a", 110) == ORCH_UNJUDGED_N);
+	for (int i = 0; i < 50; i++) CHECK(!orch_unjudged("tls|a", 120 + i));
+	CHECK(orch_unjudged("tls|a", 110 + ORCH_UNJUDGED_SAY_S) == 51);
+	/* a verdict in between: the row starts anew, another site is not touched */
+	for (int i = 0; i < 3; i++) { CHECK(!orch_unjudged("tls|b", 200)); CHECK(!orch_unjudged("tls|c", 200)); }
+	orch_judged("tls|b");
+	CHECK(!orch_unjudged("tls|b", 201));
+	CHECK(orch_unjudged("tls|c", 201) == 4);
+	/* the table is small: a flood of names drops the oldest */
+	char key[32];
+	for (int i = 0; i < 300; i++) { snprintf(key, sizeof(key), "tls|n%d", i); CHECK(!orch_unjudged(key, 1000 + i)); }
+}
+
 /* a user's Chrome on 22.0.1.69, 2026-12-22: the engine saw the first packet of the hello, the server acknowledged both */
 static void test_fake_or_the_rest_of_the_hello(void)
 {
@@ -1770,6 +1787,7 @@ int main(void)
 	test_no_probe_for_pinned_or_address_sites();
 	test_engine_mark();
 	test_storm();
+	test_no_verdict_is_said();
 	test_host_failed();
 	test_browser_refused_answer();
 	test_cut_is_a_proof();

@@ -111,6 +111,8 @@ $TRIPLE-clang $CFLAGS -include "$W/compat.h" -I"$W/include" -Iwindows -c "$W/bat
 # the incoming data of downloads sniffed by a second handle, not diverted (split.c; started by winws2 only, batch.c of
 # both engines calls into it)
 $TRIPLE-clang $CFLAGS -Iwindows -c "$W/split.c" -o "$OBJ/winnative_split.o"
+# which part of the filter Windows refuses, one line after a refusal (open_probe.c)
+$TRIPLE-clang $CFLAGS -Iwindows -c "$W/open_probe.c" -o "$OBJ/winnative_open_probe.o"
 # built-in Lua modules of --interpreter mode (luaposix, linenoise) over the posix layer of compat.c; winws2 only
 if [ "$WN_ENGINE" = winws2 ]; then
 	for f in lua_posix/ext/posix.c lua_linenoise/*.c lua_linenoise/encodings/*.c; do

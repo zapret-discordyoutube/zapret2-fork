@@ -266,6 +266,9 @@ void wn_control_poll(void);
 BOOL wn_WinDivertRecvEx(HANDLE handle, VOID *pPacket, UINT packetLen, UINT *pRecvLen, UINT64 flags, WINDIVERT_ADDRESS *pAddr, UINT *pAddrLen, LPOVERLAPPED lpOverlapped);
 BOOL wn_WinDivertSend(HANDLE handle, const VOID *pPacket, UINT packetLen, UINT *pSendLen, const WINDIVERT_ADDRESS *pAddr);
 BOOL wn_WinDivertClose(HANDLE handle);
+/* open_probe.c: after a refusal of the Windows Filtering Platform says which part of the filter is refused */
+HANDLE wn_WinDivertOpen(const char *filter, WINDIVERT_LAYER layer, INT16 priority, UINT64 flags);
+#define WinDivertOpen wn_WinDivertOpen
 /* how late the engine is: ms since the driver took the oldest packet of the bulk in work */
 long wn_batch_age_ms(void);
 /* called after every bulk that left the engine late: age of its oldest packet, ms spent on it here, packets */

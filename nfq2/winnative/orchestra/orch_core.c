@@ -2047,6 +2047,42 @@ void orch_storm_answer(const char *key)
 	storms[i].opened = 0;
 }
 
+/* ---- no verdict ---- */
+#define UNJUDGED_ROWS 64
+static struct { char key[ORCH_HOST_MAX + 24]; double last, said; int n; } unjudged[UNJUDGED_ROWS];
+
+static int unjudged_row(const char *key)
+{
+	for (int i = 0; i < UNJUDGED_ROWS; i++) if (unjudged[i].key[0] && !strcmp(unjudged[i].key, key)) return i;
+	return -1;
+}
+
+int orch_unjudged(const char *key, double now)
+{
+	if (!key || !*key) return 0;
+	int i = unjudged_row(key);
+	if (i < 0)
+	{
+		i = 0;
+		for (int k = 1; k < UNJUDGED_ROWS && unjudged[i].key[0]; k++) if (!unjudged[k].key[0] || unjudged[k].last < unjudged[i].last) i = k;
+		snprintf(unjudged[i].key, sizeof(unjudged[i].key), "%s", key);
+		unjudged[i].n = 0;
+		unjudged[i].said = -ORCH_UNJUDGED_SAY_S;
+	}
+	unjudged[i].last = now;
+	if (++unjudged[i].n < ORCH_UNJUDGED_N || now - unjudged[i].said < ORCH_UNJUDGED_SAY_S) return 0;
+	int n = unjudged[i].n;
+	unjudged[i].n = 0;
+	unjudged[i].said = now;
+	return n;
+}
+
+void orch_judged(const char *key)
+{
+	int i = key && *key ? unjudged_row(key) : -1;
+	if (i >= 0) unjudged[i].n = 0;
+}
+
 uint32_t orch_hello_size(const uint8_t *data, size_t len)
 {
 	return len >= 6 && data[0] == 0x16 && data[1] == 0x03 && data[5] == 0x01 ? 5u + ((uint32_t)data[3] << 8 | data[4]) : 0;
