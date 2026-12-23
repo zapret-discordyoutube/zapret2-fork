@@ -756,6 +756,31 @@ function find_ip6_exthdr(exthdr, proto)
 	return nil
 end
 
+-- size of tcp options without the final alignment
+function tcp_options_size(options)
+	local n = 0
+	for i, opt in ipairs(options) do
+		if opt.kind==TCP_KIND_NOOP or opt.kind==TCP_KIND_END then
+			n = n + 1
+		else
+			n = n + 2 + (opt.data and #opt.data or 0)
+		end
+	end
+	return n
+end
+
+-- tcp header has 40 bytes for options. make room for "need" more bytes in a packet that is not meant for the server :
+-- first padding, then SACK blocks, then the timestamp. returns false if there is still no room
+function tcp_options_make_room(options, need)
+	for k, kind in ipairs({TCP_KIND_NOOP, TCP_KIND_SACK, TCP_KIND_TS}) do
+		if tcp_options_size(options) + need <= 40 then return true end
+		for i=#options,1,-1 do
+			if options[i].kind==kind then table.remove(options,i) end
+		end
+	end
+	return tcp_options_size(options) + need <= 40
+end
+
 -- insert ipv6 extension header at specified index. fix next proto chain
 function insert_ip6_exthdr(ip6, idx, header_type, data)
 	local prev
@@ -1064,7 +1089,13 @@ function apply_fooling(desync, dis, fooling_options)
 			if find_tcp_option(dis.tcp.options,TCP_KIND_MD5) then
 				DLOG("apply_fooling: md5 option already present")
 			else
-				table.insert(dis.tcp.options,{kind=TCP_KIND_MD5, data=prepare_bin(fooling_options.tcp_md5,brandom(16))})
+				local md5 = prepare_bin(fooling_options.tcp_md5,brandom(16))
+				-- an ACK with a timestamp and a SACK block already has 24 bytes of options : +18 did not fit, the whole strategy failed
+				if tcp_options_make_room(dis.tcp.options, 2+#md5) then
+					table.insert(dis.tcp.options,{kind=TCP_KIND_MD5, data=md5})
+				else
+					DLOG("apply_fooling: no room for the md5 option")
+				end
 			end
 		end
 		if fooling_options.tcp_ts_up then

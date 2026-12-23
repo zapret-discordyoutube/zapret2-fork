@@ -63,6 +63,10 @@ typedef struct host {
 	float undo_ok;
 	double undo_t;
 	double alert_t;      /* the last refusal by TLS alert that was counted against a proven strategy (orch_alert_counts) */
+	double bref_t;       /* the browser refused the answer with no bypass (orch_browser_refused): since when */
+	double bref_from;    /* the hour in which bref_n refusals were counted against other strategies */
+	uint8_t bref_n;
+	bool bref_asked;     /* one connection has gone without bypass to find out */
 	bool pinned;         /* lock set by the user : never dropped by failures or a DPI change */
 	bool home;           /* seen on a Russian service's network (orch_choose_home): no bypass is the best strategy here */
 	bool dirty;
@@ -1008,11 +1012,28 @@ int orch_choose_home_hinted(orch_pool *p, const char *name, const char *net, con
 	return choose_impl(p, name, net, hint, now);
 }
 
+static bool browser_refuses(const host_t *h, double now)
+{
+	return h->bref_t > 0 && now >= h->bref_t && now - h->bref_t < ORCH_BREF_S;
+}
+
 static int choose_impl(orch_pool *p, const char *name, const char *net, const signed char *hint, double now)
 {
 	if (!p->n) return -1;
 	host_t *h = host_get(p, name, true);
 	if (!h || !host_grow(h, p->n)) return 0;
+	if (h->bref_n >= ORCH_BREF_ASK && !h->pinned && h->lock < 0)
+	{
+		int pass = orch_strategy_find(p, "pass");
+		bool known = h->bref_n >= ORCH_BREF_TRIES && browser_refuses(h, now);
+		if (pass >= 0 && pass != p->off && !h->banned[pass] && (known || !h->bref_asked) && now - h->bref_from < ORCH_BREF_S)
+		{
+			h->bref_asked = true;
+			fly_add(h, pass, now);
+			emit(p, ORCH_EV_CHOOSE, h, pass, ORCH_WHY_REFUSED);
+			return pass;
+		}
+	}
 	host_t *srv = h->pinned ? NULL : srv_get(p, name, false);
 	if (!srv && !h->pinned && !answered_before(p, h)) srv = srv_neighbour(p, name);
 	if (srv && srv->apart) return server_choose(p, h, srv, hint, now);
@@ -1262,6 +1283,7 @@ void orch_report_proof(orch_pool *p, const char *name, int idx, bool success, in
 	p->changed = true;
 	p->srv_held = false;
 	fly_done(h, idx);
+	if (success) { h->bref_t = 0; h->bref_n = 0; h->bref_asked = false; }
 	if (!success && proof == ORCH_PROOF_HOLD)
 	{
 		/* the address is down, not the trick: nothing is counted against the strategy, and nothing is written either:
@@ -1593,6 +1615,27 @@ bool orch_alert_counts(orch_pool *p, const char *name, int idx, double now)
 	if (!h || !orch_host_stat(p, name, idx, now, &ok, &fail) || ok < ORCH_ALERT_PROVEN) return true;
 	if (h->alert_t > 0 && now >= h->alert_t && now - h->alert_t < ORCH_ALERT_PAUSE_S) return false;
 	h->alert_t = now;
+	return true;
+}
+
+void orch_browser_refused(orch_pool *p, const char *name, double now)
+{
+	host_t *h = host_get(p, name, true);
+	if (h && !browser_refuses(h, now)) h->bref_t = now;
+}
+
+bool orch_browser_refusal_counts(orch_pool *p, const char *name, double now)
+{
+	host_t *h = host_get(p, name, true);
+	if (!h) return true;
+	if (!h->bref_n || now < h->bref_from || now - h->bref_from >= ORCH_BREF_S)
+	{
+		h->bref_from = now;
+		h->bref_n = 0;
+		h->bref_asked = false;
+	}
+	if (h->bref_n >= ORCH_BREF_TRIES && browser_refuses(h, now)) return false;
+	if (h->bref_n < 255) h->bref_n++;
 	return true;
 }
 

@@ -2821,18 +2821,22 @@ static void refused_say(const oconn *c)
 	said[i].n = 0;
 }
 
-/* the server refuses the connections itself (orch_alert_counts): one line per site in five minutes, with the number held */
-static void alert_say(const oconn *c, int code)
+/* the server refuses the connections itself (orch_alert_counts, "srv_refuses") or the browser refuses the answer of the site
+ * whatever the strategy (orch_browser_refusal_counts, "browser_refuses"): one line per site in five minutes, with the number held */
+static void alert_say(const oconn *c, int code, const char *ev)
 {
-	static struct { char host[ORCH_HOST_MAX]; time_t t; int n; } said[16];
-	static int next;
+	static struct said_t { char host[ORCH_HOST_MAX]; time_t t; int n; } all[2][16];
+	static int nexts[2];
+	int kind = !strcmp(ev, "browser_refuses");
+	struct said_t *said = all[kind];
+	int next = nexts[kind];
 	time_t now = time(NULL);
 	int i;
 	for (i = 0; i < 16 && !(said[i].t && !strcmp(said[i].host, c->host)); i++);
 	if (i == 16)
 	{
 		i = next;
-		next = (next + 1) % 16;
+		nexts[kind] = (next + 1) % 16;
 		memset(&said[i], 0, sizeof(said[i]));
 		snprintf(said[i].host, sizeof(said[i].host), "%s", c->host);
 	}
@@ -2842,8 +2846,8 @@ static void alert_say(const oconn *c, int code)
 	json_str(host, sizeof(host), c->host);
 	json_str(app, sizeof(app), c->app);
 	json_str(strat, sizeof(strat), orch_strategy_id(c->op->pool, c->strat));
-	snprintf(line, sizeof(line), "{\"t\":%.0f,\"ev\":\"srv_refuses\",\"pool\":\"%s\",\"host\":\"%s\",\"strategy\":\"%s\",\"ok\":0,\"fail\":0,\"n\":%d,\"alert\":%d,\"ip\":\"%s\",\"port\":%u,\"app\":\"%s\"}",
-		now_wall(), orch_pool_key(c->op->pool), host, strat, said[i].n, code, c->ip, (unsigned)c->port, app);
+	snprintf(line, sizeof(line), "{\"t\":%.0f,\"ev\":\"%s\",\"pool\":\"%s\",\"host\":\"%s\",\"strategy\":\"%s\",\"ok\":0,\"fail\":0,\"n\":%d,\"alert\":%d,\"ip\":\"%s\",\"port\":%u,\"app\":\"%s\"}",
+		now_wall(), ev, orch_pool_key(c->op->pool), host, strat, said[i].n, code, c->ip, (unsigned)c->port, app);
 	DLOG("orchestra: %s\n", line);
 	orch_events_put(line);
 	said[i].t = now;
@@ -3140,7 +3144,7 @@ static void orch_packet(oprofile *op, const t_lua_desync_context *ctx)
 					}
 					else
 					{
-						alert_say(c, dis->data_payload[6]);
+						alert_say(c, dis->data_payload[6], "srv_refuses");
 						conn_drop(c);
 					}
 				}
@@ -3233,8 +3237,15 @@ static void orch_packet(oprofile *op, const t_lua_desync_context *ctx)
 			         tls_handshake_abort(c, dis->data_payload, dis->len_payload))
 			{
 				/* with no bypass there is no fake that could reach the server: the browser refused for its own reasons
-				 * (mdd.yandex.net, vtb.ru 2026-12-19 got "a fake broke the connection" on pass) - no verdict */
-				if (c->strat == orch_strategy_find(c->op->pool, "pass")) conn_drop(c);
+				 * (mdd.yandex.net, vtb.ru 2026-12-19 got "a fake broke the connection" on pass) - no verdict,
+				 * and for an hour none for the other strategies either */
+				bool pass = c->strat == orch_strategy_find(c->op->pool, "pass");
+				if (pass) orch_browser_refused(c->op->pool, c->host, now_wall());
+				if (pass || !orch_browser_refusal_counts(c->op->pool, c->host, now_wall()))
+				{
+					alert_say(c, client_fatal_alert(dis->data_payload, dis->len_payload) ? dis->data_payload[6] : 0, "browser_refuses");
+					c->done = true;
+				}
 				else conn_finish(c, false, "client_alert");
 				return;
 			}

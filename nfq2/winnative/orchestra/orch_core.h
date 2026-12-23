@@ -138,6 +138,14 @@ bool orch_is_youtube_video(const char *host);
  * user's log 2026-12-22 answered so to "pass", to a foreign name and to 50 strategies; the lock with 3776 successes was gone
  * in a second). Such a failure counts once a minute, so only a refusal that lasts takes the lock away. False: not counted */
 bool orch_alert_counts(orch_pool *p, const char *host, int idx, double now);
+/* the browser refuses the server's answer (a fatal alert inside the handshake) on a connection with no bypass: no fake can be
+ * to blame, usually the browser does not trust the certificate of the site (cdn.tbank.ru, 2026-12-23: signed by the Russian
+ * Trusted CA; 50 strategies in three minutes were called broken). For an hour such refusals say nothing about the other
+ * strategies. ORCH_BREF_TRIES of them an hour still count: the certificate may be a stub of the provider, and a strategy
+ * that gets past it exists. After ORCH_BREF_ASK of them one connection goes without bypass to find out (ORCH_WHY_REFUSED),
+ * and once it is known all of them do. Any success on the site ends it */
+void orch_browser_refused(orch_pool *p, const char *host, double now);
+bool orch_browser_refusal_counts(orch_pool *p, const char *host, double now);
 /* is a request sent again a drop? Windows resends the end of a request as a probe after about two round trips, 10-50 ms on a
  * near server; only a resend by the timer (300 ms and later) means that the packets are gone. Two probes gave "no answer" to
  * twenty live Russian sites 0.0-0.1 s after their hello (user log ZAP-1995 2026-12-22), the answer came at 0.1 s */
@@ -180,6 +188,9 @@ int orch_chat_close(const orch_chat *s, bool client, bool rst, uint64_t ms);
 #define ORCH_RESENT_MIN_MS 200
 #define ORCH_ALERT_PROVEN 5.0
 #define ORCH_ALERT_PAUSE_S 60.0
+#define ORCH_BREF_S 3600.0
+#define ORCH_BREF_TRIES 5
+#define ORCH_BREF_ASK 3
 #define ORCH_SERVER_FAILS 2
 #define ORCH_SERVER_FRESH_S 1800.0
 #define ORCH_LONE_FAILS 5
@@ -328,6 +339,7 @@ enum {
 	ORCH_WHY_LIGHTER = 16,    /* as reliable and fast as the heavier one (from), lighter: fewer extra packets.
 	                           * kbs_old / kbs_new carry the two costs */
 	ORCH_WHY_SERVER = 18,     /* chosen for this one server of the site: others of the site open (orch_server) */
+	ORCH_WHY_REFUSED = 19,    /* the browser refuses the site's answer whatever the strategy: without bypass (orch_browser_refused) */
 	ORCH_WHY_PLAIN = 17,      /* fakes reach this server: a strategy without fakes first */
 };
 

@@ -22,4 +22,5 @@ if [ -n "$SQ" ]; then
 else
 	echo "orch_store: skipped, run build.sh once to download sqlite"
 fi
+python3 "$HERE/test_tcp_options.py" "$HERE/../../../lua/zapret-lib.lua"
 python3 "$HERE/check_upstream.py" "$HERE/../.."

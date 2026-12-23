@@ -1421,6 +1421,40 @@ static void test_a_refusing_server_does_not_burn_a_proven_strategy(void)
 	orch_pool_destroy(p);
 }
 
+static void test_a_certificate_the_browser_refuses_is_no_failure(void)
+{
+	orch_pool *p = pool_new(40, 0);
+	const char *bank = "cdn.tbank.ru";
+	int pass = orch_strategy_find(p, "pass"), failed = 0, without = 0;
+	for (int i = 0; i < 160; i++) /* 163 "broken strategies" in three minutes in a user's log */
+	{
+		int s = orch_choose(p, bank, 100 + i);
+		if (s == pass) { without++; orch_browser_refused(p, bank, 100 + i); }
+		else if (orch_browser_refusal_counts(p, bank, 100 + i)) { failed++; orch_report(p, bank, s, false, 100 + i); }
+	}
+	CHECK(failed == ORCH_BREF_TRIES);
+	CHECK(without == 160 - ORCH_BREF_TRIES);
+	CHECK(orch_browser_refusal_counts(p, "other.example", 200));
+	CHECK(orch_browser_refusal_counts(p, bank, 101 + ORCH_BREF_S + 200)); /* an hour later: judged as usual */
+	orch_pool_destroy(p);
+
+	p = pool_new(40, 0); /* fakes of the strategies do reach the server, without bypass the filter cuts: the search goes on */
+	pass = orch_strategy_find(p, "pass");
+	failed = without = 0;
+	for (int i = 0; i < 20; i++)
+	{
+		int s = orch_choose(p, "blocked.example", 100 + i);
+		if (s == pass) without++;
+		else if (orch_browser_refusal_counts(p, "blocked.example", 100 + i)) failed++;
+		orch_report(p, "blocked.example", s, false, 100 + i);
+	}
+	CHECK(without == 1 && failed == 19);
+	orch_browser_refused(p, "blocked.example", 121);
+	orch_report(p, "blocked.example", 3, true, 122); /* it opens after all */
+	for (int i = 0; i < 20; i++) CHECK(orch_browser_refusal_counts(p, "blocked.example", 123 + i));
+	orch_pool_destroy(p);
+}
+
 static void test_a_server_of_its_own(void)
 {
 	for (int apart = 0; apart < 2; apart++)
@@ -1763,6 +1797,7 @@ int main(void)
 	test_the_second_name_of_a_video_server();
 	test_an_early_probe_is_no_drop();
 	test_a_refusing_server_does_not_burn_a_proven_strategy();
+	test_a_certificate_the_browser_refuses_is_no_failure();
 	test_a_server_of_its_own();
 	test_fake_or_the_rest_of_the_hello();
 	test_own_networks();
