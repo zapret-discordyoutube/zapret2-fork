@@ -472,10 +472,10 @@ static bool asked_in_vain(const oconn *c, uint64_t ms)
 	double ok = 0, fail = 0;
 	int patience = QUIET_MS;
 	if (!c->t_wait_ms || ms - c->t_wait_ms < QUIET_MS) return false;
-	if (c->reqs && is_video_site(c->host))
+	if (c->reqs)
 	{
 		orch_host_stat(c->op->pool, c->host, c->strat, now_wall(), &ok, &fail);
-		patience = orch_ask_patience(ok, fail, c->ask_resent);
+		patience = orch_ask_patience(ok, fail, c->ask_resent, is_video_site(c->host));
 	}
 	return ms - c->t_wait_ms >= (uint64_t)patience;
 }

@@ -89,8 +89,9 @@ if [ ! -f "$DEPS/lib/libz.a" ]; then
 	cp "$Z/zlib.h" "$Z/zconf.h" "$DEPS/include/"
 fi
 
-# the gui recognizes the banner "github version <ver> (<hash>)"
-GH_VER=$(git -C "$SRCROOT" describe --tags --always 2>/dev/null || echo unknown)
+# the gui recognizes the banner "github version <ver> (<hash>)". Counted from the upstream tag only: our own *-native tags are
+# made from this name, each release made it longer, and since 2026-12-22 the banner was cut off before the hash
+GH_VER=$(git -C "$SRCROOT" describe --tags --always --match 'v[0-9]*' --exclude '*native*' 2>/dev/null || echo unknown)
 GH_HASH=$(git -C "$SRCROOT" rev-parse HEAD 2>/dev/null || echo unknown)
 
 CFLAGS="-std=gnu99 $WN_OPTIMIZE -flto -ffunction-sections -fdata-sections $LJ_CPU \

@@ -160,7 +160,10 @@ bool orch_resent_is_drop(int resent, int limit, uint64_t ms_since_request, bool 
  * were taken back (22.0.1.73: 1486 of 1590), and since 2026-12-21 the engine had reset those live connections after 4 s */
 #define ORCH_ASK_QUIET_MS 4000
 #define ORCH_ASK_HELD_MS 20000
-int orch_ask_patience(double ok, double fail, int resent);
+/* any other site: only a request that was never resent and only a strategy that has proven itself there. Automatic reports of
+ * 2026-12-23..24: of such "stalled" verdicts 332 of 417 were taken back, the server did answer (discord.com asks every five
+ * minutes and is answered after 9.8 s); of the verdicts on a strategy with nothing proven only 64 of 378 */
+int orch_ask_patience(double ok, double fail, int resent, bool video);
 /* the service channel of a Discord call (a websocket to *.discord.media): Discord says "I am here" every 13.75 s and is always
  * answered at once. It was judged by the first answer, 0.1 s after the start, and never looked at again. Automatic reports
  * 2026-12-20..22: calls with up to 50 new channels in 10 minutes, each one a "success" of "pass", nobody heard in the call

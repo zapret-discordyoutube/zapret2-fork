@@ -1458,13 +1458,18 @@ static void test_the_second_name_of_a_video_server(void)
 static void test_an_early_probe_is_no_drop(void)
 {
 	/* ZAP-0488 2026-12-22: 58 successes, three "stalls" on a live stream, the lock and the connections gone */
-	CHECK(orch_ask_patience(58, 3, 0) == ORCH_ASK_HELD_MS);
-	CHECK(orch_ask_patience(58, 3, 1) == ORCH_ASK_HELD_MS);  /* one resend: Windows probes the end of a request */
-	CHECK(orch_ask_patience(58, 3, 2) == ORCH_ASK_QUIET_MS); /* the request does not get through */
-	CHECK(orch_ask_patience(0, 0, 0) == ORCH_ASK_HELD_MS);   /* nothing proven yet, but the server has the request */
-	CHECK(orch_ask_patience(9, 8, 0) == ORCH_ASK_HELD_MS);
-	CHECK(orch_ask_patience(0, 0, 1) == ORCH_ASK_QUIET_MS);  /* resent and nothing proven: the search goes on */
-	CHECK(orch_ask_patience(9, 8, 1) == ORCH_ASK_QUIET_MS);
+	CHECK(orch_ask_patience(58, 3, 0, true) == ORCH_ASK_HELD_MS);
+	CHECK(orch_ask_patience(58, 3, 1, true) == ORCH_ASK_HELD_MS);  /* one resend: Windows probes the end of a request */
+	CHECK(orch_ask_patience(58, 3, 2, true) == ORCH_ASK_QUIET_MS); /* the request does not get through */
+	CHECK(orch_ask_patience(0, 0, 0, true) == ORCH_ASK_HELD_MS);   /* nothing proven yet, but the server has the request */
+	CHECK(orch_ask_patience(9, 8, 0, true) == ORCH_ASK_HELD_MS);
+	CHECK(orch_ask_patience(0, 0, 1, true) == ORCH_ASK_QUIET_MS);  /* resent and nothing proven: the search goes on */
+	CHECK(orch_ask_patience(9, 8, 1, true) == ORCH_ASK_QUIET_MS);
+	/* an ordinary site: discord.com 2026-12-24 answered its five-minute request after 9.8 s, "cut by volume" each time */
+	CHECK(orch_ask_patience(9, 0, 0, false) == ORCH_ASK_HELD_MS);
+	CHECK(orch_ask_patience(0, 0, 0, false) == ORCH_ASK_QUIET_MS);  /* nothing proven: the search goes on */
+	CHECK(orch_ask_patience(9, 8, 0, false) == ORCH_ASK_QUIET_MS);
+	CHECK(orch_ask_patience(58, 3, 1, false) == ORCH_ASK_QUIET_MS); /* resent: it does not get through */
 	CHECK(!orch_resent_is_drop(2, 2, 40, true)); /* two probes 40 ms after the request prove nothing */
 	CHECK(!orch_resent_is_drop(5, 2, 100, false));
 	CHECK(!orch_resent_is_drop(1, 2, 900, false));

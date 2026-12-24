@@ -1596,10 +1596,12 @@ bool orch_host_stat(orch_pool *p, const char *name, int idx, double now, double 
 	return true;
 }
 
-int orch_ask_patience(double ok, double fail, int resent)
+int orch_ask_patience(double ok, double fail, int resent, bool video)
 {
+	bool proven = ok >= 2.5 && ok > 2 * fail;
+	if (!video) return resent <= 0 && proven ? ORCH_ASK_HELD_MS : ORCH_ASK_QUIET_MS;
 	if (resent <= 0) return ORCH_ASK_HELD_MS;
-	return resent < 2 && ok >= 2.5 && ok > 2 * fail ? ORCH_ASK_HELD_MS : ORCH_ASK_QUIET_MS;
+	return resent < 2 && proven ? ORCH_ASK_HELD_MS : ORCH_ASK_QUIET_MS;
 }
 
 int orch_chat_in(orch_chat *s, uint32_t seq, uint32_t len, uint64_t ms)
