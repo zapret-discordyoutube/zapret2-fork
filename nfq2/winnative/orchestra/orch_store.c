@@ -21,7 +21,7 @@ typedef struct batch {
 	char pool[32];
 	int nstrat;
 	char (*ids)[ORCH_ID_MAX];
-	double *gok, *gfail, gt;
+	double *gok, *gfail, gt, half_life;
 	hrec *hosts;
 	int nhosts, caphosts;
 	char forget[ORCH_HOST_MAX];   /* forget request : only this field is used */
@@ -88,96 +88,212 @@ static bool exec_sql(const char *sql)
 	return true;
 }
 
-static void write_batch(batch *b)
+static int strategy_index(const batch *b, const char *id)
 {
-	sqlite3_stmt *ss = NULL, *hs = NULL, *hd = NULL, *ls = NULL, *ld = NULL, *bs = NULL;
-	exec_sql("BEGIN");
-	if (*b->forget)
+	for (int i = 0; id && i < b->nstrat; i++)
+		if (!strcmp(b->ids[i], id)) return i;
+	return -1;
+}
+
+/* the saved number still says the same: counts lose weight with time on load, so a row nobody touched needs no writing.
+ * One row a day is refreshed anyway: the program shows the numbers as they lie in the file */
+#define SAME_COUNT 0.004
+#define REFRESH_S 86400.0
+static bool same_count(const batch *b, double saved, double saved_t, double value, double t)
+{
+	double f = t > saved_t && b->half_life > 0 ? exp2(-(t - saved_t) / b->half_life) : 1.0;
+	return fabs(saved * f - value) <= SAME_COUNT;
+}
+/* a mean speed that moved by less than a tenth decides nothing */
+static bool same_speed(sqlite3_stmt *st, int col, float lg, int n)
+{
+	int had = sqlite3_column_type(st, col + 1) == SQLITE_NULL ? 0 : sqlite3_column_int(st, col + 1);
+	if (!had || !n) return had == n;
+	/* the sample count matters while it is small */
+	if (had != n && (had < 8 || n - had >= 16 || n < had)) return false;
+	double v = sqlite3_column_double(st, col);
+	return v > 0 && fabs(log2(v) - lg) < 0.14;
+}
+
+static void step(sqlite3_stmt *st) { sqlite3_step(st); sqlite3_reset(st); }
+
+typedef struct {
+	sqlite3_stmt *sg, *su, *si;            /* strategy_stat : read, update, insert */
+	sqlite3_stmt *hg, *hu, *hi, *hx;       /* host_stat : read, update, insert, delete */
+	sqlite3_stmt *lg, *lw, *lx, *bw;       /* host_lock : read, write, delete ; user_block : write */
+} stmts;
+
+static void bind_host_row(sqlite3_stmt *st, const hrec *r, int i)
+{
+	sqlite3_bind_double(st, 1, r->ok[i]);
+	sqlite3_bind_double(st, 2, r->fail[i]);
+	sqlite3_bind_double(st, 3, r->t);
+	if (r->nlat[i]) { sqlite3_bind_double(st, 4, exp2(r->lat[i])); sqlite3_bind_int(st, 5, r->nlat[i]); }
+	else { sqlite3_bind_null(st, 4); sqlite3_bind_null(st, 5); }
+	if (r->nrate[i]) { sqlite3_bind_double(st, 6, exp2(r->rate[i])); sqlite3_bind_int(st, 7, r->nrate[i]); }
+	else { sqlite3_bind_null(st, 6); sqlite3_bind_null(st, 7); }
+}
+
+static bool host_row_used(const hrec *r, int i)
+{
+	return r->ok[i] >= 1e-3 || r->fail[i] >= 1e-3 || r->nlat[i] || r->nrate[i];
+}
+
+static void write_host(stmts *q, const batch *b, const hrec *r, uint8_t *seen)
+{
+	int n = r->n < b->nstrat ? r->n : b->nstrat;
+	/* the rows of the file are compared first : before 2026-12-24 every changed site was deleted and written anew each
+	 * 10 s together with all strategies of the pool, 40 MB in 35 minutes for 0.5 MB of events (owner's PC) */
+	memset(seen, 0, n ? (size_t)n : 1);
+	sqlite3_bind_text(q->hg, 1, b->pool, -1, SQLITE_STATIC);
+	sqlite3_bind_text(q->hg, 2, r->host, -1, SQLITE_STATIC);
+	while (sqlite3_step(q->hg) == SQLITE_ROW)
 	{
-		const char *q[] = { "DELETE FROM host_stat WHERE pool=?1 AND host=?2", "DELETE FROM host_lock WHERE pool=?1 AND host=?2",
-			"DELETE FROM user_block WHERE pool=?1 AND host=?2" };
-		for (int i = 0; i < 3; i++)
+		sqlite3_int64 row = sqlite3_column_int64(q->hg, 0);
+		int i = strategy_index(b, (const char*)sqlite3_column_text(q->hg, 1));
+		if (i < 0 || i >= n || !host_row_used(r, i))
 		{
-			sqlite3_stmt *st;
-			if (sqlite3_prepare_v2(db, q[i], -1, &st, NULL) == SQLITE_OK)
-			{
-				sqlite3_bind_text(st, 1, b->pool, -1, SQLITE_STATIC);
-				sqlite3_bind_text(st, 2, b->forget, -1, SQLITE_STATIC);
-				sqlite3_step(st);
-				sqlite3_finalize(st);
-			}
+			sqlite3_bind_int64(q->hx, 1, row);
+			step(q->hx);
+			continue;
 		}
-		exec_sql("COMMIT");
-		return;
+		seen[i] = 1;
+		double t = sqlite3_column_double(q->hg, 4);
+		if (r->t - t < REFRESH_S && t <= r->t && same_count(b, sqlite3_column_double(q->hg, 2), t, r->ok[i], r->t) &&
+			same_count(b, sqlite3_column_double(q->hg, 3), t, r->fail[i], r->t) &&
+			same_speed(q->hg, 5, r->lat[i], r->nlat[i]) && same_speed(q->hg, 7, r->rate[i], r->nrate[i]))
+			continue;
+		bind_host_row(q->hu, r, i);
+		sqlite3_bind_int64(q->hu, 8, row);
+		step(q->hu);
 	}
-	sqlite3_prepare_v2(db, "INSERT OR REPLACE INTO strategy_stat VALUES(?1, ?2, ?3, ?4, ?5)", -1, &ss, NULL);
-	sqlite3_prepare_v2(db, "INSERT OR REPLACE INTO host_stat(pool, host, id, ok, fail, t, ms, nms, kbs, nkbs) "
-		"VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)", -1, &hs, NULL);
-	/* a host's rows : cleared once, then only the strategies tried there are written
-	 * (before : one statement for every strategy of the pool, ~50, per changed host) */
-	sqlite3_prepare_v2(db, "DELETE FROM host_stat WHERE pool=?1 AND host=?2", -1, &hd, NULL);
-	sqlite3_prepare_v2(db, "INSERT OR REPLACE INTO host_lock VALUES(?1, ?2, ?3, ?4)", -1, &ls, NULL);
-	sqlite3_prepare_v2(db, "DELETE FROM host_lock WHERE pool=?1 AND host=?2", -1, &ld, NULL);
-	sqlite3_prepare_v2(db, "INSERT OR IGNORE INTO user_block VALUES(?1, ?2, ?3)", -1, &bs, NULL);
-	for (int i = 0; ss && i < b->nstrat; i++)
+	sqlite3_reset(q->hg);
+	for (int i = 0; i < n; i++)
 	{
-		if (b->gok[i] < 1e-3 && b->gfail[i] < 1e-3) continue;
-		sqlite3_bind_text(ss, 1, b->pool, -1, SQLITE_STATIC);
-		sqlite3_bind_text(ss, 2, b->ids[i], -1, SQLITE_STATIC);
-		sqlite3_bind_double(ss, 3, b->gok[i]);
-		sqlite3_bind_double(ss, 4, b->gfail[i]);
-		sqlite3_bind_double(ss, 5, b->gt);
-		sqlite3_step(ss); sqlite3_reset(ss);
+		if (!seen[i] && host_row_used(r, i))
+		{
+			bind_host_row(q->hi, r, i);
+			sqlite3_bind_text(q->hi, 8, b->pool, -1, SQLITE_STATIC);
+			sqlite3_bind_text(q->hi, 9, r->host, -1, SQLITE_STATIC);
+			sqlite3_bind_text(q->hi, 10, b->ids[i], -1, SQLITE_STATIC);
+			step(q->hi);
+		}
+		if (r->banned[i])
+		{
+			sqlite3_bind_text(q->bw, 1, b->pool, -1, SQLITE_STATIC);
+			sqlite3_bind_text(q->bw, 2, r->host, -1, SQLITE_STATIC);
+			sqlite3_bind_text(q->bw, 3, b->ids[i], -1, SQLITE_STATIC);
+			step(q->bw);
+		}
 	}
-	for (int h = 0; h < b->nhosts; h++)
+	const char *lock = r->lock >= 0 && r->lock < b->nstrat ? b->ids[r->lock] : NULL;
+	sqlite3_bind_text(q->lg, 1, b->pool, -1, SQLITE_STATIC);
+	sqlite3_bind_text(q->lg, 2, r->host, -1, SQLITE_STATIC);
+	bool have = sqlite3_step(q->lg) == SQLITE_ROW;
+	bool same = have && lock && !strcmp((const char*)sqlite3_column_text(q->lg, 0), lock) &&
+		fabs(r->t - sqlite3_column_double(q->lg, 1)) < REFRESH_S;
+	sqlite3_reset(q->lg);
+	if (lock && !same)
 	{
-		hrec *r = &b->hosts[h];
-		if (hd)
-		{
-			sqlite3_bind_text(hd, 1, b->pool, -1, SQLITE_STATIC);
-			sqlite3_bind_text(hd, 2, r->host, -1, SQLITE_STATIC);
-			sqlite3_step(hd); sqlite3_reset(hd);
-		}
-		for (int i = 0; i < r->n && i < b->nstrat; i++)
-		{
-			if (hs && (r->ok[i] >= 1e-3 || r->fail[i] >= 1e-3 || r->nlat[i] || r->nrate[i]))
-			{
-				sqlite3_bind_text(hs, 1, b->pool, -1, SQLITE_STATIC);
-				sqlite3_bind_text(hs, 2, r->host, -1, SQLITE_STATIC);
-				sqlite3_bind_text(hs, 3, b->ids[i], -1, SQLITE_STATIC);
-				sqlite3_bind_double(hs, 4, r->ok[i]);
-				sqlite3_bind_double(hs, 5, r->fail[i]);
-				sqlite3_bind_double(hs, 6, r->t);
-				if (r->nlat[i]) { sqlite3_bind_double(hs, 7, exp2(r->lat[i])); sqlite3_bind_int(hs, 8, r->nlat[i]); }
-				else { sqlite3_bind_null(hs, 7); sqlite3_bind_null(hs, 8); }
-				if (r->nrate[i]) { sqlite3_bind_double(hs, 9, exp2(r->rate[i])); sqlite3_bind_int(hs, 10, r->nrate[i]); }
-				else { sqlite3_bind_null(hs, 9); sqlite3_bind_null(hs, 10); }
-				sqlite3_step(hs); sqlite3_reset(hs);
-			}
-			if (r->banned[i] && bs)
-			{
-				sqlite3_bind_text(bs, 1, b->pool, -1, SQLITE_STATIC);
-				sqlite3_bind_text(bs, 2, r->host, -1, SQLITE_STATIC);
-				sqlite3_bind_text(bs, 3, b->ids[i], -1, SQLITE_STATIC);
-				sqlite3_step(bs); sqlite3_reset(bs);
-			}
-		}
-		sqlite3_stmt *st = (r->lock >= 0 && r->lock < b->nstrat) ? ls : ld;
-		if (st)
+		sqlite3_bind_text(q->lw, 1, b->pool, -1, SQLITE_STATIC);
+		sqlite3_bind_text(q->lw, 2, r->host, -1, SQLITE_STATIC);
+		sqlite3_bind_text(q->lw, 3, lock, -1, SQLITE_STATIC);
+		sqlite3_bind_double(q->lw, 4, r->t);
+		step(q->lw);
+	}
+	else if (!lock && have)
+	{
+		sqlite3_bind_text(q->lx, 1, b->pool, -1, SQLITE_STATIC);
+		sqlite3_bind_text(q->lx, 2, r->host, -1, SQLITE_STATIC);
+		step(q->lx);
+	}
+}
+
+static void write_strategies(stmts *q, const batch *b, uint8_t *seen)
+{
+	memset(seen, 0, b->nstrat ? (size_t)b->nstrat : 1);
+	sqlite3_bind_text(q->sg, 1, b->pool, -1, SQLITE_STATIC);
+	while (sqlite3_step(q->sg) == SQLITE_ROW)
+	{
+		int i = strategy_index(b, (const char*)sqlite3_column_text(q->sg, 1));
+		if (i < 0) continue; /* not in the catalog now : kept as before, it may come back */
+		seen[i] = 1;
+		double t = sqlite3_column_double(q->sg, 4);
+		if (b->gt - t < REFRESH_S && t <= b->gt && same_count(b, sqlite3_column_double(q->sg, 2), t, b->gok[i], b->gt) &&
+			same_count(b, sqlite3_column_double(q->sg, 3), t, b->gfail[i], b->gt))
+			continue;
+		sqlite3_bind_double(q->su, 1, b->gok[i]);
+		sqlite3_bind_double(q->su, 2, b->gfail[i]);
+		sqlite3_bind_double(q->su, 3, b->gt);
+		sqlite3_bind_int64(q->su, 4, sqlite3_column_int64(q->sg, 0));
+		step(q->su);
+	}
+	sqlite3_reset(q->sg);
+	for (int i = 0; i < b->nstrat; i++)
+	{
+		if (seen[i] || (b->gok[i] < 1e-3 && b->gfail[i] < 1e-3)) continue;
+		sqlite3_bind_text(q->si, 1, b->pool, -1, SQLITE_STATIC);
+		sqlite3_bind_text(q->si, 2, b->ids[i], -1, SQLITE_STATIC);
+		sqlite3_bind_double(q->si, 3, b->gok[i]);
+		sqlite3_bind_double(q->si, 4, b->gfail[i]);
+		sqlite3_bind_double(q->si, 5, b->gt);
+		step(q->si);
+	}
+}
+
+static void write_forget(const batch *b)
+{
+	const char *q[] = { "DELETE FROM host_stat WHERE pool=?1 AND host=?2", "DELETE FROM host_lock WHERE pool=?1 AND host=?2",
+		"DELETE FROM user_block WHERE pool=?1 AND host=?2" };
+	for (int i = 0; i < 3; i++)
+	{
+		sqlite3_stmt *st;
+		if (sqlite3_prepare_v2(db, q[i], -1, &st, NULL) == SQLITE_OK)
 		{
 			sqlite3_bind_text(st, 1, b->pool, -1, SQLITE_STATIC);
-			sqlite3_bind_text(st, 2, r->host, -1, SQLITE_STATIC);
-			if (st == ls)
-			{
-				sqlite3_bind_text(st, 3, b->ids[r->lock], -1, SQLITE_STATIC);
-				sqlite3_bind_double(st, 4, r->t);
-			}
-			sqlite3_step(st); sqlite3_reset(st);
+			sqlite3_bind_text(st, 2, b->forget, -1, SQLITE_STATIC);
+			sqlite3_step(st);
+			sqlite3_finalize(st);
 		}
 	}
-	sqlite3_finalize(ss); sqlite3_finalize(hs); sqlite3_finalize(hd);
-	sqlite3_finalize(ls); sqlite3_finalize(ld); sqlite3_finalize(bs);
+}
+
+/* everything that waits goes into one transaction: the pools share their pages, and one commit is one trip to the disk */
+static void write_batches(const batch *first)
+{
+	stmts q = { 0 };
+	struct { sqlite3_stmt **st; const char *sql; } all[] = {
+		{ &q.sg, "SELECT rowid, id, ok, fail, t FROM strategy_stat WHERE pool=?1" },
+		{ &q.su, "UPDATE strategy_stat SET ok=?1, fail=?2, t=?3 WHERE rowid=?4" },
+		{ &q.si, "INSERT OR REPLACE INTO strategy_stat VALUES(?1, ?2, ?3, ?4, ?5)" },
+		{ &q.hg, "SELECT rowid, id, ok, fail, t, ms, nms, kbs, nkbs FROM host_stat WHERE pool=?1 AND host=?2" },
+		{ &q.hu, "UPDATE host_stat SET ok=?1, fail=?2, t=?3, ms=?4, nms=?5, kbs=?6, nkbs=?7 WHERE rowid=?8" },
+		{ &q.hi, "INSERT OR REPLACE INTO host_stat(ok, fail, t, ms, nms, kbs, nkbs, pool, host, id) "
+			"VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)" },
+		{ &q.hx, "DELETE FROM host_stat WHERE rowid=?1" },
+		{ &q.lg, "SELECT id, t FROM host_lock WHERE pool=?1 AND host=?2" },
+		{ &q.lw, "INSERT OR REPLACE INTO host_lock VALUES(?1, ?2, ?3, ?4)" },
+		{ &q.lx, "DELETE FROM host_lock WHERE pool=?1 AND host=?2" },
+		{ &q.bw, "INSERT OR IGNORE INTO user_block VALUES(?1, ?2, ?3)" } };
+	bool ready = true;
+	for (size_t i = 0; i < sizeof(all) / sizeof(all[0]); i++)
+		if (sqlite3_prepare_v2(db, all[i].sql, -1, all[i].st, NULL) != SQLITE_OK)
+		{
+			fprintf(stderr, "orchestra store: %s\n", sqlite3_errmsg(db));
+			ready = false;
+		}
+	exec_sql("BEGIN");
+	for (const batch *b = first; b; b = b->next)
+	{
+		if (*b->forget) { write_forget(b); continue; }
+		uint8_t *seen = ready ? malloc(b->nstrat ? (size_t)b->nstrat : 1) : NULL;
+		if (!seen) continue;
+		write_strategies(&q, b, seen);
+		for (int h = 0; h < b->nhosts; h++) write_host(&q, b, &b->hosts[h], seen);
+		free(seen);
+	}
 	exec_sql("COMMIT");
+	for (size_t i = 0; i < sizeof(all) / sizeof(all[0]); i++) sqlite3_finalize(*all[i].st);
 }
 
 static void *store_main(void *arg)
@@ -189,13 +305,17 @@ static void *store_main(void *arg)
 		while (!qhead && !stopping) pthread_cond_wait(&cond, &mtx);
 		if (!qhead && stopping) break;
 		batch *b = qhead;
-		qhead = b->next;
-		if (!qhead) qtail = NULL;
+		qhead = qtail = NULL;
 		pthread_mutex_unlock(&mtx);
 		pthread_mutex_lock(&dbm);
-		write_batch(b);
+		write_batches(b);
 		pthread_mutex_unlock(&dbm);
-		batch_free(b);
+		while (b)
+		{
+			batch *next = b->next;
+			batch_free(b);
+			b = next;
+		}
 		pthread_mutex_lock(&mtx);
 	}
 	pthread_mutex_unlock(&mtx);
@@ -363,6 +483,7 @@ void orch_store_snapshot(orch_pool *p, double now)
 	b->gfail = malloc((n ? n : 1) * sizeof(double));
 	if (!b->ids || !b->gok || !b->gfail) { batch_free(b); return; }
 	b->gt = now;
+	b->half_life = orch_pool_half_life(p);
 	for (int i = 0; i < n; i++)
 	{
 		snprintf(b->ids[i], ORCH_ID_MAX, "%s", orch_strategy_id(p, i));

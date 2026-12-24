@@ -1372,6 +1372,43 @@ static void test_storm(void)
 	for (int i = 0; i < 100; i++) { snprintf(key, sizeof(key), "n%d|9", i); CHECK(!orch_storm_open(key, 1300 + i, &say)); }
 }
 
+/* reports of 2026-12-24: 48 % of all failures were strangers that are switched off */
+static void test_silent_strangers_are_no_failures(void)
+{
+	char ip[32];
+	int say = 0, failed_lines = 0, said = 0;
+	/* barotrauma.exe asks 285 servers of its list, 195 answer: some lines at the start, then one for all */
+	for (int i = 0; i < 480; i++)
+	{
+		snprintf(ip, sizeof(ip), "5.%d.1.1", i);
+		double t = 100 + i * 0.1;
+		if (i % 5 < 2) orch_peer_answered("game", ip, 27015 + i % 2, t);
+		else if (!orch_peer_silent("game", ip, 27015 + i % 2, t, &say)) failed_lines++;
+		said += say > 0;
+	}
+	CHECK(failed_lines <= ORCH_PEERS_SILENT);
+	CHECK(said == 1);
+	CHECK(orch_peers_on("game", 150) && !orch_peers_on("other", 150));
+	/* a server that answered and went quiet is a failure as before */
+	orch_peer_answered("game", "9.9.9.9", 27015, 150);
+	CHECK(!orch_peer_silent("game", "9.9.9.9", 27015, 160, &say));
+	/* nobody answers: that may be a filter, the search goes on */
+	for (int i = 0; i < 40; i++) { snprintf(ip, sizeof(ip), "6.1.1.%d", i); CHECK(!orch_peer_silent("blocked", ip, 5000 + i, 100, NULL)); }
+	/* silverpalace: its servers on one port are all silent, others answer elsewhere */
+	for (int i = 0; i < 5; i++) { snprintf(ip, sizeof(ip), "7.1.1.%d", i); orch_peer_answered("palace", ip, 443, 100); }
+	for (int i = 0; i < 40; i++) { snprintf(ip, sizeof(ip), "7.2.1.%d", i); int r = orch_peer_silent("palace", ip, 8081, 100, NULL); if (i >= ORCH_PEERS_PORT) CHECK(!r); }
+	/* one address asked again and again is not many strangers */
+	for (int i = 0; i < 5; i++) { snprintf(ip, sizeof(ip), "8.1.1.%d", i); orch_peer_answered("vpn", ip, 100 + i, 100); }
+	for (int i = 0; i < 50; i++) CHECK(!orch_peer_silent("vpn", "8.8.1.1", 2000 + i, 100 + i, NULL));
+	/* ten minutes later everything starts anew */
+	CHECK(!orch_peers_on("game", 100 + 48 + ORCH_PEERS_WIN_S + 1));
+	CHECK(!orch_peer_silent("game", "5.200.1.1", 27015, 2000, &say));
+	/* the program is unknown: judged as before */
+	CHECK(!orch_peer_silent("", "1.1.1.1", 1, 100, &say) && !orch_peer_silent(NULL, "1.1.1.1", 1, 100, &say));
+	/* the table is small */
+	for (int i = 0; i < 100; i++) { snprintf(ip, sizeof(ip), "app%d", i); CHECK(!orch_peer_silent(ip, "1.1.1.1", 1, 3000 + i, &say)); }
+}
+
 static void test_no_verdict_is_said(void)
 {
 	/* one or two short answers are nothing; the fourth in a row is said, then nothing for ten minutes */
@@ -1428,10 +1465,12 @@ static void test_an_early_probe_is_no_drop(void)
 	CHECK(orch_ask_patience(9, 8, 0) == ORCH_ASK_HELD_MS);
 	CHECK(orch_ask_patience(0, 0, 1) == ORCH_ASK_QUIET_MS);  /* resent and nothing proven: the search goes on */
 	CHECK(orch_ask_patience(9, 8, 1) == ORCH_ASK_QUIET_MS);
-	CHECK(!orch_resent_is_drop(2, 2, 40)); /* two probes 40 ms after the request prove nothing */
-	CHECK(!orch_resent_is_drop(5, 2, 100));
-	CHECK(!orch_resent_is_drop(1, 2, 900));
-	CHECK(orch_resent_is_drop(2, 2, 310)); /* the second one by the timer is a drop */
+	CHECK(!orch_resent_is_drop(2, 2, 40, true)); /* two probes 40 ms after the request prove nothing */
+	CHECK(!orch_resent_is_drop(5, 2, 100, false));
+	CHECK(!orch_resent_is_drop(1, 2, 900, false));
+	CHECK(!orch_resent_is_drop(2, 2, 310, false)); /* the probe and the first timer: one lost packet, not two */
+	CHECK(orch_resent_is_drop(3, 2, 910, false));  /* the second timer is a drop */
+	CHECK(orch_resent_is_drop(2, 2, 310, true));   /* a video server: the player has a spare one, no reason to wait */
 }
 
 static void test_a_refusing_server_does_not_burn_a_proven_strategy(void)
@@ -1868,6 +1907,7 @@ int main(void)
 	test_no_probe_for_pinned_or_address_sites();
 	test_engine_mark();
 	test_storm();
+	test_silent_strangers_are_no_failures();
 	test_no_verdict_is_said();
 	test_host_failed();
 	test_browser_refused_answer();

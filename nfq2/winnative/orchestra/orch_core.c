@@ -1652,9 +1652,9 @@ bool orch_is_youtube_video(const char *host)
 	return true;
 }
 
-bool orch_resent_is_drop(int resent, int limit, uint64_t ms_since_request)
+bool orch_resent_is_drop(int resent, int limit, uint64_t ms_since_request, bool spare)
 {
-	return resent >= limit && ms_since_request >= ORCH_RESENT_MIN_MS;
+	return resent >= limit && ms_since_request >= (spare ? ORCH_RESENT_SPARE_MS : ORCH_RESENT_MIN_MS);
 }
 
 bool orch_alert_counts(orch_pool *p, const char *name, int idx, double now)
@@ -1847,6 +1847,8 @@ bool orch_pool_take_changed(orch_pool *p)
 	p->changed = false;
 	return c;
 }
+
+double orch_pool_half_life(const orch_pool *p) { return p->cfg.half_life_s; }
 
 void orch_visit_dirty(orch_pool *p, orch_host_visitor v, void *ud)
 {
@@ -2140,6 +2142,98 @@ void orch_storm_answer(const char *key)
 }
 
 /* ---- no verdict ---- */
+/* strangers (orch_core.h) */
+#define PEER_APPS 12
+#define PEER_ROWS 64
+typedef struct { uint32_t ip; uint16_t port; double t; } peer_addr;
+static struct { char app[64]; double last, said, on; int n; peer_addr silent[PEER_ROWS], heard[PEER_ROWS]; } peers[PEER_APPS];
+
+static uint32_t peer_hash(const char *s)
+{
+	uint32_t h = 2166136261u;
+	for (; *s; s++) h = (h ^ (uint8_t)*s) * 16777619u;
+	return h ? h : 1;
+}
+static int peer_app(const char *app, bool add, double now)
+{
+	int old = 0;
+	for (int i = 0; i < PEER_APPS; i++)
+	{
+		if (peers[i].app[0] && !strcmp(peers[i].app, app)) { peers[i].last = now; return i; }
+		if (peers[old].app[0] && (!peers[i].app[0] || peers[i].last < peers[old].last)) old = i;
+	}
+	if (!add) return -1;
+	memset(&peers[old], 0, sizeof(peers[old]));
+	snprintf(peers[old].app, sizeof(peers[old].app), "%s", app);
+	peers[old].last = now;
+	peers[old].said = -ORCH_PEERS_WIN_S;
+	peers[old].on = -ORCH_PEERS_WIN_S;
+	return old;
+}
+static bool peer_fresh(const peer_addr *a, double now) { return a->ip && now - a->t < ORCH_PEERS_WIN_S; }
+/* one row per address and port, the oldest gives way */
+static void peer_put(peer_addr *rows, uint32_t ip, uint16_t port, double now)
+{
+	int old = 0;
+	for (int i = 0; i < PEER_ROWS; i++)
+	{
+		if (rows[i].ip == ip && rows[i].port == port) { rows[i].t = now; return; }
+		if (rows[old].ip && (!rows[i].ip || rows[i].t < rows[old].t)) old = i;
+	}
+	rows[old] = (peer_addr){ ip, port, now };
+}
+/* different addresses: all of them, and those of one port */
+static int peer_count(const peer_addr *rows, uint16_t port, double now, int *on_port)
+{
+	int n = 0;
+	*on_port = 0;
+	for (int i = 0; i < PEER_ROWS; i++)
+	{
+		if (!peer_fresh(&rows[i], now)) continue;
+		if (rows[i].port == port) ++*on_port;
+		bool seen = false;
+		for (int k = 0; k < i && !seen; k++) seen = peer_fresh(&rows[k], now) && rows[k].ip == rows[i].ip;
+		n += !seen;
+	}
+	return n;
+}
+
+void orch_peer_answered(const char *app, const char *ip, unsigned port, double now)
+{
+	if (!app || !*app || !ip || !*ip) return;
+	peer_put(peers[peer_app(app, true, now)].heard, peer_hash(ip), (uint16_t)port, now);
+}
+
+bool orch_peer_silent(const char *app, const char *ip, unsigned port, double now, int *say)
+{
+	if (say) *say = 0;
+	if (!app || !*app || !ip || !*ip) return false;
+	int i = peer_app(app, true, now), silent_here, heard_here;
+	uint32_t h = peer_hash(ip);
+	/* an address that did answer lately and went quiet: that is a failure like any other */
+	for (int k = 0; k < PEER_ROWS; k++) if (peers[i].heard[k].ip == h && peer_fresh(&peers[i].heard[k], now)) return false;
+	peer_put(peers[i].silent, h, (uint16_t)port, now);
+	int silent = peer_count(peers[i].silent, (uint16_t)port, now, &silent_here);
+	int heard = peer_count(peers[i].heard, (uint16_t)port, now, &heard_here);
+	if (silent < ORCH_PEERS_SILENT || heard < ORCH_PEERS_ANSWERED) return false;
+	if (silent_here >= ORCH_PEERS_PORT && !heard_here) return false;
+	peers[i].on = now;
+	peers[i].n++;
+	if (now - peers[i].said >= ORCH_PEERS_WIN_S)
+	{
+		if (say) *say = peers[i].n;
+		peers[i].said = now;
+		peers[i].n = 0;
+	}
+	return true;
+}
+
+bool orch_peers_on(const char *app, double now)
+{
+	int i = app && *app ? peer_app(app, false, now) : -1;
+	return i >= 0 && now - peers[i].on < ORCH_PEERS_WIN_S;
+}
+
 #define UNJUDGED_ROWS 64
 static struct { char key[ORCH_HOST_MAX + 24]; double last, said; int n; } unjudged[UNJUDGED_ROWS];
 

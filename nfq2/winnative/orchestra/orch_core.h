@@ -149,7 +149,7 @@ bool orch_browser_refusal_counts(orch_pool *p, const char *host, double now);
 /* is a request sent again a drop? Windows resends the end of a request as a probe after about two round trips, 10-50 ms on a
  * near server; only a resend by the timer (300 ms and later) means that the packets are gone. Two probes gave "no answer" to
  * twenty live Russian sites 0.0-0.1 s after their hello (user log ZAP-1995 2026-12-22), the answer came at 0.1 s */
-bool orch_resent_is_drop(int resent, int limit, uint64_t ms_since_request);
+bool orch_resent_is_drop(int resent, int limit, uint64_t ms_since_request, bool spare);
 /* how long a request to a video server may wait for its answer before that is a failure, ms. YouTube holds a request on
  * purpose (a live stream until the next piece exists; 9 s was common), and Windows sends a request again when it did not
  * reach the server. So a request that was never resent gets HELD with any strategy: the server has it. One resend is still
@@ -185,7 +185,11 @@ void orch_chat_out(orch_chat *s, uint32_t seq, uint32_t len, uint64_t ms);
  * are old, and it is not the strategy's fault */
 int orch_chat_tick(orch_chat *s, bool deaf, uint64_t ms);
 int orch_chat_close(const orch_chat *s, bool client, bool rst, uint64_t ms);
-#define ORCH_RESENT_MIN_MS 200
+/* Windows resends an unanswered hello after about two RTT (a probe) and again at 0.3 s (its timer): two resends, one loss. The
+ * next one comes at 0.6-1.3 s. Users' logs 2026-12-24: 1095 of 1180 such failures were said before one second, and 332 times the
+ * server answered within that second. A video server is judged at once: the player has a spare one */
+#define ORCH_RESENT_MIN_MS 700
+#define ORCH_RESENT_SPARE_MS 200
 #define ORCH_ALERT_PROVEN 5.0
 #define ORCH_ALERT_PAUSE_S 60.0
 #define ORCH_BREF_S 3600.0
@@ -339,6 +343,7 @@ typedef void (*orch_host_visitor)(void *ud, const char *host, int lock, const fl
 	const uint8_t *banned, const orch_speed_view *speed);
 void orch_visit_dirty(orch_pool *p, orch_host_visitor v, void *ud);
 bool orch_pool_take_changed(orch_pool *p);
+double orch_pool_half_life(const orch_pool *p);  /* seconds, see half_life_s */
 
 /* why a strategy was chosen (the n of a CHOOSE event) */
 enum {
@@ -401,6 +406,23 @@ void orch_clear_dirty(orch_pool *p);
 bool orch_storm_open(const char *key, double now, int *say);
 /* the server sent data on a connection of key */
 void orch_storm_answer(const char *key);
+
+/* A program that asks many strangers: a list of game servers, neighbours of Windows, nodes of ZeroTier, Tor or a VPN. Most are
+ * switched off, and each silence was charged to a strategy and written as «the site does not open»: 9510 of 20002 failures
+ * in the reports of 2026-12-23..24, people read them as errors on every site. The silence of one more address proves nothing
+ * while the program has ORCH_PEERS_SILENT different silent addresses and ORCH_PEERS_ANSWERED that did answer in the last
+ * ORCH_PEERS_WIN_S: the protocol gets through. A port where ORCH_PEERS_PORT addresses were silent and none answered is judged as before: a
+ * filter may cut that service alone (game servers on 8081). UDP without a site name only.
+ * true: this silence is not a failure. *say (may be NULL): silences left out since the last line when it is time for one,
+ * else 0 */
+#define ORCH_PEERS_SILENT 8
+#define ORCH_PEERS_ANSWERED 3
+#define ORCH_PEERS_PORT 3
+#define ORCH_PEERS_WIN_S 600.0
+bool orch_peer_silent(const char *app, const char *ip, unsigned port, double now, int *say);
+void orch_peer_answered(const char *app, const char *ip, unsigned port, double now);
+/* the program asks strangers now: its choices are not worth a line each */
+bool orch_peers_on(const char *app, double now);
 
 /* Connections that end with no verdict: a short answer, a program that left early, a server that refused the connection
  * itself. One is nothing, a site that never gets a verdict learns nothing and no line of the log said why (users' logs

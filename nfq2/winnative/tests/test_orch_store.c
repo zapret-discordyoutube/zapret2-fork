@@ -128,6 +128,57 @@ int main(void)
 	orch_store_close(NULL, 5001);
 	CHECK(count(path, "SELECT fail FROM host_stat WHERE pool='tls' AND host='new.com'") == 5);
 
+	/* a snapshot writes only what changed : before 2026-12-24 every changed site and all strategies were written anew each
+	 * 10 s, 40 MB in 35 minutes on the owner's PC */
+	{
+		sqlite3 *d;
+		CHECK(sqlite3_open(path, &d) == SQLITE_OK);
+		CHECK(sqlite3_exec(d, "DELETE FROM host_stat; DELETE FROM strategy_stat; DELETE FROM host_lock;", NULL, NULL, NULL) == SQLITE_OK);
+		sqlite3_close(d);
+	}
+	CHECK(orch_store_open(path, 6000));
+	p = mk();
+	CHECK(orch_store_load(p));
+	int a = orch_strategy_find(p, "fake2"), z = orch_strategy_find(p, "split1");
+	orch_report(p, "many.org", a, false, 6000);
+	orch_report(p, "many.org", z, false, 6001);
+	orch_store_snapshot(p, 6002);
+	usleep(200000);
+	orch_report(p, "many.org", z, false, 6300);
+	orch_store_snapshot(p, 6301);
+	usleep(200000);
+	CHECK(count(path, "SELECT CAST(t AS INTEGER) FROM host_stat WHERE host='many.org' AND id='fake2'") < 6100);
+	CHECK(count(path, "SELECT CAST(t AS INTEGER) FROM host_stat WHERE host='many.org' AND id='split1'") == 6300);
+	CHECK(count(path, "SELECT CAST(t AS INTEGER) FROM strategy_stat WHERE id='fake2'") < 6100);
+	CHECK(count(path, "SELECT CAST(t AS INTEGER) FROM strategy_stat WHERE id='split1'") == 6301);
+	/* a row that says nothing new is refreshed once a day */
+	orch_report(p, "many.org", z, false, 6300 + 2 * 86400);
+	orch_store_snapshot(p, 6301 + 2 * 86400);
+	usleep(200000);
+	CHECK(count(path, "SELECT count(*) FROM host_stat WHERE host='many.org' AND t>90000") == 2);
+	/* unlocked : the lock leaves the file */
+	for (int i = 0; i < 3; i++) orch_report(p, "locked.org", a, true, 200000 + i);
+	orch_store_snapshot(p, 200010);
+	usleep(200000);
+	CHECK(count(path, "SELECT count(*) FROM host_lock WHERE host='locked.org' AND id='fake2'") == 1);
+	CHECK(orch_host_unlock(p, "locked.org"));
+	orch_store_snapshot(p, 200020);
+	orch_store_close(NULL, 200030);
+	CHECK(count(path, "SELECT count(*) FROM host_lock WHERE host='locked.org'") == 0);
+	/* the counts read back are the counts in memory */
+	CHECK(orch_store_open(path, 200040));
+	orch_pool *p2 = mk();
+	CHECK(orch_store_load(p2));
+	for (int i = 0; i < 4; i++)
+	{
+		double o1 = 0, f1 = 0, o2 = 0, f2 = 0;
+		orch_host_stat(p, "many.org", i, 200050, &o1, &f1);
+		orch_host_stat(p2, "many.org", i, 200050, &o2, &f2);
+		CHECK(o1 - o2 < 0.01 && o2 - o1 < 0.01 && f1 - f2 < 0.01 && f2 - f1 < 0.01);
+	}
+	orch_store_close(NULL, 200060);
+	orch_pool_destroy(p); orch_pool_destroy(p2);
+
 	unlink(path);
 	char w[64]; snprintf(w, sizeof(w), "%s-wal", path); unlink(w);
 	snprintf(w, sizeof(w), "%s-shm", path); unlink(w);

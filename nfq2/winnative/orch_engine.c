@@ -1643,6 +1643,10 @@ static void late_answer(oconn *c)
 	orch_report_late(c->op->pool, c->host, c->strat, now_wall());
 	report_conn = NULL;
 	addr_silence(c, false);
+	/* the first word of the server: the connection lives, and its strategy earns its success (or a real failure) like any other.
+	 * Users' logs 2026-12-24: pomogite.co.uk answered after 0.3-2 s every time, each failure was taken back, no success was ever
+	 * written, and 89 strategies went round "not tried here yet" */
+	if (!c->in_data) c->done = false;
 }
 static bool addr_down(const oconn *c);
 
@@ -2009,6 +2013,28 @@ static bool torrent_flow(const oconn *c, const struct dissect *dis)
 	return true;
 }
 
+/* no site name, UDP, not a call: the program may be asking strangers (orch_peer_silent) */
+static bool peer_flow(const oconn *c)
+{
+	return c->udp && !c->quic && c->op && !c->op->voice && c->app[0] && c->ip[0] && strchr(c->host, '/');
+}
+static bool peer_offline(const oconn *c)
+{
+	int say = 0;
+	if (!peer_flow(c) || c->in_data || !orch_peer_silent(c->app, c->ip, c->port, now_wall(), &say)) return false;
+	if (say && !c->quiet)
+	{
+		char host[ORCH_HOST_MAX * 2], app[140], line[600];
+		json_str(host, sizeof(host), c->host);
+		json_str(app, sizeof(app), c->app);
+		snprintf(line, sizeof(line), "{\"t\":%.0f,\"ev\":\"peers\",\"pool\":\"%s\",\"host\":\"%s\",\"strategy\":\"\",\"ok\":0,\"fail\":0,\"n\":%d,\"ip\":\"%s\",\"port\":%u,\"app\":\"%s\"}",
+			now_wall(), orch_pool_key(c->op->pool), host, say, c->ip, (unsigned)c->port, app);
+		DLOG("orchestra: %s\n", line);
+		orch_events_put(line);
+	}
+	return true;
+}
+
 /* a UDP flow got no answer: the failure is reported, and while rotations are left (rotate=, off by default)
  * the flow takes the next strategy for its next packets */
 /* another address of the same UDP "site" answered a moment ago: this one is an offline peer, not a blocked one.
@@ -2042,6 +2068,7 @@ static bool udp_other_path_alive(const oconn *c, uint64_t ms)
 static void udp_fail_rotate(oconn *c, const char *why)
 {
 	if (udp_peer_offline(c, now_ms())) { conn_drop(c); return; }
+	if (peer_offline(c)) { c->done = true; return; }
 	conn_finish(c, false, why);
 	if (c->strat < 0 || !c->op || !c->op->pool || c->rotations >= c->op->rotate) return;
 	int next = orch_choose(c->op->pool, c->host, now_wall());
@@ -3038,6 +3065,12 @@ static void orch_packet(oprofile *op, const t_lua_desync_context *ctx)
 		orch_storm_answer(storm_key(c, key, sizeof(key)));
 	}
 
+	if (in && dis->len_payload && dis->udp && !c->heard && peer_flow(c))
+	{
+		c->heard = true;
+		orch_peer_answered(c->app, c->ip, c->port, now_wall());
+	}
+
 	if (c->strat < 0 && !in && remote_is_local(dis))
 	{
 		/* not an internet site : pass it as it is, no strategy, no learning */
@@ -3123,6 +3156,8 @@ static void orch_packet(oprofile *op, const t_lua_desync_context *ctx)
 				int ns = orch_strategy_count(op->pool);
 				const signed char *hint = ns <= (int)sizeof(hintbuf) && hints_for(op->pool, c->host, c->ip, hintbuf, ns) ? hintbuf : NULL;
 				orch_server(op->pool, c->srv);
+				/* one stranger more: the line of the program says it (peer_offline) */
+				if (dis->udp && strchr(c->host, '/') && !op->voice && orch_peers_on(c->app, now_wall())) quiet_now = true;
 				c->strat = (nhome4 || nhome6) && c->ip[0] && ip_home(c->ip)
 					? orch_choose_home_hinted(op->pool, c->host, c->net, hint, now_wall())
 					: orch_choose_hinted(op->pool, c->host, c->net, hint, now_wall());
@@ -3380,7 +3415,7 @@ static void orch_packet(oprofile *op, const t_lua_desync_context *ctx)
 				client_burst(c, (uint32_t)dis->len_payload, c->t_last_out_ms);
 			}
 			/* while the engine itself is late, the resends in its queue say nothing about the site: they waited here */
-			bool gone = orch_resent_is_drop(c->retrans, op->retrans, now_ms() - c->t_out_ms) && wn_batch_age_ms() < ENGINE_LATE_MS;
+			bool gone = orch_resent_is_drop(c->retrans, op->retrans, now_ms() - c->t_out_ms, has_spare_servers(c)) && wn_batch_age_ms() < ENGINE_LATE_MS;
 			if (!c->in_data && (gone || c->out_data >= op->tcp_out))
 				conn_finish(c, false, gone ? "retrans" : "no_answer");
 			/* the server speaks, and the browser still resends its hello: it does not take the answer */
