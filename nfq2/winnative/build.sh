@@ -97,6 +97,9 @@ CFLAGS="-std=gnu99 $WN_OPTIMIZE -flto -ffunction-sections -fdata-sections $LJ_CP
 	-Wno-address-of-packed-member -Wno-parentheses -Wno-pointer-sign -Wno-logical-op-parentheses -Wno-dangling-else \
 	-I$DEPS/include -I$DEPS/include/luajit-2.1 -DLUAJIT -DZAPRET_GH_VER=$GH_VER-native -DZAPRET_GH_HASH=$GH_HASH"
 
+# spawn.posix (a Lua module of --interpreter mode) needs posix_spawn : not on Windows
+CFLAGS="$CFLAGS -DHAS_LUASPAWN=0"
+
 cd "$SRC"
 rm -f "$OBJ"/*.o
 W=$HERE
