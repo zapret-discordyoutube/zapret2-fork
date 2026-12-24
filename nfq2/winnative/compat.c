@@ -757,6 +757,9 @@ static BOOL WINAPI ctrl_handler(DWORD type)
 	int sig = (type == CTRL_C_EVENT || type == CTRL_BREAK_EVENT) ? SIGINT : SIGTERM;
 	void (*h)(int) = sig_handlers[sig];
 	if (!h) return FALSE;
+	fprintf(stderr, "stop asked by Windows: console event %u (%s)\n", (unsigned)type,
+		type == CTRL_C_EVENT ? "Ctrl+C" : type == CTRL_BREAK_EVENT ? "Ctrl+Break" : type == CTRL_CLOSE_EVENT ? "the console is closed" :
+		type == CTRL_LOGOFF_EVENT ? "the user signs out" : type == CTRL_SHUTDOWN_EVENT ? "the computer shuts down" : "?");
 	h(sig);
 	// windows kills the process as soon as handler returns on close/logoff/shutdown. give main loop a chance to clean up
 	if (type != CTRL_C_EVENT && type != CTRL_BREAK_EVENT) Sleep(3000);
@@ -840,6 +843,7 @@ void wn_control_poll(void)
 		if (wn_ctl_events[i] && WaitForSingleObject(wn_ctl_events[i], 0) == WAIT_OBJECT_0)
 		{
 			void (*h)(int) = sig_handlers[wn_ctl_sigs[i].sig];
+			if (wn_ctl_sigs[i].sig == SIGTERM) fprintf(stderr, "stop asked by a program: command term\n");
 			if (h)
 				h(wn_ctl_sigs[i].sig);
 			else if (wn_ctl_sigs[i].sig == SIGTERM)
@@ -1438,10 +1442,89 @@ int wn_inet_pton(int af, const char *src, void *dst)
 	return inet_pton(af, src, dst);
 }
 
+// ---------------------------------------------------------------- crash record
+// Windows writes "faulting module: unknown" for code that LuaJIT made at run time, and nothing else (users' reports
+// 22.0.1.55-95, about one person per version). one line says what the address is, the next ones who was calling
+
+static LPTOP_LEVEL_EXCEPTION_FILTER crash_next;
+static size_t crash_place(char *buf, size_t size, uintptr_t p)
+{
+	MEMORY_BASIC_INFORMATION mi;
+	char path[MAX_PATH], *name;
+	if (!VirtualQuery((void*)p, &mi, sizeof(mi))) return snprintf(buf, size, "%p (no such memory)", (void*)p);
+	if (mi.Type == MEM_IMAGE && GetModuleFileNameA((HMODULE)mi.AllocationBase, path, sizeof(path)))
+	{
+		name = strrchr(path, '\\');
+		return snprintf(buf, size, "%s+0x%llx", name ? name + 1 : path, (unsigned long long)(p - (uintptr_t)mi.AllocationBase));
+	}
+	return snprintf(buf, size, "%p (no module, base+0x%llx, region 0x%llx, state 0x%lx, protect 0x%lx, was 0x%lx)", (void*)p,
+		(unsigned long long)(p - (uintptr_t)mi.AllocationBase), (unsigned long long)mi.RegionSize, (unsigned long)mi.State,
+		(unsigned long)mi.Protect, (unsigned long)mi.AllocationProtect);
+}
+static LONG WINAPI crash_filter(EXCEPTION_POINTERS *ep)
+{
+	static volatile LONG once;
+	const EXCEPTION_RECORD *er = ep->ExceptionRecord;
+	const CONTEXT *cx = ep->ContextRecord;
+	char at[400], line[1400];
+	int n;
+	DWORD done;
+	SIZE_T got = 0;
+	HANDLE out = GetStdHandle(STD_ERROR_HANDLE);
+	if (InterlockedExchange(&once, 1)) return EXCEPTION_CONTINUE_SEARCH;
+#ifdef _WIN64
+	const uintptr_t *sp = (const uintptr_t*)cx->Rsp;
+#else
+	const uintptr_t *sp = (const uintptr_t*)cx->Esp;
+#endif
+	crash_place(at, sizeof(at), (uintptr_t)er->ExceptionAddress);
+	n = snprintf(line, sizeof(line), "CRASH 0x%lx at %s", (unsigned long)er->ExceptionCode, at);
+	if (er->ExceptionCode == EXCEPTION_ACCESS_VIOLATION && er->NumberParameters >= 2)
+	{
+		crash_place(at, sizeof(at), (uintptr_t)er->ExceptionInformation[1]);
+		n += snprintf(line + n, sizeof(line) - n, "; %s %s",
+			er->ExceptionInformation[0] == 8 ? "executing" : er->ExceptionInformation[0] ? "writing" : "reading", at);
+	}
+	n += snprintf(line + n, sizeof(line) - n, "\n");
+	WriteFile(out, line, n, &done, NULL);
+
+	unsigned char code[48];
+	if (ReadProcessMemory(GetCurrentProcess(), (const char*)er->ExceptionAddress - 16, code, sizeof(code), &got) && got == sizeof(code))
+	{
+		n = snprintf(line, sizeof(line), "CRASH bytes from -16:");
+		for (size_t i = 0; i < sizeof(code); i++) n += snprintf(line + n, sizeof(line) - n, "%s%02x", i == 16 ? " | " : " ", code[i]);
+		n += snprintf(line + n, sizeof(line) - n, "\n");
+		WriteFile(out, line, n, &done, NULL);
+	}
+#ifdef _WIN64
+	n = snprintf(line, sizeof(line), "CRASH registers: ax %llx bx %llx cx %llx dx %llx si %llx di %llx bp %llx sp %llx r8 %llx r9 %llx r10 %llx r11 %llx r12 %llx r13 %llx r14 %llx r15 %llx\n",
+		cx->Rax, cx->Rbx, cx->Rcx, cx->Rdx, cx->Rsi, cx->Rdi, cx->Rbp, cx->Rsp, cx->R8, cx->R9, cx->R10, cx->R11, cx->R12, cx->R13, cx->R14, cx->R15);
+	WriteFile(out, line, n, &done, NULL);
+#endif
+	/* what looks like a return address in our own exe or in code without a module, nearest first */
+	n = snprintf(line, sizeof(line), "CRASH callers:");
+	uintptr_t exe = (uintptr_t)GetModuleHandleW(NULL);
+	for (int i = 0, found = 0; i < 1024 && found < 16 && n < (int)sizeof(line) - 60; i++)
+	{
+		uintptr_t v;
+		MEMORY_BASIC_INFORMATION mi;
+		if (!ReadProcessMemory(GetCurrentProcess(), sp + i, &v, sizeof(v), &got)) break;
+		if (v < 0x10000 || !VirtualQuery((void*)v, &mi, sizeof(mi)) || !(mi.Protect & 0xf0)) continue;
+		if ((uintptr_t)mi.AllocationBase == exe) n += snprintf(line + n, sizeof(line) - n, " exe+0x%llx", (unsigned long long)(v - exe));
+		else if (mi.Type != MEM_IMAGE) n += snprintf(line + n, sizeof(line) - n, " jit+0x%llx", (unsigned long long)(v - (uintptr_t)mi.AllocationBase));
+		else continue;
+		found++;
+	}
+	n += snprintf(line + n, sizeof(line) - n, "\n");
+	WriteFile(out, line, n, &done, NULL);
+	return crash_next ? crash_next(ep) : EXCEPTION_CONTINUE_SEARCH;
+}
+
 // ---------------------------------------------------------------- entry point
 
 int main(void)
 {
+	crash_next = SetUnhandledExceptionFilter(crash_filter);
 	struct wn_arg_vec av = { NULL, 0, 0 };
 	char *cmdline = w_to_u8(GetCommandLineW());
 	if (!cmdline || !wn_cl_parse(cmdline, &av, 0) || av.c < 1) return 1;
@@ -1449,6 +1532,10 @@ int main(void)
 	int argc = av.c;
 	char **argv = av.v;
 
+	/* a test of the crash record (tests on Windows): 1 = a jump into data, 2 = a write to nowhere */
+	const char *ct = getenv("WINWS2_CRASH_TEST");
+	if (ct && *ct == '1') ((void(*)(void))(uintptr_t)calloc(1, 64))();
+	if (ct && *ct == '2') *(volatile int*)16 = 1;
 	if (argc >= 2 && !strncmp(argv[1], "--wn-signal=", 12)) return ctl_send(argv[1] + 12);
 
 	// "$file", and "@file" that was not expanded above, are read by upstream code into a 16K buffer.
