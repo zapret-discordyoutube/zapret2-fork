@@ -405,6 +405,36 @@ static void test_late_answer_returns_the_lock(void)
 }
 
 /* the line stands still: three networks answer late or stay silent without a bypass */
+/* a VPN tunnel: which adapters are one, what is said, and whose failures it excuses */
+static void test_tunnel(void)
+{
+	CHECK(orch_if_tunnel(53, "sing-tun Tunnel") && orch_if_tunnel(131, "") && orch_if_tunnel(53, NULL));
+	CHECK(orch_if_tunnel(6, "TAP-Windows Adapter V9") && orch_if_tunnel(6, "TAP-NordVPN Windows Adapter V9"));
+	/* the cable, Wi-Fi, a Hyper-V switch, PPPoE of a provider, a 4G modem */
+	CHECK(!orch_if_tunnel(6, "Realtek PCIe GbE Family Controller") && !orch_if_tunnel(71, "Intel Wi-Fi") && !orch_if_tunnel(6, "Hyper-V Virtual Ethernet Adapter"));
+	CHECK(!orch_if_tunnel(23, "WAN Miniport (PPPOE)") && !orch_if_tunnel(243, "Mobile") && !orch_if_tunnel(0, NULL));
+
+	orch_tunnels t;
+	int n = 0;
+	double sec = 0;
+	memset(&t, 0, sizeof(t));
+	CHECK(!orch_tunnel_broke(&t, 100, 1000));
+	CHECK(orch_tunnel_use(&t, 26, 1000));            /* said once */
+	CHECK(!orch_tunnel_use(&t, 26, 1001) && !orch_tunnel_use(&t, 26, 1400));
+	CHECK(orch_tunnel_use(&t, 40, 1400));            /* another one is another line */
+	CHECK(orch_tunnel_broke(&t, 1399, 1410));        /* began before the tunnel, broke right after it came */
+	CHECK(!orch_tunnel_broke(&t, 1405, 1410));       /* began after it: the filter's business */
+	CHECK(!orch_tunnel_broke(&t, 1399, 1500));       /* a minute later too */
+	CHECK(orch_tunnel_over(&t, 1430, &n, &sec) == 0);
+	CHECK(orch_tunnel_over(&t, 1461, &n, &sec) == 26 && n == 3 && sec == 400);
+	CHECK(orch_tunnel_over(&t, 1461, &n, &sec) == 40 && n == 1);
+	CHECK(orch_tunnel_over(&t, 1461, &n, &sec) == 0);
+	/* a tunnel used now and then is no line every minute, and its end is not said without its beginning */
+	CHECK(!orch_tunnel_use(&t, 26, 1500) && orch_tunnel_over(&t, 1580, &n, &sec) == 0);
+	CHECK(orch_tunnel_use(&t, 26, 1700));
+	for (unsigned i = 0; i < 20; i++) orch_tunnel_use(&t, 100 + i, 1701 + i); /* no room: the oldest goes */
+}
+
 static void test_line(void)
 {
 	orch_line l;
@@ -1861,6 +1891,7 @@ int main(void)
 	test_dpi_change_needs_a_majority();
 	test_late_answer_returns_the_lock();
 	test_line();
+	test_tunnel();
 	test_line_gives_the_locks_back();
 	test_smarter_every_run();
 	test_the_service_channel_of_a_call();

@@ -914,6 +914,28 @@ static struct
 	int peerlen;
 } wn_socks[WN_SOCK_MAX];
 
+// one adapter by its number : IANA type, the name the user sees and the name of the driver (UTF-8). GetIfEntry2 answers in
+// 0.1 ms ; the list of all adapters (GetAdaptersAddresses) took up to 800 ms while a VPN was starting (win10, 2026-12-24)
+typedef DWORD (WINAPI *t_GetIfEntry2)(PMIB_IF_ROW2);
+bool wn_adapter_get(unsigned int idx, struct wn_adapter *out)
+{
+	static t_GetIfEntry2 ge;
+	if (!ge)
+	{
+		HMODULE lib = LoadLibraryW(L"iphlpapi.dll");
+		ge = lib ? (t_GetIfEntry2)(void*)GetProcAddress(lib, "GetIfEntry2") : NULL;
+		if (!ge) return false;
+	}
+	MIB_IF_ROW2 row;
+	memset(&row, 0, sizeof(row));
+	row.InterfaceIndex = idx;
+	if (!idx || ge(&row) != NO_ERROR) return false;
+	out->type = row.Type;
+	if (!WideCharToMultiByte(CP_UTF8, 0, row.Alias, -1, out->name, sizeof(out->name), NULL, NULL)) *out->name = 0;
+	if (!WideCharToMultiByte(CP_UTF8, 0, row.Description, -1, out->driver, sizeof(out->driver), NULL, NULL)) *out->driver = 0;
+	return true;
+}
+
 // getifaddrs : every unicast address of every adapter, one node per address. the node, its address and the
 // adapter name sit in one allocation, so freeifaddrs frees node by node. iphlpapi is loaded at run time :
 // winws.exe (zapret1) links compat.c too and must not get a new import for a function it never calls.

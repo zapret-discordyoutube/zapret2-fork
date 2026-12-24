@@ -133,6 +133,9 @@ char *wn_basename(char *path);
 int chown(const char *path, uid_t owner, gid_t group);
 uid_t getuid(void);
 int wn_close(int fd);
+// network adapters (compat.c)
+struct wn_adapter { unsigned int type; char name[96], driver[96]; };
+bool wn_adapter_get(unsigned int idx, struct wn_adapter *out);
 char *get_current_dir_name(void);
 int wn_chdir(const char *path);
 int setenv(const char *name, const char *value, int overwrite);

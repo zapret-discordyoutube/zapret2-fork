@@ -24,6 +24,7 @@
  */
 /* paths relative to this file : a bare "lua.h" would find the header of luajit first */
 #include "../params.h"
+#include <pthread.h>
 #include "../lua.h"
 #include "../conntrack.h"
 #include "../darkmagic.h"
@@ -1352,30 +1353,124 @@ static void flow_key(char *key, size_t size, const t_ctrack *ct, const struct di
 }
 
 /* this computer's own networks (orch_core.h orch_own_nets) : read from the adapters, again every 30 s (a provider gives
- * a new IPv6 prefix after a reconnect) */
+ * a new IPv6 prefix after a reconnect). the first time at once, then in a thread of its own: Windows lists the adapters in
+ * 5 ms, but in up to 800 ms while a VPN starts (win10, 2026-12-24), and every packet waited for that */
 #define OWN_REFRESH_S 30
-static orch_own_nets own_nets;
-static time_t own_at;
+static orch_own_nets own_nets, own_fresh;
+static pthread_mutex_t own_mtx = PTHREAD_MUTEX_INITIALIZER;
+static volatile bool own_ready;
+static bool own_started;
 
-static void own_refresh(void)
+static bool own_read(orch_own_nets *fresh)
 {
-	time_t now = time(NULL);
-	if (own_at && now - own_at < OWN_REFRESH_S && now >= own_at) return;
-	own_at = now;
 	struct ifaddrs *list = NULL;
-	if (getifaddrs(&list) || !list) return;
-	orch_own_nets fresh;
-	memset(&fresh, 0, sizeof(fresh));
+	if (getifaddrs(&list) || !list) return false;
+	memset(fresh, 0, sizeof(*fresh));
 	for (struct ifaddrs *a = list; a; a = a->ifa_next)
 	{
 		if (!a->ifa_addr) continue;
 		if (a->ifa_addr->sa_family == AF_INET6)
-			orch_own_add6(&fresh, ((const struct sockaddr_in6 *)a->ifa_addr)->sin6_addr.s6_addr);
+			orch_own_add6(fresh, ((const struct sockaddr_in6 *)a->ifa_addr)->sin6_addr.s6_addr);
 		else if (a->ifa_addr->sa_family == AF_INET)
-			orch_own_add4(&fresh, ntohl(((const struct sockaddr_in *)a->ifa_addr)->sin_addr.s_addr));
+			orch_own_add4(fresh, ntohl(((const struct sockaddr_in *)a->ifa_addr)->sin_addr.s_addr));
 	}
 	freeifaddrs(list);
-	own_nets = fresh;
+	return true;
+}
+
+static void *own_main(void *arg)
+{
+	(void)arg;
+	for (;;)
+	{
+		orch_own_nets fresh;
+		sleep(OWN_REFRESH_S);
+		if (!own_read(&fresh)) continue;
+		pthread_mutex_lock(&own_mtx);
+		own_fresh = fresh;
+		own_ready = true;
+		pthread_mutex_unlock(&own_mtx);
+	}
+	return NULL;
+}
+
+static void own_refresh(void)
+{
+	if (!own_started)
+	{
+		pthread_t th;
+		orch_own_nets fresh;
+		own_started = true;
+		if (own_read(&fresh)) own_nets = fresh;
+		if (!pthread_create(&th, NULL, own_main, NULL)) pthread_detach(th);
+	}
+	if (!own_ready) return;
+	pthread_mutex_lock(&own_mtx);
+	own_nets = own_fresh;
+	own_ready = false;
+	pthread_mutex_unlock(&own_mtx);
+}
+
+/* ---- a VPN tunnel (orch_core.h orch_tunnels) ----
+ * what Windows said about an adapter is kept for a minute (a number is given anew after its adapter is gone), for a second
+ * when it knows none. the names stay in the slot: tunnel_over is said when the adapter is already gone */
+#define ADAPTERS_MAX 16
+#define ADAPTERS_S 60
+static struct { unsigned idx; time_t at; bool known; struct wn_adapter a; } adapters[ADAPTERS_MAX];
+static orch_tunnels tunnels;
+
+static const struct wn_adapter *adapter_of(unsigned idx, bool gone_too)
+{
+	time_t now = time(NULL);
+	int slot = 0;
+	for (int i = 0; i < ADAPTERS_MAX; i++)
+	{
+		if (adapters[i].idx == idx) { slot = i; break; }
+		if (adapters[i].at < adapters[slot].at) slot = i;
+	}
+	if (adapters[slot].idx != idx)
+	{
+		memset(&adapters[slot], 0, sizeof(adapters[slot]));
+		adapters[slot].idx = idx;
+	}
+	time_t age = now - adapters[slot].at;
+	if (!adapters[slot].at || age < 0 || age >= (adapters[slot].known ? ADAPTERS_S : 1))
+	{
+		adapters[slot].at = now;
+		adapters[slot].known = wn_adapter_get(idx, &adapters[slot].a);
+	}
+	return adapters[slot].known || gone_too ? &adapters[slot].a : NULL;
+}
+
+static void tunnel_event(const char *ev, unsigned idx, int n, double seconds)
+{
+	const struct wn_adapter *a = adapter_of(idx, true);
+	char name[200], driver[200], line[700];
+	json_str(name, sizeof(name), a->name);
+	json_str(driver, sizeof(driver), a->driver);
+	snprintf(line, sizeof(line), "{\"t\":%.0f,\"ev\":\"%s\",\"pool\":\"\",\"host\":\"\",\"strategy\":\"\",\"ok\":0,\"fail\":0,\"n\":%d,\"sec\":%.0f,\"name\":\"%s\",\"driver\":\"%s\"}",
+		now_wall(), ev, n, seconds, name, driver);
+	DLOG("orchestra: %s\n", line);
+	orch_events_put(line);
+}
+
+/* the packet under way leaves by a VPN tunnel. count: it begins a connection */
+static bool by_tunnel(bool count)
+{
+	unsigned idx, sub;
+	if (!wn_out_if(&idx, &sub)) return false;
+	const struct wn_adapter *a = adapter_of(idx, false);
+	if (!a || !orch_if_tunnel(a->type, a->driver)) return false;
+	if (count && orch_tunnel_use(&tunnels, idx, now_wall())) tunnel_event("tunnel", idx, 0, 0);
+	return true;
+}
+
+static void tunnel_tick(void)
+{
+	int n;
+	double seconds;
+	unsigned idx = orch_tunnel_over(&tunnels, now_wall(), &n, &seconds);
+	if (idx) tunnel_event("tunnel_over", idx, n, seconds);
 }
 
 /* addresses that are not internet sites : the local network, loopback, link-local, multicast,
@@ -1634,6 +1729,13 @@ static void conn_finish(oconn *c, bool success, const char *why)
 	if (!success && home_pass(c) && (!strcmp(why, "stalled") || !strcmp(why, "cut") || !strcmp(why, "throttled")))
 	{
 		conn_drop(c);
+		return;
+	}
+	/* a VPN has just taken over the traffic: connections opened before it may die of that */
+	if (!success && c->t_out_ms && orch_tunnel_broke(&tunnels, now_wall() - (double)(now_ms() - c->t_out_ms) / 1000.0, now_wall()))
+	{
+		unjudged_say(c, "tunnel");
+		c->done = true;
 		return;
 	}
 	c->done = true;
@@ -2524,6 +2626,7 @@ static void purge(time_t now)
 		/* while the engine stood, the answers waited in its queue: that is no silence of the sites (engine_behind) */
 		bool behind = engine_behind();
 		if (!behind) { syn_scan(); line_tick(); }
+		tunnel_tick();
 		chat_tick(now_ms());
 		/* decisions that need time : once a second over the open connections */
 		if (!behind) HASH_ITER(hh, conns, c, tmp)
@@ -2907,7 +3010,7 @@ static void orch_packet(oprofile *op, const t_lua_desync_context *ctx)
 	if (op->dns_drop_n && dis->udp) dns_packet(op, dis, in);
 	/* the SYN and the SYN-ACK only: the records of new connections (a scan of 256 slots on every packet, twice, cost the
 	 * most of the engine's own time per packet) */
-	if (dis->tcp && (dis->tcp->th_flags & TH_SYN)) syn_note(op, dis, in);
+	if (dis->tcp && (dis->tcp->th_flags & TH_SYN) && (in || !by_tunnel(false))) syn_note(op, dis, in);
 	oconn *c = conn_get(ct, op);
 	if (!c) return;
 
@@ -2974,7 +3077,14 @@ static void orch_packet(oprofile *op, const t_lua_desync_context *ctx)
 			if (home_path[0] && !nhome4 && !nhome6 && time(NULL) - home_read_at >= 60) load_home(home_path);
 			/* TCP and QUIC (vkuserphoto.ru QUIC got a bypass strategy and "no answer", owner PC 2026-12-19) */
 			if (closed_path[0] && time(NULL) - closed_checked >= 2) load_closed();
-			if (c->ip[0] && ip_closed(c->ip))
+			if (by_tunnel(true))
+			{
+				/* a VPN tunnel: nothing to bypass there, and nothing to learn */
+				c->strat = -1;
+				c->done = true;
+				c->left_alone = true;
+			}
+			else if (c->ip[0] && ip_closed(c->ip))
 			{
 				/* closed by IP, proven by the program: no strategy, no verdict, nothing learned */
 				c->strat = -1;

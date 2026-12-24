@@ -1535,6 +1535,52 @@ bool orch_line_over(orch_line *l, double now, double *seconds, int *held)
 	return true;
 }
 
+bool orch_if_tunnel(unsigned type, const char *driver)
+{
+	/* 53: wintun, WireGuard, Tailscale, OpenVPN DCO; 131: tunnel. The old TAP driver of OpenVPN calls itself Ethernet */
+	return type == 53 || type == 131 || (type == 6 && driver && (!strncmp(driver, "TAP-", 4) || strstr(driver, "TAP-Windows")));
+}
+
+bool orch_tunnel_use(orch_tunnels *t, unsigned idx, double now)
+{
+	int i, at = 0;
+	for (i = 0; i < ORCH_TUNNELS; i++)
+	{
+		if (t->e[i].idx == idx) { at = i; break; }
+		if (t->e[i].last < t->e[at].last) at = i;
+	}
+	if (t->e[at].idx != idx) { memset(&t->e[at], 0, sizeof(t->e[at])); t->e[at].idx = idx; }
+	if (!t->e[at].n) t->e[at].first = now;
+	t->e[at].n++;
+	t->e[at].last = now;
+	if (t->e[at].told || (t->e[at].said > 0 && now - t->e[at].said < ORCH_TUNNEL_SAY_S)) return false;
+	t->e[at].told = true;
+	t->e[at].said = now;
+	return true;
+}
+
+unsigned orch_tunnel_over(orch_tunnels *t, double now, int *n, double *seconds)
+{
+	for (int i = 0; i < ORCH_TUNNELS; i++)
+	{
+		if (!t->e[i].n || now - t->e[i].last < ORCH_TUNNEL_IDLE_S) continue;
+		bool told = t->e[i].told;
+		*n = t->e[i].n;
+		*seconds = t->e[i].last - t->e[i].first;
+		t->e[i].n = 0;
+		t->e[i].told = false;
+		if (told) return t->e[i].idx;
+	}
+	return 0;
+}
+
+bool orch_tunnel_broke(const orch_tunnels *t, double t_conn, double now)
+{
+	for (int i = 0; i < ORCH_TUNNELS; i++)
+		if (t->e[i].n && t->e[i].first >= t_conn && now - t->e[i].first <= ORCH_TUNNEL_GRACE_S) return true;
+	return false;
+}
+
 int orch_host_lock(orch_pool *p, const char *name)
 {
 	host_t *h = host_get(p, name, false);

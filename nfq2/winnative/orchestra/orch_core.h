@@ -262,6 +262,27 @@ int orch_line_note(orch_line *l, const char *key, bool bad, double t_req, double
 bool orch_line_down(const orch_line *l, double now);
 /* true once when the line works again: how long it stood (s) and the failures not counted */
 bool orch_line_over(orch_line *l, double now, double *seconds, int *held);
+/* A VPN tunnel on this computer (its adapter has the type "virtual"). What goes into it is encrypted before the provider sees
+ * it: there is nothing to bypass, the VPN program itself often ends the connection and takes a fake of a strategy for real
+ * data, and an answer or a refusal comes from the tunnel, not from a filter. Owner's PC 2026-12-24: a test tunnel took all
+ * traffic for 8 minutes and refused IPv6 at once; the orchestrator said "the provider changed the block" five times, dropped
+ * 37 locks and burned 30-60 strategies per site. So connections through a tunnel get no strategy and no verdict. A PPP
+ * connection (type 23) is how many providers give the internet: never a tunnel here */
+bool orch_if_tunnel(unsigned type, const char *driver);
+#define ORCH_TUNNELS 8
+#define ORCH_TUNNEL_IDLE_S 60.0   /* nothing goes through it for so long: it is over */
+#define ORCH_TUNNEL_SAY_S 600.0   /* the same tunnel is said again not sooner */
+#define ORCH_TUNNEL_GRACE_S 60.0  /* connections older than the tunnel may die of it, not of the filter */
+typedef struct {
+	struct { unsigned idx; double first, last, said; int n; bool told; } e[ORCH_TUNNELS];
+} orch_tunnels;
+/* a connection goes through the tunnel idx; true: say that it has begun */
+bool orch_tunnel_use(orch_tunnels *t, unsigned idx, double now);
+/* a tunnel that was said and is over now: its number, the connections (n) and seconds; 0 none */
+unsigned orch_tunnel_over(orch_tunnels *t, double now, int *n, double *seconds);
+/* a connection that began at t_conn broke now, and a tunnel took over the traffic in between */
+bool orch_tunnel_broke(const orch_tunnels *t, double t_conn, double now);
+
 /* the line went down: forgive the silences of the last ORCH_LINE_WINDOW_S and give back the locks they dropped. Returns how many */
 int orch_pool_line_down(orch_pool *p, double now);
 /* a connection judged on a small answer carried a big one later: the strategy passes the cut here */
