@@ -1284,6 +1284,9 @@ void orch_report_proof(orch_pool *p, const char *name, int idx, bool success, in
 	p->srv_held = false;
 	fly_done(h, idx);
 	if (success) { h->bref_t = 0; h->bref_n = 0; h->bref_asked = false; }
+	/* without bypass this name is really blocked: the refusals were of another name of the same site (zws1.web.telegram.org
+	 * with a foreign certificate from the hosts file next to web.telegram.org, 2026-12-23), the usual search goes on */
+	else if (proof != ORCH_PROOF_HOLD && idx == orch_strategy_find(p, "pass")) h->bref_t = 0;
 	if (!success && proof == ORCH_PROOF_HOLD)
 	{
 		/* the address is down, not the trick: nothing is counted against the strategy, and nothing is written either:

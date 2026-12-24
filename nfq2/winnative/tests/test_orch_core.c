@@ -1453,6 +1453,22 @@ static void test_a_certificate_the_browser_refuses_is_no_failure(void)
 	orch_report(p, "blocked.example", 3, true, 122); /* it opens after all */
 	for (int i = 0; i < 20; i++) CHECK(orch_browser_refusal_counts(p, "blocked.example", 123 + i));
 	orch_pool_destroy(p);
+
+	p = pool_new(40, 0); /* one name of the site is refused, another is really blocked: one lost try, then the search goes on */
+	pass = orch_strategy_find(p, "pass");
+	for (int i = 0; i < ORCH_BREF_TRIES; i++) orch_browser_refusal_counts(p, "telegram.org", 100);
+	orch_browser_refused(p, "telegram.org", 101);
+	CHECK(orch_choose(p, "telegram.org", 102) == pass);
+	orch_report(p, "telegram.org", pass, false, 103);
+	without = 0;
+	for (int i = 0; i < 10; i++)
+	{
+		int s = orch_choose(p, "telegram.org", 104 + i);
+		if (s == pass) without++;
+		orch_report(p, "telegram.org", s, false, 104 + i);
+	}
+	CHECK(without <= 1);
+	orch_pool_destroy(p);
 }
 
 static void test_a_server_of_its_own(void)

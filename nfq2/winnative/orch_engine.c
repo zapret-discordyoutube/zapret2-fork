@@ -2842,12 +2842,13 @@ static void alert_say(const oconn *c, int code, const char *ev)
 	}
 	said[i].n++;
 	if (now - said[i].t < 300) return;
-	char host[ORCH_HOST_MAX * 2], app[100], strat[ORCH_ID_MAX * 2], line[700];
+	char host[ORCH_HOST_MAX * 2], sni[ORCH_HOST_MAX * 2], app[100], strat[ORCH_ID_MAX * 2], line[1000];
 	json_str(host, sizeof(host), c->host);
+	json_str(sni, sizeof(sni), c->sni); /* the name the certificate must be for: the site's name may be a group */
 	json_str(app, sizeof(app), c->app);
 	json_str(strat, sizeof(strat), orch_strategy_id(c->op->pool, c->strat));
-	snprintf(line, sizeof(line), "{\"t\":%.0f,\"ev\":\"%s\",\"pool\":\"%s\",\"host\":\"%s\",\"strategy\":\"%s\",\"ok\":0,\"fail\":0,\"n\":%d,\"alert\":%d,\"ip\":\"%s\",\"port\":%u,\"app\":\"%s\"}",
-		now_wall(), ev, orch_pool_key(c->op->pool), host, strat, said[i].n, code, c->ip, (unsigned)c->port, app);
+	snprintf(line, sizeof(line), "{\"t\":%.0f,\"ev\":\"%s\",\"pool\":\"%s\",\"host\":\"%s\",\"strategy\":\"%s\",\"ok\":0,\"fail\":0,\"n\":%d,\"alert\":%d,\"sni\":\"%s\",\"ip\":\"%s\",\"port\":%u,\"app\":\"%s\"}",
+		now_wall(), ev, orch_pool_key(c->op->pool), host, strat, said[i].n, code, sni, c->ip, (unsigned)c->port, app);
 	DLOG("orchestra: %s\n", line);
 	orch_events_put(line);
 	said[i].t = now;
