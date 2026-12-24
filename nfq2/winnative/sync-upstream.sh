@@ -48,6 +48,17 @@ agent() {
 
 build() { nfq2/winnative/build.sh >"$ROOT/binaries/my/build.log" 2>&1; }
 
+# nfqws2 is released together with winws2 : an upstream commit that does not build on Linux stopped the release of 22.0.1.96.
+# built in a copy, the tree stays clean. without the compiler packages (no lua or netfilter headers) nothing is checked
+build_linux() {
+	pkg-config --exists luajit libnetfilter_queue libmnl 2>/dev/null || return 0
+	tmp=$(mktemp -d) || return 0
+	cp -r "$ROOT/nfq2" "$tmp/nfq2" && make -C "$tmp/nfq2" >"$ROOT/binaries/my/build-linux.log" 2>&1
+	rc=$?
+	rm -rf "$tmp"
+	return $rc
+}
+
 smoke() {
 	[ -n "$WN_WIN_HOST" ] || return 0
 	scp -q "$EXE" "$WN_WIN_HOST:$WN_WIN_DIR/winws2_sync.exe" || return 1
@@ -84,6 +95,13 @@ if ! build; then
 	build || rollback 13 "build still fails"
 	git add nfq2/winnative
 	git commit -q -m "winws2 native: adapt compat layer to upstream changes" || true
+fi
+if ! build_linux; then
+	agent "the Linux build (make -C nfq2, target nfqws2) fails after merging new upstream commits. The log is binaries/my/build-linux.log. Make the smallest fix in the upstream file that fails, for example a missing include. nfq2/winnative/build.sh must still succeed." || rollback 13 "linux build failed"
+	build_linux || rollback 13 "linux build still fails"
+	build || rollback 13 "build fails after the linux fix"
+	git add nfq2
+	git commit -q -m "nfqws2: fix the Linux build after the upstream merge" || true
 fi
 nfq2/winnative/tests/run.sh >>"$ROOT/binaries/my/build.log" 2>&1 || rollback 14 "host tests failed"
 smoke || rollback 15 "smoke test failed"
