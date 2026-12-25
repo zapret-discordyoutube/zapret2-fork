@@ -118,6 +118,9 @@ $TRIPLE-clang $CFLAGS -Iwindows -c "$W/split.c" -o "$OBJ/winnative_split.o"
 $TRIPLE-clang $CFLAGS -c "$W/redirect_core.c" -o "$OBJ/winnative_redirect_core.o"
 # which part of the filter Windows refuses, one line after a refusal (open_probe.c)
 $TRIPLE-clang $CFLAGS -Iwindows -c "$W/open_probe.c" -o "$OBJ/winnative_open_probe.o"
+# the checks of the list files and the names of the strategies, cheap (fast.c)
+FAST=; [ "$WN_ENGINE" = winws2 ] && FAST=-DWN_FAST_NAMES
+$TRIPLE-clang $CFLAGS $FAST -include "$W/compat.h" -I"$W/include" -Iwindows -I. -c "$W/fast.c" -o "$OBJ/winnative_fast.o"
 # built-in Lua modules of --interpreter mode (luaposix, linenoise) over the posix layer of compat.c; winws2 only
 if [ "$WN_ENGINE" = winws2 ]; then
 	for f in lua_posix/ext/posix.c lua_linenoise/*.c lua_linenoise/encodings/*.c; do
@@ -128,11 +131,11 @@ else
 	CFLAGS="$CFLAGS -DHAS_LUAPOSIX=0 -DHAS_LINENOISE=0"
 fi
 # program filter (--applist): process lookup from WinDivert SOCKET events, upstream lookup as the fallback
-WRAP=
+WRAP="-Wl,--wrap=file_mod_signature -Wl,--wrap=append_to_list_file"
 if [ "$WN_ENGINE" = winws2 ]; then
 	$TRIPLE-clang $CFLAGS -Iwindows -c "$W/applist_fast.c" -o "$OBJ/winnative_applist_fast.o"
 	$TRIPLE-clang $CFLAGS -include "$W/compat.h" -I"$W/include" -Iwindows -I. -c "$W/applist_fast_params.c" -o "$OBJ/winnative_applist_fast_params.o"
-	WRAP="-Wl,--wrap=app_process_for_conn -Wl,--wrap=app_cleanup -Wl,--wrap=windivert_init"
+	WRAP="$WRAP -Wl,--wrap=desync_instance -Wl,--wrap=app_process_for_conn -Wl,--wrap=app_cleanup -Wl,--wrap=windivert_init"
 	# native orchestrator : choice of the strategy per connection, learning, locks (orchestra/, orch_engine.c)
 	$TRIPLE-clang $CFLAGS -c "$W/orchestra/orch_core.c" -o "$OBJ/winnative_orch_core.o"
 	$TRIPLE-clang $CFLAGS -c "$W/orchestra/orch_stream.c" -o "$OBJ/winnative_orch_stream.o"
