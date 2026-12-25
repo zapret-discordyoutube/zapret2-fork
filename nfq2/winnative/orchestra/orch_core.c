@@ -1531,6 +1531,74 @@ int orch_line_note(orch_line *l, const char *key, bool bad, double t_req, double
 	return nbad;
 }
 
+static void site_of(const char *name, size_t len, char *out, size_t cap);
+
+static bool same_site(const char *a, const char *b)
+{
+	char x[ORCH_HOST_MAX], y[ORCH_HOST_MAX];
+	site_of(a, strlen(a), x, sizeof(x));
+	site_of(b, strlen(b), y, sizeof(y));
+	return *x && !strcmp(x, y);
+}
+
+static bool name_in(const char *host, const char *const *names)
+{
+	size_t l = host ? strlen(host) : 0;
+	for (; *names; names++)
+	{
+		size_t n = strlen(*names);
+		if (l >= n && !strcasecmp(host + l - n, *names) && (l == n || host[l - n - 1] == '.')) return true;
+	}
+	return false;
+}
+
+bool orch_portal_probe(const char *host)
+{
+	static const char *const names[] = { "msftconnecttest.com", "msftncsi.com", "steamconnecttest.com", "detectportal.firefox.com",
+		"connectivitycheck.gstatic.com", "captive.apple.com", NULL };
+	return name_in(host, names);
+}
+
+bool orch_portal_note(orch_portal *p, const char *to, double now)
+{
+	/* http://www.msftconnecttest.com/redirect is Microsoft's own way to its start page */
+	static const char *const own[] = { "msn.com", "microsoft.com", "bing.com", "live.com", "msftconnecttest.com", NULL };
+	if (!to || !*to || name_in(to, own)) return false;
+	bool begins = p->since <= 0;
+	if (begins) { memset(p, 0, sizeof(*p)); p->since = now; }
+	snprintf(p->to, sizeof(p->to), "%s", to);
+	p->last = now;
+	return begins;
+}
+
+bool orch_portal_holds(orch_portal *p, const char *to, bool dead, double now)
+{
+	if (p->since <= 0 || now - p->last > ORCH_PORTAL_S) return false;
+	if (to && *to && same_site(to, p->to)) p->last = now;
+	else if (!dead || p->open || now - p->last > ORCH_PORTAL_DEAD_S) return false;
+	p->held++;
+	return true;
+}
+
+void orch_portal_good(orch_portal *p, bool probe)
+{
+	if (p->since <= 0) return;
+	if (probe) p->last = -ORCH_PORTAL_S; /* over at the next look */
+	else p->open = true;
+}
+
+bool orch_portal_over(orch_portal *p, double now, double *seconds, int *held)
+{
+	if (p->since <= 0 || (p->last > 0 && now - p->last <= ORCH_PORTAL_S)) return false;
+	*seconds = p->last > 0 ? p->last - p->since : now - p->since;
+	*held = p->held;
+	char to[sizeof(p->to)];
+	memcpy(to, p->to, sizeof(to));
+	memset(p, 0, sizeof(*p));
+	memcpy(p->to, to, sizeof(to)); /* its name, for the words about the end */
+	return true;
+}
+
 bool orch_line_over(orch_line *l, double now, double *seconds, int *held)
 {
 	if (l->since <= 0) return false;

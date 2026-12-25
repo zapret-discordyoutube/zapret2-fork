@@ -458,15 +458,27 @@ static void heard_note(const char *ip, uint64_t ms)
 /* another server was heard early in this silence. Not "since it began" : when the whole line stood and came back, the others
  * are heard first and this server only at its next retransmission, up to twice the pause later (win10 2026-12-22: the line
  * stood 6 s, a connection that was about to go on was closed at 6.4 s) */
-static bool others_heard(const char *ip, uint64_t quiet_from)
+static bool heard_between(const char *ip, uint64_t from, uint64_t to)
 {
 	uint32_t m = ip_mark(ip);
-	for (uint64_t s = (quiet_from + 1000) / HEARD_STEP_MS + 1; s < (quiet_from + QUIET_MS - 500) / HEARD_STEP_MS; s++)
+	for (uint64_t s = from / HEARD_STEP_MS + 1; s < to / HEARD_STEP_MS; s++)
 	{
 		int i = (int)(s % 64);
 		if (heard[i].step == s && (heard[i].ip[0] != m || heard[i].ip[1])) return true;
 	}
 	return false;
+}
+static bool others_heard(const char *ip, uint64_t quiet_from)
+{
+	return heard_between(ip, quiet_from + 1000, quiet_from + QUIET_MS - 500);
+}
+/* a video server that says nothing to the hello: 99.6 % of those that answer do it within 2 s (54 000 connections, users'
+ * reports of 24-25.12.2026), and the player has a spare one. Waiting the usual QUIET_S cost 5.2 s for each silent server, most of
+ * all the time the site lost. Only while other servers are heard: when the whole line stands, it waits as before */
+#define VIDEO_SILENT_MS 2000
+static uint64_t silence_enough(const char *ip, bool spare, uint64_t asked, uint64_t ms)
+{
+	return spare && ms - asked < QUIET_MS && heard_between(ip, asked + 500, ms + HEARD_STEP_MS) ? VIDEO_SILENT_MS : QUIET_MS;
 }
 
 static void json_str(char *dst, size_t size, const char *s);
@@ -1892,10 +1904,61 @@ static bool line_witness(const oconn *c)
 		orch_host_stat(c->op->pool, c->host, c->strat, now_wall(), &ok, &fail) && ok >= ORCH_LINE_PROVEN && fail * 4 <= ok;
 }
 
+/* ---- the provider's own page instead of the internet (orch_core.h orch_portal) ---- */
+static orch_portal portal;
+
+static void portal_event(const char *ev, int n, int relocked, double seconds)
+{
+	char to[260], line[600];
+	json_str(to, sizeof(to), portal.to);
+	snprintf(line, sizeof(line), "{\"t\":%.0f,\"ev\":\"%s\",\"pool\":\"\",\"host\":\"\",\"strategy\":\"\",\"ok\":0,\"fail\":0,\"n\":%d,\"relocked\":%d,\"sec\":%.0f,\"loc\":\"%s\"}",
+		now_wall(), ev, n, relocked, seconds, to);
+	DLOG("orchestra: %s\n", line);
+	orch_events_put(line);
+}
+
+static const char *conn_name(const oconn *c)
+{
+	return c->sni[0] ? c->sni : c->host;
+}
+
+/* the answer led to another site (report_loc): is the whole line led there */
+static void portal_look(const oconn *c)
+{
+	if (!orch_portal_probe(conn_name(c)) || !orch_portal_note(&portal, report_loc, now_wall())) return;
+	int back = 0;
+	for (int i = 0; i < npools; i++) back += orch_pool_line_down(pools[i], now_wall());
+	portal_event("portal", 0, back, 0);
+}
+
+/* a failure of a line led to the provider's page: no strategy is to blame */
+static bool portal_fault(const oconn *c, const char *why)
+{
+	bool led = !strcmp(why, "dpi_redirect");
+	bool dead = !c->in_data || !strcmp(why, "fake_reached") || !strcmp(why, "rst") || (!strcmp(why, "stalled") && !c->in_after_req);
+	return orch_portal_holds(&portal, led ? report_loc : "", dead, now_wall());
+}
+
+static void portal_good(const oconn *c)
+{
+	if (portal.since <= 0) return;
+	if (orch_portal_probe(conn_name(c))) orch_portal_good(&portal, true);
+	/* the provider's own and other Russian sites may open without money too */
+	else if (c->tls_client && c->ip[0] && !((nhome4 || nhome6) && ip_home(c->ip))) orch_portal_good(&portal, false);
+}
+
+static void portal_tick(void)
+{
+	double seconds;
+	int held;
+	if (orch_portal_over(&portal, now_wall(), &seconds, &held)) portal_event("portal_over", held, 0, seconds);
+}
+
 static void line_tick(void)
 {
 	double seconds;
 	int held;
+	portal_tick();
 	if (orch_line_over(&line_state, now_wall(), &seconds, &held)) line_event("line_up", held, 0, seconds);
 }
 
@@ -1949,6 +2012,12 @@ static void conn_finish(oconn *c, bool success, const char *why)
 	if (!success && c->t_out_ms && orch_tunnel_broke(&tunnels, now_wall() - (double)(now_ms() - c->t_out_ms) / 1000.0, now_wall()))
 	{
 		unjudged_say(c, "tunnel");
+		c->done = true;
+		return;
+	}
+	if (success) portal_good(c);
+	else if (portal_fault(c, why))
+	{
 		c->done = true;
 		return;
 	}
@@ -2888,7 +2957,7 @@ static void purge(time_t now)
 			if (!c->in_data)
 			{
 				/* the request went out and nothing came back : dropped on the way */
-				if (c->out_data && c->t_out_ms && ms - c->t_out_ms >= QUIET_MS)
+				if (c->out_data && c->t_out_ms && ms - c->t_out_ms >= silence_enough(c->ip, has_spare_servers(c), c->t_out_ms, ms))
 				{
 					if (c->udp && !c->quic) udp_fail_rotate(c, "silent");
 					else conn_finish(c, false, "silent");
@@ -3526,7 +3595,9 @@ static void orch_packet(oprofile *op, const t_lua_desync_context *ctx)
 				/* TLS alert record as the first answer : the server or the DPI refused the hello */
 				if (c->in_data == 1 && dis->data_payload[0] == 0x15 && dis->len_payload >= 7)
 				{
-					if (orch_alert_counts(c->op->pool, c->host, c->strat, now_wall()))
+					/* a Russian server that refuses with no bypass refuses for itself: gost.stg.ozonru.me asks whether the browser
+					 * knows the GOST ciphers and says no to every usual one (25.12.2026: 864 "failures", 191 of 192 people) */
+					if (!home_pass(c) && orch_alert_counts(c->op->pool, c->host, c->strat, now_wall()))
 					{
 						report_alert = dis->data_payload[6];
 						conn_finish(c, false, "alert");
@@ -3562,6 +3633,7 @@ static void orch_packet(oprofile *op, const t_lua_desync_context *ctx)
 					!((nhome4 || nhome6) && c->ip[0] && ip_home(c->ip)) &&
 					orch_http_dpi_redirect(dis->data_payload, dis->len_payload, c->sni[0] ? c->sni : c->host, report_loc, sizeof(report_loc)))
 				{
+					portal_look(c);
 					conn_finish(c, false, "dpi_redirect");
 					report_loc[0] = 0;
 				}

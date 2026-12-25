@@ -293,6 +293,23 @@ int orch_line_note(orch_line *l, const char *key, bool bad, double t_req, double
 bool orch_line_down(const orch_line *l, double now);
 /* true once when the line works again: how long it stood (s) and the failures not counted */
 bool orch_line_over(orch_line *l, double now, double *seconds, int *held);
+/* The provider's own page instead of the whole internet: the bill is not paid, or the network asks to sign in. Windows, Steam
+ * and browsers ask addresses of their own to learn that ("connectivity test"); nobody blocks those, so a redirect of one of
+ * them speaks for the line, not for the site. Reports of 24-25.12.2026: balance.beeline.ru, promo.south.rt.ru, www.tinkoff.ru;
+ * 9 people sent 15563 failures of steamconnecttest.com alone, 30-60 strategies per site were burned and locks were lost */
+#define ORCH_PORTAL_S 600.0      /* no redirect for so long: it is over */
+#define ORCH_PORTAL_DEAD_S 60.0  /* silences are its fault only so long after a redirect, and while no foreign site opens */
+typedef struct { char to[128]; double since, last; int held; bool open; } orch_portal;
+bool orch_portal_probe(const char *host);
+/* a connectivity test was sent to the page of "to"; true: it has just begun */
+bool orch_portal_note(orch_portal *p, const char *to, double now);
+/* a failure that says nothing about the strategy. to: where the answer led ("" - no redirect), dead: nothing came through */
+bool orch_portal_holds(orch_portal *p, const char *to, bool dead, double now);
+/* a real answer. probe: of a connectivity test, else of a foreign site over TLS */
+void orch_portal_good(orch_portal *p, bool probe);
+/* true once when it is over: how long (s) and the failures not counted */
+bool orch_portal_over(orch_portal *p, double now, double *seconds, int *held);
+
 /* A VPN tunnel on this computer (its adapter has the type "virtual"). What goes into it is encrypted before the provider sees
  * it: there is nothing to bypass, the VPN program itself often ends the connection and takes a fake of a strategy for real
  * data, and an answer or a refusal comes from the tunnel, not from a filter. Owner's PC 2026-12-24: a test tunnel took all

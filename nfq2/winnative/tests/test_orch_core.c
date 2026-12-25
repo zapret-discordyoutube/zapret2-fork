@@ -1929,8 +1929,36 @@ static void test_the_service_channel_of_a_call(void)
 	CHECK(orch_chat_close(&m, false, true, 500000) == ORCH_CHAT_END);
 }
 
+/* reports of 24-25.12.2026: balance.beeline.ru instead of every page */
+static void test_portal(void)
+{
+	orch_portal p;
+	double sec = 0;
+	int held = 0;
+	memset(&p, 0, sizeof(p));
+	CHECK(orch_portal_probe("www.msftconnecttest.com") && orch_portal_probe("steamconnecttest.com") && !orch_portal_probe("notsteamconnecttest.com") && !orch_portal_probe("rutracker.org"));
+	CHECK(!orch_portal_holds(&p, "blocked.ti.ru", true, 100));               /* an ordinary stub page of the filter */
+	CHECK(!orch_portal_note(&p, "go.microsoft.com", 100) && p.since == 0);   /* the test's own redirect */
+	CHECK(orch_portal_note(&p, "balance.beeline.ru", 100));
+	CHECK(!orch_portal_note(&p, "balance.beeline.ru", 101));                 /* said once */
+	CHECK(orch_portal_holds(&p, "beeline.ru", false, 102));                  /* another site led to the same page */
+	CHECK(!orch_portal_holds(&p, "blocked.ti.ru", false, 103));              /* a stub of the filter is still a failure */
+	CHECK(orch_portal_holds(&p, "", true, 104));                             /* tls is silent without money */
+	CHECK(!orch_portal_holds(&p, "", false, 105));                           /* a cut answer is not the bill */
+	CHECK(!orch_portal_holds(&p, "", true, 102 + ORCH_PORTAL_DEAD_S + 1));   /* silences are forgiven only near a redirect */
+	CHECK(!orch_portal_over(&p, 200, &sec, &held));
+	orch_portal_good(&p, false);                                             /* foreign sites open: an advert of the provider */
+	CHECK(!orch_portal_holds(&p, "", true, 110) && orch_portal_holds(&p, "balance.beeline.ru", false, 110));
+	orch_portal_good(&p, true);                                              /* the test itself answers: paid */
+	CHECK(orch_portal_over(&p, 130, &sec, &held) && sec == 30 && held == 3 && !strcmp(p.to, "balance.beeline.ru"));
+	CHECK(!orch_portal_over(&p, 131, &sec, &held) && !orch_portal_holds(&p, "balance.beeline.ru", true, 131));
+	CHECK(orch_portal_note(&p, "10.200.247.2", 200) && orch_portal_holds(&p, "10.200.247.2", false, 210));
+	CHECK(!orch_portal_over(&p, 700, &sec, &held) && orch_portal_over(&p, 211 + ORCH_PORTAL_S, &sec, &held) && sec == 10);
+}
+
 int main(void)
 {
+	test_portal();
 	test_a_part_of_a_site_in_another_cloud();
 	test_a_part_needs_a_proof();
 	test_small_answers_leave_the_question_open();
