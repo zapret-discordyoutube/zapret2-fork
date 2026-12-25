@@ -46,6 +46,7 @@ CHECKER = {
 }
 
 local posix_sys_wait = require "posix.sys.wait"
+local posix_sys_stat = require "posix.sys.stat"
 local posix_unistd = require "posix.unistd"
 local posix_stdio = require "posix.stdio"
 local posix_libgen = require "posix.libgen"
@@ -64,8 +65,15 @@ local PROCESS_GROUP_ID
 -- fill constants once
 local function prepare()
 	UNAME=sysname()
-	ZAPRET_BASE=posix_libgen.dirname(os.getenv('EXEDIR'))
-	MDIG=ZAPRET_BASE..'/mdig/mdig'
+	local exedir = os.getenv('EXEDIR')
+	ZAPRET_BASE=posix_libgen.dirname(exedir)
+	MDIG=exedir.."/mdig"
+	if not posix_sys_stat.stat(MDIG) then
+		MDIG=ZAPRET_BASE..'/mdig/mdig'
+		if not posix_sys_stat.stat(MDIG) then
+			error("mdig not found")
+		end
+	end
 	LUABASE={'--lua-init=@'..ZAPRET_BASE..'/lua/zapret-lib.lua', '--lua-init=@'..ZAPRET_BASE..'/lua/zapret-antidpi.lua'}
 end
 
@@ -726,6 +734,12 @@ end
 -- any number of parameters (...) is passed to the tester
 -- returns working strategy table
 local function strategy_curl_tester_unprotected(target, tester, ...)
+	local function copy_per_test_settings(to,from)
+		-- copy per-test settings
+		to.repeats = from.repeats or 1
+		to.parallel = from.parallel or 0
+		to.scanlevel = from.scanlevel or "standard"
+	end
 	local curl_target, errcode, errmsg
 	local all_working={}
 	for i,url in ipairs(target.urls) do
@@ -735,10 +749,7 @@ local function strategy_curl_tester_unprotected(target, tester, ...)
 				table.insert(all_working,{url=url, domain=curl_target.domain, curl_opt=target.curl_opt, l3proto=l3proto, l4proto=target.l4proto, working={}})
 				local working = all_working[#all_working].working
 
-				-- copy per-test settings
-				curl_target.repeats = target.repeats
-				curl_target.parallel = target.parallel
-				curl_target.scanlevel = target.scanlevel
+				copy_per_test_settings(curl_target, target)
 
 				-- test without strategy
 				if strategy_curl_single_tester(curl_target,working) and target.scanlevel~="force" then
