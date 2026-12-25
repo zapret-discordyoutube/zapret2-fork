@@ -4,6 +4,9 @@
 // does not cure it and it could not be reproduced here. The driver puts one callout and one filter per direction and
 // address family into the Windows Filtering Platform, so after a refusal every one of them is tried alone and the result
 // is printed in one line. Nothing is captured : the handles only sniff, match no real packet and are closed at once.
+// FWP_E_ALREADY_EXISTS (0x80320009) : the driver unloaded while somebody's filter still held one of its sublayers, and the next
+// start finds the old sublayer. The failed start removes what is left (its own unload code), so the next try succeeds as soon
+// as that filter is gone (reproduced on win10 2026-12-25 with a foreign filter). The open is tried again a few times.
 // Upstream sources are not changed : WinDivertOpen is redirected here by a macro in compat.h.
 // Set environment variable WINWS2_OPEN_PROBE=1 to print the line before a normal start.
 
@@ -51,6 +54,13 @@ HANDLE wn_WinDivertOpen(const char *filter, WINDIVERT_LAYER layer, INT16 priorit
 
 	if (force && *force == '1' && layer == WINDIVERT_LAYER_NETWORK) probe(filter, priority);
 	h = WinDivertOpen(filter, layer, priority, flags);
+	for (int i = 1; h == INVALID_HANDLE_VALUE && GetLastError() == 0x80320009 && i <= 6; i++)
+	{
+		printf("open: the driver's old objects are still there (0x80320009), try %d\n", i + 1);
+		fflush(stdout);
+		Sleep(250);
+		h = WinDivertOpen(filter, layer, priority, flags);
+	}
 	if (h != INVALID_HANDLE_VALUE)
 	{
 		if (layer == WINDIVERT_LAYER_NETWORK && !flags) wn_diverting = h;

@@ -70,6 +70,7 @@ static UINT pkt_len(const uint8_t *p, UINT left)
 }
 
 static bool copy_needed(const uint8_t *p, UINT len);
+void wn_heat_sniffed(const uint8_t *p, size_t len); /* exempt.c */
 
 /* the answers to the questions of orch_engine.c (ask_server): empty ACKs with a SACK block. winws2 keeps empty packets out of
  * the engine, an upload has thousands of them; these are picked by the driver: the SACK option stands first or right after the
@@ -105,6 +106,7 @@ static DWORD WINAPI sniff_thread(LPVOID arg)
 			{
 				UINT l = pkt_len(b->data + off, rl - off);
 				if (!l) break;
+				wn_heat_sniffed(b->data + off, l);
 				if (copy_needed(b->data + off, l))
 				{
 					if (keep_off != off) memmove(b->data + keep_off, b->data + off, l);
@@ -236,9 +238,11 @@ char *wn_split_filters(const char *filter, const char *keep, char **sniff)
 	size_t l = strlen(filter) + kl + strlen(nk) + 1024;
 	char *m = malloc(l), *s = malloc(l);
 	if (!m || !s) { free(m); free(s); free(nk); return NULL; }
-	snprintf(m, l, "(%s) and (%s%s)", filter, DIVERT_PRED, keep);
-	if (*nk) snprintf(s, l, "(%s) and %s and (ipv6 or (true%s))", filter, SNIFF_PRED, nk);
-	else snprintf(s, l, "(%s) and %s", filter, SNIFF_PRED);
+	/* the short test first: the driver runs the filter for every packet on the processor of the network card, and a packet of a
+	 * download is refused by the diverting handle after a few steps instead of the whole long filter */
+	snprintf(m, l, "(%s%s) and (%s)", DIVERT_PRED, keep, filter);
+	if (*nk) snprintf(s, l, "%s and (%s) and (ipv6 or (true%s))", SNIFF_PRED, filter, nk);
+	else snprintf(s, l, "%s and (%s)", SNIFF_PRED, filter);
 	free(nk);
 	*sniff = s;
 	return m;
@@ -281,6 +285,8 @@ void wn_split_start(const char *sniff_filter, INT16 prio)
 	if (!th) { WinDivertClose(h); h_sniff = NULL; return; }
 	printf("split: incoming data of downloads is sniffed, not diverted\n");
 }
+
+bool wn_split_on(void) { return h_sniff != NULL; }
 
 /* the diverting handle closes (or winws2 opens it again): the sniffing one goes with it, the queue is emptied */
 void wn_split_close(HANDLE handle)

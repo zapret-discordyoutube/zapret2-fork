@@ -38,7 +38,7 @@ case "$WN_ENGINE" in
 	winws2) SRC=$NFQ2; SRCROOT=$ROOT; EXE=winws2.exe; RES=windows/res/winws_res$BITS.o; XLIBS="-liphlpapi -lntdll" ;;
 	winws1)
 		[ -d "${ZAPRET1_SRC:-}/nfq" ] || { echo "set ZAPRET1_SRC to a checkout of bol-van/zapret" >&2; exit 1; }
-		SRC=$ZAPRET1_SRC/nfq; SRCROOT=$ZAPRET1_SRC; EXE=winws.exe; RES="windows/res/$BITS/winicon.o windows/res/$BITS/winmanifest.o"; XLIBS="-lwlanapi" ;;
+		SRC=$ZAPRET1_SRC/nfq; SRCROOT=$ZAPRET1_SRC; EXE=winws.exe; RES="windows/res/$BITS/winicon.o windows/res/$BITS/winmanifest.o"; XLIBS="-lwlanapi -liphlpapi" ;;
 	*) echo "unknown engine $WN_ENGINE" >&2; exit 1 ;;
 esac
 TRIPLE=$ARCH-w64-mingw32
@@ -123,6 +123,9 @@ $TRIPLE-clang $CFLAGS -c "$W/load_log.c" -o "$OBJ/winnative_load_log.o"
 $TRIPLE-clang $CFLAGS -Iwindows -c "$W/early.c" -o "$OBJ/winnative_early.o"
 # which part of the filter Windows refuses, one line after a refusal (open_probe.c)
 $TRIPLE-clang $CFLAGS -Iwindows -c "$W/open_probe.c" -o "$OBJ/winnative_open_probe.o"
+# addresses of heavy transfers go past the engine (exempt.c; started by winws2 with the orchestrator only)
+$TRIPLE-clang $CFLAGS -c "$W/exempt.c" -o "$OBJ/winnative_exempt.o"
+$TRIPLE-clang $CFLAGS -c "$W/orchestra/orch_direct.c" -o "$OBJ/winnative_orch_direct.o"
 # the checks of the list files and the names of the strategies, cheap (fast.c)
 FAST=; [ "$WN_ENGINE" = winws2 ] && FAST=-DWN_FAST_NAMES
 $TRIPLE-clang $CFLAGS $FAST -include "$W/compat.h" -I"$W/include" -Iwindows -I. -c "$W/fast.c" -o "$OBJ/winnative_fast.o"
@@ -161,6 +164,6 @@ fi
 $TRIPLE-clang $CFLAGS -static -Wl,--gc-sections -Wl,--nxcompat -Wl,--dynamicbase -s $WRAP \
 	-o "$OUT/$EXE" "$OBJ"/*.o $RES \
 	-L"$DEPS/lib" $LUALIBS -lz -Lwindows/windivert -lwindivert$BITS \
-	-lole32 -loleaut32 $XLIBS -lws2_32 -ladvapi32 -luuid -lwinpthread
+	-lole32 -loleaut32 $XLIBS -lws2_32 -ladvapi32 -luuid -lwinpthread -lfwpuclnt -lrpcrt4
 
 ls -l "$OUT/$EXE"

@@ -141,6 +141,7 @@ extern uint32_t wn_rst_seq, wn_rst_ack;
 bool windivert_send(const uint8_t *packet, size_t len, const WINDIVERT_ADDRESS *wa);
 
 void orch_voice_hook(const uint8_t *pkt, size_t len, bool out);
+void wn_heat_packet(const uint8_t *p, size_t len, bool out); /* exempt.c */
 void orch_call_end(void);
 void orch_chat_hook(const uint8_t *pkt, size_t len, bool out);
 void orch_ask_hook(const uint8_t *pkt, size_t len, size_t hl);
@@ -193,6 +194,7 @@ uint8_t __wrap_dpi_desync_packet(uint32_t fwmark, const char *ifin, const char *
 {
 	wn_rst_want = false;
 	out_if = ifout;
+	wn_heat_packet(data_pkt, len_pkt, ifout && *ifout);
 	orch_voice_hook(data_pkt, len_pkt, ifout && *ifout);
 	orch_chat_hook(data_pkt, len_pkt, ifout && *ifout);
 	/* the answer to a question of the engine: not for the engine's own connection table (it counts packets), but the packets of a
@@ -249,6 +251,15 @@ const char *wn_redirect_filter(const char *filter)
 	printf("redirect: %d closed address(es) rewritten to working ones, their empty tcp packets captured too\n", npairs);
 	fflush(stdout);
 	return widened;
+}
+
+/* an address of a redirect: its packets are rewritten, it never goes past the engine (exempt.c) */
+bool wn_redirect_has(const uint8_t ip4[4])
+{
+	if (npairs < 0) load_pairs();
+	for (int k = 0; k < npairs; k++)
+		if (!memcmp(&pairs[k].bad, ip4, 4) || !memcmp(&pairs[k].good, ip4, 4)) return true;
+	return false;
 }
 
 /* " or ip.SrcAddr==…" for every working address of a redirect: their answers are rewritten, never only sniffed (split.c) */

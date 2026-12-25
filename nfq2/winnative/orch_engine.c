@@ -35,6 +35,7 @@
 #include "orchestra/orch_stream.h"
 #include "send_lanes.h"
 #include "load_log.h"
+#include "orchestra/orch_direct.h"
 #include <arpa/inet.h>
 #include <ifaddrs.h>
 #include <netinet/in.h>
@@ -220,6 +221,8 @@ typedef struct oconn_s {
 	uint8_t ask_len;
 	uint32_t ask_end;
 	unsigned ask_if, ask_sub;
+	bool won;                    /* judged a success */
+	uint64_t lost_ms;            /* when it was judged a failure, 0 never */
 	UT_hash_handle hh;
 } oconn;
 
@@ -531,6 +534,7 @@ static bool hello_closed_lately(const char *sni, uint64_t ms)
 	last[old].ms = ms;
 	return false;
 }
+static bool address_busy(const oconn *c);
 /* the request the server owes an answer to has waited too long (orch_ask_patience for a video server) */
 static bool asked_in_vain(const oconn *c, uint64_t ms)
 {
@@ -540,6 +544,9 @@ static bool asked_in_vain(const oconn *c, uint64_t ms)
 	/* the server itself says that it has the request and has sent nothing yet: no strategy would make it faster. A video server
 	 * keeps its own limit, its player has a spare one to go to */
 	if (!is_video_site(c->host) && orch_ask_holds(&c->ask, c->t_wait_ms, ms)) return false;
+	/* a file is being sent: the server answers when it has all of it. The engine follows only the first packets of the client
+	 * and took the rest of the upload for silence */
+	if (address_busy(c)) return false;
 	if (c->reqs)
 	{
 		orch_host_stat(c->op->pool, c->host, c->strat, now_wall(), &ok, &fail);
@@ -1996,6 +2003,149 @@ static void conn_part(oconn *c, bool success, bool big, int proof)
 	else if (orch_part_fail(c->op->pool, c->host, name, c->net, c->strat, proof, now_wall())) snprintf(c->host, sizeof(c->host), "%s", name);
 }
 
+/* ---- heavy transfers that need no engine (orchestra/orch_direct.h: why and when, exempt.c: how) ---- */
+bool wn_direct_ask(const uint8_t ip[16]);
+bool wn_redirect_has(const uint8_t ip4[4]);
+extern void (*wn_hot_hook)(const uint8_t ip[16], unsigned rate, int seconds);
+extern void (*wn_direct_off_hook)(unsigned long code);
+#define DIRECT_LOST_MS 60000   /* a failure on this address */
+#define DIRECT_SAY_S 600.0     /* one line per address */
+#define DIRECT_BUSY_S 3.0
+static orch_proof direct_proof;
+static orch_book direct_said, direct_busy;
+extern void (*wn_direct_back_hook)(const uint8_t ip[16], double seconds, int why);
+extern void (*wn_direct_slow_hook)(const uint8_t ip[16], unsigned ms);
+
+static bool ip16_of(const char *ip, uint8_t out[16])
+{
+	memset(out, 0, 16);
+	if (strchr(ip, ':')) return inet_pton(AF_INET6, ip, out) == 1;
+	out[10] = out[11] = 0xFF;
+	return inet_pton(AF_INET, ip, out + 12) == 1;
+}
+
+static bool is_pass(const oconn *c)
+{
+	return c->strat >= 0 && c->op && c->op->pool && c->strat == orch_strategy_find(c->op->pool, "pass");
+}
+
+static bool address_busy(const oconn *c)
+{
+	uint8_t ip[16];
+	return c->ip[0] && ip16_of(c->ip, ip) && orch_book_has(&direct_busy, ip, now_wall(), DIRECT_BUSY_S);
+}
+
+static void direct_chosen(const oconn *c)
+{
+	uint8_t ip[16];
+	if (c->strat >= 0 && !is_pass(c) && ip16_of(c->ip, ip)) orch_proof_needs(&direct_proof, ip);
+}
+
+static void direct_verdict(oconn *c, bool success)
+{
+	uint8_t ip[16];
+	bool known = ip16_of(c->ip, ip);
+	if (!success)
+	{
+		c->lost_ms = now_ms();
+		if (known) orch_proof_lose(&direct_proof, ip);
+		return;
+	}
+	c->won = true;
+	if (known && is_pass(c)) orch_proof_win(&direct_proof, ip);
+}
+
+/* packets of ip went at rate a second for so many seconds in a row. Every connection to it has to be one the engine has
+ * nothing more to do with: opened without a bypass, answered, no failure */
+static void direct_hot(const uint8_t ip[16], unsigned rate, int seconds)
+{
+	char text[INET6_ADDRSTRLEN];
+	double now = now_wall();
+	uint64_t ms = now_ms();
+	const oconn *best = NULL;
+	oconn *c, *tmp;
+	static const uint8_t v4[12] = { 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xFF, 0xFF };
+	bool is4 = !memcmp(ip, v4, 12);
+	orch_book_note(&direct_busy, ip, now);
+	(void)seconds;
+	if (!orch_proof_ok(&direct_proof, ip) || (is4 && wn_redirect_has(ip + 12))) return;
+	if (!(is4 ? inet_ntop(AF_INET, ip + 12, text, sizeof(text)) : inet_ntop(AF_INET6, ip, text, sizeof(text)))) return;
+	HASH_ITER(hh, conns, c, tmp)
+	{
+		if (strcmp(c->ip, text)) continue;
+		if (c->strat < 0)
+		{
+			if (!c->done) return;
+			continue;   /* a call, a torrent, a tunnel: left alone */
+		}
+		if (!is_pass(c)) return;
+		if (c->lost_ms && ms - c->lost_ms < DIRECT_LOST_MS) return;
+		if (!c->in_data)
+		{
+			if (!c->done && time(NULL) - c->seen < 10) return;
+			continue;
+		}
+		if (!best || c->won || c->seen > best->seen) best = c;
+	}
+	if (!best || !wn_direct_ask(ip)) return;
+	HASH_ITER(hh, conns, c, tmp)
+		if (!strcmp(c->ip, text))
+		{
+			/* their packets are not seen any more: no silence of theirs may be judged */
+			c->done = true;
+			c->watch = c->hang = c->late_check = false;
+		}
+	if (orch_book_has(&direct_said, ip, now, DIRECT_SAY_S)) return;
+	orch_book_note(&direct_said, ip, now);
+	char host[ORCH_HOST_MAX * 2], app[100], line[900];
+	json_str(host, sizeof(host), best->sni[0] ? best->sni : best->host);
+	json_str(app, sizeof(app), best->app);
+	snprintf(line, sizeof(line), "{\"t\":%.0f,\"ev\":\"direct\",\"pool\":\"%s\",\"host\":\"%s\",\"strategy\":\"\",\"ok\":0,\"fail\":0,\"n\":%u,\"ip\":\"%s\",\"port\":%u,\"app\":\"%s\"}",
+		now, orch_pool_key(best->op->pool), host, rate, text, (unsigned)best->port, app);
+	DLOG("orchestra: %s\n", line);
+	orch_events_put(line);
+}
+
+/* from the thread of exempt.c. a line a minute at most, n = how many times an address came back since the last one */
+static void direct_back(const uint8_t ip[16], double seconds, int why)
+{
+	static uint64_t said;
+	static int n;
+	static const uint8_t v4[12] = { 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xFF, 0xFF };
+	char text[INET6_ADDRSTRLEN] = "", line[260];
+	uint64_t ms = now_ms();
+	n++;
+	if (said && ms - said < 60000) return;
+	if (!memcmp(ip, v4, 12)) inet_ntop(AF_INET, ip + 12, text, sizeof(text)); else inet_ntop(AF_INET6, ip, text, sizeof(text));
+	snprintf(line, sizeof(line), "{\"t\":%.0f,\"ev\":\"direct_over\",\"pool\":\"\",\"host\":\"\",\"strategy\":\"\",\"ok\":0,\"fail\":0,\"n\":%d,\"ip\":\"%s\",\"sec\":%.0f,\"why\":\"%s\"}",
+		now_wall(), n, text, seconds, why == ORCH_DIRECT_BY_CONNECT ? "connect" : why == ORCH_DIRECT_BY_TIME ? "time" : "others");
+	orch_events_put(line);
+	said = ms;
+	n = 0;
+}
+
+/* from the thread of exempt.c. a line a minute at most */
+static void direct_slow(const uint8_t ip[16], unsigned took)
+{
+	static uint64_t said;
+	static const uint8_t v4[12] = { 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xFF, 0xFF };
+	char text[INET6_ADDRSTRLEN] = "", line[240];
+	uint64_t ms = now_ms();
+	if (said && ms - said < 60000) return;
+	said = ms;
+	if (!memcmp(ip, v4, 12)) inet_ntop(AF_INET, ip + 12, text, sizeof(text)); else inet_ntop(AF_INET6, ip, text, sizeof(text));
+	snprintf(line, sizeof(line), "{\"t\":%.0f,\"ev\":\"direct_slow\",\"pool\":\"\",\"host\":\"\",\"strategy\":\"\",\"ok\":0,\"fail\":0,\"n\":0,\"ip\":\"%s\",\"ms\":%u}", now_wall(), text, took);
+	orch_events_put(line);
+}
+
+/* from the thread of exempt.c */
+static void direct_off(unsigned long code)
+{
+	char line[200];
+	snprintf(line, sizeof(line), "{\"t\":%.0f,\"ev\":\"direct_off\",\"pool\":\"\",\"host\":\"\",\"strategy\":\"\",\"ok\":0,\"fail\":0,\"n\":0,\"code\":\"0x%lx\"}", now_wall(), code);
+	orch_events_put(line);
+}
+
 static void conn_finish(oconn *c, bool success, const char *why)
 {
 	if (c->done || c->strat < 0 || !c->op || !c->op->pool) return;
@@ -2022,6 +2172,7 @@ static void conn_finish(oconn *c, bool success, const char *why)
 		return;
 	}
 	c->done = true;
+	direct_verdict(c, success);
 	if (c->quiet) return;
 	{
 		char key[ORCH_HOST_MAX + 24];
@@ -3311,9 +3462,9 @@ long wn_look_longest(void); /* fast.c */
 unsigned wn_memory_load(void); /* batch.c */
 
 extern long wn_slept_ms; /* batch.c */
-static void engine_lag(long age, long busy, unsigned packets)
+static void engine_lag(long age, long busy, unsigned packets, bool copy)
 {
-	static struct { long age, busy, orch, own, send, files, names, net; unsigned packets; int fresh, times, cpu; } worst;
+	static struct { long age, busy, orch, own, send, files, names, net; unsigned packets; int fresh, times, cpu; bool copy; } worst;
 	static uint64_t said;
 	long orch = (long)(orch_us / 1000);
 	int fresh = orch_fresh;
@@ -3328,16 +3479,18 @@ static void engine_lag(long age, long busy, unsigned packets)
 		DLOG("orchestra: the computer slept for %ld ms\n", wn_slept_ms);
 	else if (age >= ENGINE_LATE_MS)
 	{
+		/* a late copy of a download says little: the traffic itself went on. A packet that really waited goes first */
+		bool worse = !worst.times || (copy == worst.copy ? age > worst.age : worst.copy);
 		worst.times++;
-		if (age > worst.age) { worst.age = age; worst.busy = busy; worst.orch = orch; worst.packets = packets; worst.fresh = fresh; worst.own = own; worst.cpu = cpu; worst.send = send; worst.files = files; worst.names = names; worst.net = net; }
+		if (worse) { worst.age = age; worst.copy = copy; worst.busy = busy; worst.orch = orch; worst.packets = packets; worst.fresh = fresh; worst.own = own; worst.cpu = cpu; worst.send = send; worst.files = files; worst.names = names; worst.net = net; }
 	}
 	if (!worst.times || (said && now - said < 10000)) return;
 	char line[600];
 	/* "names": the search for the program of a connection, "net": the questions about network adapters,
 	 * "disk": the longest look at a list file (a thread of its own waits for it), "ram": how full the memory is, percent */
-	snprintf(line, sizeof(line), "{\"t\":%.0f,\"ev\":\"lag\",\"pool\":\"\",\"host\":\"\",\"strategy\":\"\",\"ok\":0,\"fail\":0,\"n\":%d,\"ms\":%ld,\"busy\":%ld,\"orch\":%ld,\"packets\":%u,\"fresh\":%d,\"own\":%ld,\"cpu\":%d,\"send\":%ld,\"files\":%ld,\"names\":%ld,\"net\":%ld,\"disk\":%ld,\"ram\":%u}",
+	snprintf(line, sizeof(line), "{\"t\":%.0f,\"ev\":\"lag\",\"pool\":\"\",\"host\":\"\",\"strategy\":\"\",\"ok\":0,\"fail\":0,\"n\":%d,\"ms\":%ld,\"busy\":%ld,\"orch\":%ld,\"packets\":%u,\"fresh\":%d,\"own\":%ld,\"cpu\":%d,\"send\":%ld,\"files\":%ld,\"names\":%ld,\"net\":%ld,\"disk\":%ld,\"ram\":%u,\"copy\":%d}",
 		now_wall(), worst.times, worst.age, worst.busy, worst.orch, worst.packets, worst.fresh, worst.own, worst.cpu, worst.send, worst.files, worst.names, worst.net,
-		wn_look_longest(), wn_memory_load());
+		wn_look_longest(), wn_memory_load(), worst.copy ? 1 : 0);
 	DLOG("orchestra: %s\n", line);
 	orch_events_put(line);
 	memset(&worst, 0, sizeof(worst));
@@ -3499,6 +3652,7 @@ static void orch_packet(oprofile *op, const t_lua_desync_context *ctx)
 			quiet_now = false;
 			report_app = NULL;
 			report_guess = false;
+			direct_chosen(c);
 			/* QUIC is off for this site: its packets are dropped, there is nothing to judge */
 			if (c->strat >= 0 && c->strat == orch_pool_off(op->pool)) c->done = true;
 			else if (syn_only && c->strat >= 0 && op->syn_touch && c->strat < op->nsyn_touch && op->syn_touch[c->strat]) syn_mark(dis, c);
@@ -3874,6 +4028,10 @@ bool __wrap_lua_init(void)
 	files_start();
 	own_refresh(); /* Windows lists the adapters in up to 800 ms: not on the first packets */
 	if (events_started) wn_load_hook = engine_load;
+	wn_direct_off_hook = direct_off;
+	wn_direct_back_hook = direct_back;
+	wn_direct_slow_hook = direct_slow;
+	wn_hot_hook = direct_hot;
 	return true;
 }
 
@@ -3881,6 +4039,10 @@ void __wrap_lua_shutdown(void)
 {
 	oconn *c, *tmp;
 	wn_load_hook = NULL;
+	wn_hot_hook = NULL;
+	wn_direct_back_hook = NULL;
+	wn_direct_slow_hook = NULL;
+	wn_direct_off_hook = NULL;
 	for (int i = 0; i < npools; i++) orch_store_snapshot(pools[i], now_wall());
 	orch_store_close(&counters, now_wall());
 	memset(vcalls, 0, sizeof(vcalls));

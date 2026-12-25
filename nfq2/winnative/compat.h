@@ -275,7 +275,7 @@ HANDLE wn_WinDivertOpen(const char *filter, WINDIVERT_LAYER layer, INT16 priorit
 /* how late the engine is: ms since the driver took the oldest packet of the bulk in work */
 long wn_batch_age_ms(void);
 /* called after every bulk that left the engine late: age of its oldest packet, ms spent on it here, packets */
-extern void (*wn_lag_hook)(long age, long busy, unsigned packets);
+extern void (*wn_lag_hook)(long age, long busy, unsigned packets, bool copy);
 int wn_usleep(useconds_t us);
 #define WinDivertRecvEx wn_WinDivertRecvEx
 #define WinDivertSend wn_WinDivertSend

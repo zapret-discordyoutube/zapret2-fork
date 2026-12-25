@@ -24,6 +24,7 @@
 BOOL wn_split_recv(HANDLE handle, VOID *pPacket, UINT packetLen, UINT *pRecvLen, UINT64 flags, WINDIVERT_ADDRESS *pAddr, UINT *pAddrLen, LPOVERLAPPED lpOverlapped);
 bool wn_split_is_sniffed(const WINDIVERT_ADDRESS *a);
 void wn_split_close(HANDLE handle);
+void wn_direct_stop(void); /* exempt.c */
 
 static const uint8_t *rcv_buf = NULL;	// last receive buffer
 static size_t rcv_size = 0;
@@ -39,7 +40,7 @@ static int batch_off = -1;
 // how late the engine is. every packet carries the time the driver took it (QueryPerformanceCounter units). one thread
 // handles all packets : while it is busy, every connection of the computer waits. upstream does not notice it, and the
 // orchestrator took the packets that piled up meanwhile for an answerless site (user log 2026-12-22, 30 sites in a second)
-void (*wn_lag_hook)(long age, long busy, unsigned packets) = NULL;
+void (*wn_lag_hook)(long age, long busy, unsigned packets, bool copy) = NULL; // copy: a copy of a download, the traffic itself did not wait
 static LONGLONG hand_time = 0, told_stamp = 0;
 // what the engine waited for: the sends of its own thread, the looks at the list files (fast.c). since the last sample of
 // wn_load_since
@@ -196,11 +197,12 @@ static void lag_check(void)
 	wn_slept_ms = slept_ms(now);
 	// a sleep longer than the wait of the packet was over before the packet came
 	if (wn_slept_ms > late) wn_slept_ms = 0;
-	load_late(late - wn_slept_ms);
+	bool copy = wn_split_is_sniffed(&rcv_addr[0]);
+	if (!copy) load_late(late - wn_slept_ms);
 	if (!wn_lag_hook) return;
 	unsigned n = 0;
 	while (n < rcv_addr_count && rcv_addr[n].Timestamp >= told_stamp) n++;
-	wn_lag_hook(ticks_ms(now - told_stamp), hand_time ? ticks_ms(now - hand_time) : -1, n);
+	wn_lag_hook(ticks_ms(now - told_stamp), hand_time ? ticks_ms(now - hand_time) : -1, n, copy);
 }
 
 // the threads that send (send_lanes.h) are off unless asked for. on win10 2026-12-25 with 8 uploads they gave from 0.2 to 3 times the
@@ -317,6 +319,7 @@ BOOL wn_WinDivertClose(HANDLE handle)
 	rcv_buf = NULL;
 	rcv_addr = NULL;
 	rcv_addr_count = 0;
+	wn_direct_stop(); // its filters must be gone before the driver can unload
 	lanes_drain(2000); // packets given to the threads leave before the handle closes
 	wn_split_close(handle);
 	return WinDivertClose(handle);

@@ -36,6 +36,10 @@ char *__real_app_process_for_conn(uint8_t l3proto, uint8_t l4proto, const void *
 void __real_app_cleanup(void);
 bool __real_windivert_init(const char *filter, INT16 prio);
 bool wn_applist_present(void);   // applist_fast_params.c
+bool wn_orchestra_present(void);
+void wn_direct_start(bool sniffing); // exempt.c
+bool wn_split_on(void);
+void wn_direct_connect(const uint8_t ip[16]);
 
 #define WN_PROTO_TCP 6
 #define WN_PROTO_UDP 17
@@ -56,6 +60,7 @@ struct sock_entry
 	uint8_t addr[16];                       // network byte order, IPv4 as ::ffff:a.b.c.d, all zero = any
 	uint32_t pid;
 	uint64_t closed_at;                     // GetTickCount64 of CLOSE, 0 while open
+	uint64_t opened;	// when the socket was reported
 };
 
 static struct sock_entry *g_table;
@@ -69,6 +74,7 @@ static DWORD g_open_error;
 static volatile LONG64 g_lookups, g_lookup_ticks;   // every lookup, fast or upstream: count and QPC ticks spent                  // GetLastError of a failed SOCKET layer open, for the stats line
 
 struct name_entry { uint32_t pid; uint64_t at; char *name; };
+static SRWLOCK g_names_lock = SRWLOCK_INIT; // the names are found by the thread of the socket events, the engine reads them
 static struct name_entry g_names[NAME_CACHE_SIZE];
 
 // ---------------------------------------------------------------------------------------------------------
@@ -164,6 +170,7 @@ static void table_put(uint8_t proto, uint16_t port, const uint8_t addr[16], uint
 		{
 			e->pid = pid;
 			e->closed_at = 0;
+			e->opened = now;
 		}
 		return;
 	}
@@ -180,26 +187,33 @@ static void table_put(uint8_t proto, uint16_t port, const uint8_t addr[16], uint
 			memcpy(e->addr, addr, 16);
 			e->pid = pid;
 			e->closed_at = 0;
+			e->opened = now;
 			g_used++;
 			return;
 		}
 	}
 }
 
-static uint32_t table_lookup(uint8_t proto, uint16_t port, const uint8_t addr[16], uint64_t now)
+static uint32_t table_lookup(uint8_t proto, uint16_t port, const uint8_t addr[16], uint64_t now, uint64_t *opened)
 {
 	static const uint8_t any4[16] = { 0,0,0,0, 0,0,0,0, 0,0,0xFF,0xFF, 0,0,0,0 }, any6[16];
 	const uint8_t *tries[3] = { addr, any4, any6 };
 	for (int t = 0; t < 3; t++)
 	{
 		struct sock_entry *e = table_find(proto, port, tries[t]);
-		if (e && (!e->closed_at || now - e->closed_at <= CLOSED_GRACE_MS)) return e->pid;
+		if (e && (!e->closed_at || now - e->closed_at <= CLOSED_GRACE_MS))
+		{
+			*opened = e->opened;
+			return e->pid;
+		}
 	}
 	return 0;
 }
 
 // ---------------------------------------------------------------------------------------------------------
 // socket events
+
+static void name_learn(uint32_t pid);
 
 static DWORD WINAPI socket_events_thread(LPVOID arg)
 {
@@ -217,6 +231,14 @@ static DWORD WINAPI socket_events_thread(LPVOID arg)
 		}
 		uint64_t now = GetTickCount64();
 		UINT count = addr_len / sizeof(WINDIVERT_ADDRESS);
+		// an address that goes past the engine comes back before the first packets of the new connection are answered
+		for (UINT i = 0; i < count; i++)
+			if (addrs[i].Event == WINDIVERT_EVENT_SOCKET_CONNECT)
+			{
+				uint8_t remote[16];
+				addr_from_windivert(remote, addrs[i].Socket.RemoteAddr);
+				wn_direct_connect(remote);
+			}
 		AcquireSRWLockExclusive(&g_lock);
 		for (UINT i = 0; i < count; i++)
 		{
@@ -240,6 +262,9 @@ static DWORD WINAPI socket_events_thread(LPVOID arg)
 			}
 		}
 		ReleaseSRWLockExclusive(&g_lock);
+		// after the table, so that the engine never waits for a name to see the socket
+		for (UINT i = 0; i < count; i++)
+			if (addrs[i].Event != WINDIVERT_EVENT_SOCKET_CLOSE) name_learn(addrs[i].Socket.ProcessId);
 	}
 	return 0;
 }
@@ -327,17 +352,47 @@ static char *process_name_for_pid(uint32_t pid)
 	return name;
 }
 
-// result is malloced, as upstream's
-static char *cached_process_name(uint32_t pid, uint64_t now)
+static void name_keep(uint32_t pid, const char *name, uint64_t at)
 {
-	struct name_entry *slot = &g_names[pid % NAME_CACHE_SIZE];
-	if (slot->name && slot->pid == pid && now - slot->at <= NAME_CACHE_TTL_MS) return _strdup(slot->name);
-	char *name = process_name_for_pid(pid);
-	if (!name) return NULL;
-	free(slot->name);
-	slot->name = _strdup(name);
+	char *copy = _strdup(name);
+	if (!copy) return;
+	AcquireSRWLockExclusive(&g_names_lock);
+	struct name_entry *slot = &g_names[(pid >> 2) % NAME_CACHE_SIZE]; // process numbers are multiples of 4
+	char *old = slot->name;
+	slot->name = copy;
 	slot->pid = pid;
-	slot->at = now;
+	slot->at = at;
+	ReleaseSRWLockExclusive(&g_names_lock);
+	free(old);
+}
+
+// the name of a process found not earlier than NAME_CACHE_TTL_MS before "since": the number may have been another program's then
+static char *name_known(uint32_t pid, uint64_t since)
+{
+	AcquireSRWLockShared(&g_names_lock);
+	const struct name_entry *slot = &g_names[(pid >> 2) % NAME_CACHE_SIZE];
+	char *name = slot->name && slot->pid == pid && slot->at + NAME_CACHE_TTL_MS >= since ? _strdup(slot->name) : NULL;
+	ReleaseSRWLockShared(&g_names_lock);
+	return name;
+}
+
+// Windows tells a name in microseconds, but with a full memory in half a second (user's report 2026-12-25, 22.0.1.108: 476 ms), and
+// the engine asked with the first packet of a connection, every 2 s anew. Now the thread of the socket events asks
+static void name_learn(uint32_t pid)
+{
+	uint64_t now = GetTickCount64();
+	char *name = name_known(pid, now);
+	if (!name && (name = process_name_for_pid(pid))) name_keep(pid, name, now);
+	free(name);
+}
+
+// result is malloced, as upstream's
+static char *cached_process_name(uint32_t pid, uint64_t opened)
+{
+	char *name = name_known(pid, opened);
+	if (name) return name;
+	uint64_t now = GetTickCount64();
+	if ((name = process_name_for_pid(pid))) name_keep(pid, name, now);
 	return name;
 }
 
@@ -368,6 +423,8 @@ bool __wrap_windivert_init(const char *filter, INT16 prio)
 	free(main_filter);
 	free(sniff);
 	if (ok && wn_applist_present()) ensure_started();
+	// only with the events of new connections (exempt.c)
+	if (ok && wn_orchestra_present() && InterlockedCompareExchange(&g_state, 0, 0) == 1) wn_direct_start(wn_split_on());
 	return ok;
 }
 
@@ -396,12 +453,13 @@ static char *lookup(uint8_t l3proto, uint8_t l4proto, const void *src_addr, cons
 		uint64_t now = GetTickCount64();
 		AcquireSRWLockShared(&g_lock);
 		// the local end of the connection is the one a socket of this machine is bound to
-		uint32_t pid = table_lookup(l4proto, src_port, src, now);
-		if (!pid) pid = table_lookup(l4proto, dst_port, dst, now);
+		uint64_t opened = 0;
+		uint32_t pid = table_lookup(l4proto, src_port, src, now, &opened);
+		if (!pid) pid = table_lookup(l4proto, dst_port, dst, now, &opened);
 		ReleaseSRWLockShared(&g_lock);
 		if (pid)
 		{
-			char *name = cached_process_name(pid, now);
+			char *name = cached_process_name(pid, opened);
 			if (name)
 			{
 				InterlockedIncrement64(&g_hits);
@@ -432,11 +490,17 @@ void __wrap_app_cleanup(void)
 	if (InterlockedCompareExchange(&g_state, 3, 1) == 1)
 	{
 		WinDivertShutdown(g_handle, WINDIVERT_SHUTDOWN_BOTH);
-		WaitForSingleObject(g_thread, 2000);
+		// a thread that Windows still holds keeps its names and its table: the process ends in a moment anyway
+		bool ended = WaitForSingleObject(g_thread, 2000) == WAIT_OBJECT_0;
 		WinDivertClose(g_handle);
 		CloseHandle(g_thread);
 		g_handle = INVALID_HANDLE_VALUE;
 		g_thread = NULL;
+		if (!ended)
+		{
+			__real_app_cleanup();
+			return;
+		}
 	}
 	for (int i = 0; i < NAME_CACHE_SIZE; i++)
 	{
