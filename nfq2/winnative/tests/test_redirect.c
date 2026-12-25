@@ -86,8 +86,38 @@ static void test_reset(void)
 	CHECK(wn_make_reset(p, sizeof(p), 9, 185, r, sizeof(r)) == 0, "reset: not tcp");
 }
 
+static void test_ask(void)
+{
+	/* a browser's request of 20 bytes with a timestamp: 192.168.1.2:49153 -> 66.254.114.40:443, seq 256..276 */
+	uint8_t o[72] = { 0x45, 0, 0, 72, 0x12, 0x34, 0x40, 0, 128, 6, 0, 0, 192, 168, 1, 2, 66, 254, 114, 40,
+		0xC0, 0x01, 0x01, 0xBB, 0, 0, 1, 0, 0, 0, 0, 9, 0x80, 0x18, 0x01, 0xFF, 0, 0, 0, 0, 1, 1, 8, 10, 1, 2, 3, 4, 5, 6, 7, 8, [71] = 'Z' };
+	uint8_t r[128];
+	uint32_t ph = ((192 << 8) | 168) + ((1 << 8) | 2) + ((66 << 8) | 254) + ((114 << 8) | 40) + 6 + 33;
+	CHECK(wn_make_ask(o, 52, 276, 'Z', r, sizeof(r)) == 53, "ask length");
+	CHECK(r[3] == 53 && r[26] == 1 && r[27] == 19 && r[31] == 9 && r[33] == 0x10 && r[52] == 'Z', "ask: the last byte once more");
+	CHECK(!memcmp(r + 12, o + 12, 12) && !memcmp(r + 40, o + 40, 12), "ask: same way, same timestamp");
+	CHECK(verify(r, 20, 0, 0) == 0xFFFF && verify(r, 53, 20, ph) == 0xFFFF, "ask checksums");
+	CHECK(!wn_make_ask(o, 40, 276, 'Z', r, sizeof(r)) && !wn_make_ask(o, 52, 276, 'Z', r, 52), "ask: options cut, small buffer");
+	uint8_t q[60] = { 0x60, 0, 0, 0, 0, 90, 6, 60, 0x20, 1, [23] = 1, [24] = 0xFD, [39] = 2, [40] = 0xC0, 1, 1, 0xBB, [52] = 0x50, 0x18 };
+	CHECK(wn_make_ask(q, 60, 1000, 'q', r, sizeof(r)) == 61 && r[5] == 21, "ask ipv6");
+	uint32_t s6 = 6 + 21;
+	for (int i = 8; i < 40; i += 2) s6 += (uint32_t)((r[i] << 8) | r[i + 1]);
+	CHECK(verify(r, 61, 40, s6) == 0xFFFF, "ask ipv6 checksum");
+	/* discord.com 2026-12-25: an empty ACK, timestamps, a D-SACK of one byte */
+	uint8_t a[64] = { 0x45, 0, 0, 64, 0, 0, 0x40, 0, 50, 6, 0, 0, 162, 159, 138, 232, 192, 168, 1, 2,
+		0x01, 0xBB, 0xC0, 0x01, 0, 0, 0, 9, 0, 0, 1, 20, 0xB0, 0x10, 0, 9, 0, 0, 0, 0, 1, 1, 8, 10, 5, 6, 7, 8, 1, 2, 3, 4,
+		1, 1, 5, 10, 0, 0, 1, 19, 0, 0, 1, 20 };
+	CHECK(wn_ask_answer(a, sizeof(a)) == 20, "an answer");
+	a[63] = 200; CHECK(!wn_ask_answer(a, sizeof(a)), "a loss of an upload is none"); a[63] = 20;
+	a[33] = 0x11; CHECK(!wn_ask_answer(a, sizeof(a)), "FIN is none"); a[33] = 0x10;
+	a[3] = 63; CHECK(!wn_ask_answer(a, sizeof(a)), "length"); a[3] = 64;
+	a[55] = 40; CHECK(!wn_ask_answer(a, sizeof(a)), "a broken option"); a[55] = 10;
+	a[32] = 0x80; a[3] = 52; CHECK(!wn_ask_answer(a, 52), "timestamps alone");
+}
+
 int main(void)
 {
+	test_ask();
 	test_reset();
 	test_widen();
 	test_rewrite();

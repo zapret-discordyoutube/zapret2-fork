@@ -71,6 +71,14 @@ static UINT pkt_len(const uint8_t *p, UINT left)
 
 static bool copy_needed(const uint8_t *p, UINT len);
 
+/* the answers to the questions of orch_engine.c (ask_server): empty ACKs with a SACK block. winws2 keeps empty packets out of
+ * the engine, an upload has thousands of them; these are picked by the driver: the SACK option stands first or right after the
+ * timestamps. The rest of them (losses of an upload) goes in copy_needed, before the engine sees it */
+#define ASK_PRED "(inbound and !loopback and !impostor and tcp and tcp.PayloadLength==0 and tcp.Ack and !tcp.Syn and !tcp.Rst and !tcp.Fin and " \
+	"((ip and (packet32[10]==0x0101050A or packet32[13]==0x0101050A)) or (ipv6 and (packet32[15]==0x0101050A or packet32[18]==0x0101050A))))"
+bool wn_split_asks; /* the orchestrator runs (applist_fast.c) */
+size_t wn_ask_answer(const uint8_t *pkt, size_t len);
+
 static DWORD WINAPI sniff_thread(LPVOID arg)
 {
 	(void)arg;
@@ -153,6 +161,7 @@ static bool copy_needed(const uint8_t *p, UINT len)
 	else return true;
 	l4 = hl;
 	if ((proto != 6 && proto != 17) || len < l4 + 4) return true;
+	if (proto == 6 && len >= l4 + 20 && len == l4 + (UINT)(p[l4 + 12] >> 4) * 4) return wn_ask_answer(p, len) != 0;
 	for (UINT i = l4; i < l4 + 4; i++) h = (h ^ p[i]) * 16777619u;
 	h = (h ^ proto) * 16777619u;
 	if (!h) h = 1;
@@ -240,7 +249,19 @@ char *wn_split_filters(const char *filter, const char *keep, char **sniff)
 void wn_split_start(const char *sniff_filter, INT16 prio)
 {
 	if (!sniff_filter || h_sniff) return;
-	HANDLE h = WinDivertOpen(sniff_filter, WINDIVERT_LAYER_NETWORK, prio, WINDIVERT_FLAG_SNIFF | WINDIVERT_FLAG_RECV_ONLY);
+	HANDLE h = INVALID_HANDLE_VALUE;
+	size_t l = strlen(sniff_filter) + sizeof(ASK_PRED) + 16;
+	char *wide = wn_split_asks ? malloc(l) : NULL;
+	wn_split_asks = false;
+	if (wide)
+	{
+		snprintf(wide, l, "(%s) or %s", sniff_filter, ASK_PRED);
+		h = WinDivertOpen(wide, WINDIVERT_LAYER_NETWORK, prio, WINDIVERT_FLAG_SNIFF | WINDIVERT_FLAG_RECV_ONLY);
+		wn_split_asks = h != INVALID_HANDLE_VALUE;
+		if (!wn_split_asks) printf("split: the answers of silent servers stay unseen (error %lu)\n", GetLastError());
+		free(wide);
+	}
+	if (h == INVALID_HANDLE_VALUE) h = WinDivertOpen(sniff_filter, WINDIVERT_LAYER_NETWORK, prio, WINDIVERT_FLAG_SNIFF | WINDIVERT_FLAG_RECV_ONLY);
 	if (h == INVALID_HANDLE_VALUE)
 	{
 		printf("split: sniffing handle not opened (error %lu), incoming data stays diverted\n", GetLastError());

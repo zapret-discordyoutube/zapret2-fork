@@ -144,6 +144,61 @@ size_t wn_make_reset(const uint8_t *pkt, size_t len, uint32_t seq, uint32_t ack,
 
 static uint32_t get32(const uint8_t *p) { return (uint32_t)p[0] << 24 | (uint32_t)p[1] << 16 | (uint32_t)p[2] << 8 | p[3]; }
 
+size_t wn_make_ask(const uint8_t *head, size_t head_len, uint32_t end, uint8_t last, uint8_t *out, size_t cap)
+{
+	size_t hl, len = head_len + 1;
+	if (head_len < 40 || cap < len) return 0;
+	if ((head[0] >> 4) == 4) { hl = (size_t)(head[0] & 0x0F) * 4; if (hl < 20 || head[9] != 6) return 0; }
+	else if ((head[0] >> 4) == 6) { hl = 40; if (head[6] != 6) return 0; }
+	else return 0;
+	if (head_len < hl + 20 || (size_t)(head[hl + 12] >> 4) * 4 != head_len - hl) return 0;
+	memcpy(out, head, head_len);
+	out[head_len] = last;
+	uint8_t *t = out + hl;
+	uint32_t s;
+	uint16_t c;
+	put32(t + 4, end - 1);
+	t[13] = 0x10; /* ACK alone */
+	t[16] = t[17] = t[18] = t[19] = 0;
+	if (hl == 40 && (head[0] >> 4) == 6)
+	{
+		out[4] = (uint8_t)((len - 40) >> 8); out[5] = (uint8_t)(len - 40);
+		s = sum16(out + 8, 32, 0);
+	}
+	else
+	{
+		out[2] = (uint8_t)(len >> 8); out[3] = (uint8_t)len;
+		out[10] = out[11] = 0;
+		c = fold(sum16(out, hl, 0));
+		out[10] = (uint8_t)(c >> 8); out[11] = (uint8_t)c;
+		s = sum16(out + 12, 8, 0);
+	}
+	c = fold(sum16(t, len - hl, s + 6 + (uint32_t)(len - hl)));
+	t[16] = (uint8_t)(c >> 8); t[17] = (uint8_t)c;
+	return len;
+}
+
+size_t wn_ask_answer(const uint8_t *pkt, size_t len)
+{
+	size_t hl, total;
+	if (len < 40) return 0;
+	if ((pkt[0] >> 4) == 4) { hl = (size_t)(pkt[0] & 0x0F) * 4; total = (size_t)(pkt[2] << 8 | pkt[3]); if (hl < 20 || pkt[9] != 6) return 0; }
+	else if ((pkt[0] >> 4) == 6) { hl = 40; total = 40 + (size_t)(pkt[4] << 8 | pkt[5]); if (pkt[6] != 6) return 0; }
+	else return 0;
+	if (total > len || len < hl + 20) return 0;
+	const uint8_t *t = pkt + hl;
+	size_t thl = (size_t)(t[12] >> 4) * 4;
+	if (thl <= 20 || total != hl + thl || (t[13] & 0x17) != 0x10) return 0; /* data, SYN, FIN, RST: no answer of this kind */
+	for (size_t i = 20; i < thl && t[i]; )
+	{
+		if (t[i] == 1) { i++; continue; }
+		if (i + 1 >= thl || t[i + 1] < 2 || i + t[i + 1] > thl) return 0;
+		if (t[i] == 5) return t[i + 1] >= 10 && get32(t + i + 6) - get32(t + i + 2) == 1 ? hl : 0;
+		i += t[i + 1];
+	}
+	return 0;
+}
+
 size_t wn_make_refusal(const uint8_t *pkt, size_t len, uint8_t *out, size_t cap)
 {
 	uint8_t back[80];

@@ -13,6 +13,12 @@ size_t wn_make_reset(const uint8_t *pkt, size_t len, uint32_t seq, uint32_t ack,
 /* the server's refusal for a connection whose packet pkt goes out: a reset the client accepts, made of that packet with its
  * sides swapped (orch_engine.c, refuse). out holds at least 60 bytes; returns its length, 0 when pkt is not TCP */
 size_t wn_make_refusal(const uint8_t *pkt, size_t len, uint8_t *out, size_t cap);
+/* the question to a silent server (orch_core.h orch_ask): the last byte of a request once more. head: the IP and TCP headers of
+ * the client's packet that ended at end (with their options: a server drops a packet without the agreed timestamp), last: that
+ * byte itself - a server that has not got the request keeps it. out holds head_len + 1; returns the length, 0 when not TCP */
+size_t wn_make_ask(const uint8_t *head, size_t head_len, uint32_t end, uint8_t last, uint8_t *out, size_t cap);
+/* an empty ACK whose first SACK block is one byte long: what such a question is answered with. The header length, 0 when not */
+size_t wn_ask_answer(const uint8_t *pkt, size_t len);
 /* windows side (redirect.c): the filter winws2 opens WinDivert with, widened when redirects are set */
 const char *wn_redirect_filter(const char *filter);
 /* " or ip.SrcAddr==…" for the working addresses of the redirects (split.c keeps them diverted) */

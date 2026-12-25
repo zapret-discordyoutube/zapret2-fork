@@ -3,6 +3,17 @@
 #include <string.h>
 #include "params.h"
 
+/* the native orchestrator runs: a profile has its function */
+bool wn_orchestra_present(void)
+{
+	const struct desync_profile_list *dpl;
+	const struct func_list *f;
+	LIST_FOREACH(dpl, &params.desync_profiles, next)
+		LIST_FOREACH(f, &dpl->dp.lua_desync, next)
+			if (!strcmp(f->func, "orchestra")) return true;
+	return false;
+}
+
 bool wn_applist_present(void)
 {
 #if HAS_APPLIST == 1

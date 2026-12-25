@@ -115,6 +115,7 @@ $TRIPLE-clang $CFLAGS -include "$W/compat.h" -I"$W/include" -Iwindows -c "$W/bat
 # the incoming data of downloads sniffed by a second handle, not diverted (split.c; started by winws2 only, batch.c of
 # both engines calls into it)
 $TRIPLE-clang $CFLAGS -Iwindows -c "$W/split.c" -o "$OBJ/winnative_split.o"
+$TRIPLE-clang $CFLAGS -c "$W/redirect_core.c" -o "$OBJ/winnative_redirect_core.o"
 # which part of the filter Windows refuses, one line after a refusal (open_probe.c)
 $TRIPLE-clang $CFLAGS -Iwindows -c "$W/open_probe.c" -o "$OBJ/winnative_open_probe.o"
 # built-in Lua modules of --interpreter mode (luaposix, linenoise) over the posix layer of compat.c; winws2 only
@@ -143,7 +144,6 @@ if [ "$WN_ENGINE" = winws2 ]; then
 	WRAP="$WRAP -Wl,--wrap=lua_instance_cutoff_check -Wl,--wrap=lua_shutdown -Wl,--wrap=lua_init -Wl,--wrap=win_sandbox -Wl,--wrap=lua_dlog_error"
 	# a closed server address replaced by a working one of the same operator (redirect.c, WN_REDIRECT)
 	$TRIPLE-clang $CFLAGS -Iwindows -c "$W/redirect.c" -o "$OBJ/winnative_redirect.o"
-	$TRIPLE-clang $CFLAGS -c "$W/redirect_core.c" -o "$OBJ/winnative_redirect_core.o"
 	WRAP="$WRAP -Wl,--wrap=dpi_desync_packet"
 fi
 

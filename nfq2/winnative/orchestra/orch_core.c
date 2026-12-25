@@ -1604,6 +1604,33 @@ int orch_ask_patience(double ok, double fail, int resent, bool video)
 	return resent < 2 && proven ? ORCH_ASK_HELD_MS : ORCH_ASK_QUIET_MS;
 }
 
+bool orch_ask_due(orch_ask *a, uint64_t t_wait, uint64_t ms)
+{
+	if (!t_wait || ms < t_wait + ORCH_ASK_FIRST_MS || ms - t_wait >= ORCH_ASK_GIVE_UP_MS) return false;
+	if (a->t_wait != t_wait) { memset(a, 0, sizeof(*a)); a->t_wait = t_wait; }
+	if (a->sent && ms - a->t_sent < (uint64_t)(a->unanswered == 1 ? ORCH_ASK_AGAIN_MS : ORCH_ASK_KEEP_MS)) return false;
+	a->sent++;
+	a->unanswered++;
+	a->t_sent = ms;
+	return true;
+}
+
+void orch_ask_said(orch_ask *a, uint32_t seq, uint32_t ack, uint32_t in_next, uint32_t out_end, uint64_t ms)
+{
+	if (!a->unanswered) return;
+	a->unanswered = 0;
+	a->t_said = ms;
+	a->rtt_ms = (uint32_t)(ms - a->t_sent);
+	int32_t up = (int32_t)(out_end - ack), down = (int32_t)(seq - in_next);
+	a->said = up > 0 ? ORCH_SAID_UNHEARD : down > 0 ? ORCH_SAID_LOST : ORCH_SAID_HELD;
+	a->missing = (uint32_t)(up > 0 ? up : down > 0 ? down : 0);
+}
+
+bool orch_ask_holds(const orch_ask *a, uint64_t t_wait, uint64_t ms)
+{
+	return a->said == ORCH_SAID_HELD && a->t_wait == t_wait && ms - a->t_said <= ORCH_ASK_FRESH_MS;
+}
+
 int orch_chat_in(orch_chat *s, uint32_t seq, uint32_t len, uint64_t ms)
 {
 	uint32_t end = seq + len;

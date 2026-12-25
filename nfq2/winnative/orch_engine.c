@@ -182,6 +182,8 @@ typedef struct oconn_s {
 	 * handshake made 1239 "complete" answers and a lock) */
 	uint32_t in_hi;
 	bool in_hi_set;
+	bool fin_early;              /* the server's FIN came before all the data in front of it (server_closed), fin_at its place */
+	uint32_t fin_at;
 	/* the browser began with a TLS hello: a server answer that is not TLS records is no answer to it (a DPI page, or
 	 * the engine lost the record boundaries), and the browser's abort of the handshake is seen by its shape
 	 * (tls_handshake_abort). ZAP-3928-FC25-0688 2026-12-21: google.com locked on a strategy whose fake reached the
@@ -210,6 +212,12 @@ typedef struct oconn_s {
 	char app[48];
 	bool quiet;                  /* a connection of the program itself (its own checks): bypassed, never learned */
 	bool late_check;             /* failed for no answer: a late answer of the server takes the failure back */
+	/* the question to a silent server (ask_server): the headers of the client's last packet, where it ended, its last byte */
+	orch_ask ask;
+	uint8_t ask_head[120], ask_last;
+	uint8_t ask_len;
+	uint32_t ask_end;
+	unsigned ask_if, ask_sub;
 	UT_hash_handle hh;
 } oconn;
 
@@ -347,6 +355,9 @@ void wn_send_in(const uint8_t *pkt, size_t len, unsigned idx, unsigned sub);
 size_t wn_make_refusal(const uint8_t *pkt, size_t len, uint8_t *out, size_t cap);
 size_t wn_make_reset(const uint8_t *pkt, size_t len, uint32_t seq, uint32_t ack, uint8_t *out, size_t cap);
 static bool report_refused;
+size_t wn_make_ask(const uint8_t *head, size_t head_len, uint32_t end, uint8_t last, uint8_t *out, size_t cap);
+void wn_send_out(const uint8_t *pkt, size_t len, unsigned idx, unsigned sub);
+extern bool wn_split_asks; /* split.c: the answers to the questions are seen */
 static int report_alert; /* the code of the server's TLS alert (RFC 8446 6.2), 0 none */
 
 static bool is_video_site(const char *host)
@@ -377,6 +388,46 @@ static void refusal_note(oconn *c, const struct dissect *dis)
 {
 	if (!(has_spare_servers(c) || (c->tls_client && !c->udp && !c->quiet && !c->rst_len)) || !dis->tcp || !dis->data_pkt) return;
 	c->rst_len = wn_out_if(&c->rst_if, &c->rst_sub) ? (uint8_t)wn_make_refusal(dis->data_pkt, dis->len_pkt, c->rst, sizeof(c->rst)) : 0;
+}
+
+/* new data of the client: what a question to the server would repeat (orch_core.h orch_ask) */
+static void ask_note(oconn *c, const struct dissect *dis)
+{
+	size_t head = dis->len_l3 + dis->len_l4;
+	c->ask_len = 0;
+	if (!wn_split_asks || c->quiet || !c->in_data || !dis->data_pkt || !dis->len_payload || head > sizeof(c->ask_head) || dis->len_pkt < head + dis->len_payload) return;
+	if (!wn_out_if(&c->ask_if, &c->ask_sub)) return;
+	memcpy(c->ask_head, dis->data_pkt, head);
+	c->ask_last = dis->data_payload[dis->len_payload - 1];
+	c->ask_end = ntohl(dis->tcp->th_seq) + (uint32_t)dis->len_payload;
+	c->ask_len = (uint8_t)head;
+}
+
+/* a request waits: the server is asked whether it has it and whether it has answered */
+static void ask_server(oconn *c, uint64_t ms)
+{
+	uint8_t pkt[sizeof(c->ask_head) + 1];
+	if (!c->ask_len || !c->reqs || !c->t_wait_ms || c->client_fin || c->udp || !orch_ask_due(&c->ask, c->t_wait_ms, ms)) return;
+	size_t n = wn_make_ask(c->ask_head, c->ask_len, c->ask_end, c->ask_last, pkt, sizeof(pkt));
+	if (n) wn_send_out(pkt, n, c->ask_if, c->ask_sub);
+}
+
+/* its answer (redirect.c): the numbers say who keeps the page waiting */
+void orch_ask_hook(const uint8_t *pkt, size_t len, size_t hl)
+{
+	oconn *c, *tmp;
+	const uint8_t *t = pkt + hl;
+	size_t al = hl == 40 && (pkt[0] >> 4) == 6 ? 16 : 4, src = al == 16 ? 8 : 12;
+	if (len < hl + 20) return;
+	HASH_ITER(hh, conns, c, tmp)
+	{
+		if (!c->ask.unanswered || !c->ask_len || ((c->ask_head[0] ^ pkt[0]) & 0xF0)) continue;
+		const uint8_t *o = c->ask_head + (al == 16 ? 40 : (size_t)(c->ask_head[0] & 15) * 4);
+		if (memcmp(o, t + 2, 2) || memcmp(o + 2, t, 2) || memcmp(c->ask_head + src, pkt + src + al, al) || memcmp(c->ask_head + src + al, pkt + src, al)) continue;
+		uint32_t seq = (uint32_t)t[4] << 24 | (uint32_t)t[5] << 16 | (uint32_t)t[6] << 8 | t[7], ack = (uint32_t)t[8] << 24 | (uint32_t)t[9] << 16 | (uint32_t)t[10] << 8 | t[11];
+		orch_ask_said(&c->ask, seq, ack, c->in_hi, c->ask_end, now_ms());
+		return;
+	}
 }
 
 static void refuse(oconn *c)
@@ -472,6 +523,9 @@ static bool asked_in_vain(const oconn *c, uint64_t ms)
 	double ok = 0, fail = 0;
 	int patience = QUIET_MS;
 	if (!c->t_wait_ms || ms - c->t_wait_ms < QUIET_MS) return false;
+	/* the server itself says that it has the request and has sent nothing yet: no strategy would make it faster. A video server
+	 * keeps its own limit, its player has a spare one to go to */
+	if (!is_video_site(c->host) && orch_ask_holds(&c->ask, c->t_wait_ms, ms)) return false;
 	if (c->reqs)
 	{
 		orch_host_stat(c->op->pool, c->host, c->strat, now_wall(), &ok, &fail);
@@ -595,6 +649,12 @@ static void json_str(char *dst, size_t size, const char *s)
 	dst[j] = 0;
 }
 
+static const char *ask_word(const orch_ask *a)
+{
+	static const char *const words[] = { "", "held", "lost", "unheard" };
+	return words[a->said];
+}
+
 static void on_event(void *ud, const orch_event *ev)
 {
 	static const char *names[] = { "choose", "success", "fail", "lock", "unlock", "dpi_changed", "reset", "faster", "server", "late", "relock", "part" };
@@ -681,6 +741,9 @@ static void on_event(void *ud, const orch_event *ev)
 			len += snprintf(line + len, sizeof(line) - len, ",\"ask_resent\":%d", c->ask_resent);
 		if (c->held_ms >= 2000 && len > 0 && (size_t)len < sizeof(line))
 			len += snprintf(line + len, sizeof(line) - len, ",\"held\":%u", c->held_ms);
+		/* what the server said when it was asked (ask_server), and after how long: "said" is why the answer is late */
+		if (c->ask.sent && (ev->kind != ORCH_EV_SUCCESS || c->held_ms >= 2000) && len > 0 && (size_t)len < sizeof(line))
+			len += snprintf(line + len, sizeof(line) - len, ",\"asked\":%d,\"said\":\"%s\",\"said_ms\":%u,\"missing\":%u", c->ask.sent, ask_word(&c->ask), c->ask.rtt_ms, c->ask.missing);
 		if (c->gap_ms >= 700 && len > 0 && (size_t)len < sizeof(line))
 			len += snprintf(line + len, sizeof(line) - len, ",\"gap\":%u", c->gap_ms);
 		if (c->idle_ms >= 500 && len > 0 && (size_t)len < sizeof(line))
@@ -1589,6 +1652,23 @@ static uint32_t in_fresh(oconn *c, uint32_t seq, uint32_t len)
 	return (uint32_t)d < len ? (uint32_t)d : len;
 }
 
+/* this packet brings the end of the server's data: its FIN, or the last piece in front of a FIN that came earlier. The FIN goes
+ * through the diverting handle and the data through the sniffing one (split.c), so the FIN may be here first; and when the
+ * answer is lost on the way, a FIN alone still comes. Taken for "closed with nothing said", it left a slow site without its
+ * success and a swallowed answer without a failure (win10 2026-12-25: 1 of 3 answers after 9 s, 2 of 2 lost ones) */
+static bool server_closed(oconn *c, const struct dissect *dis)
+{
+	uint32_t end = ntohl(dis->tcp->th_seq) + (uint32_t)dis->len_payload;
+	if (dis->tcp->th_flags & TH_FIN)
+	{
+		if (!c->in_hi_set || (int32_t)(end - c->in_hi) <= 0) return true;
+		c->fin_early = true;
+		c->fin_at = end;
+		return false;
+	}
+	return c->fin_early && dis->len_payload && (int32_t)(c->fin_at - c->in_hi) <= 0;
+}
+
 /* a plaintext fatal TLS alert from the browser: it refused the server's handshake (the record of an alert
  * sent before the keys are agreed is 2 bytes: level 2 = fatal). After the handshake alerts are encrypted and
  * longer, a close_notify never matches. Typical when a fake of the strategy reached the server: the server
@@ -1639,7 +1719,8 @@ static void late_answer(oconn *c)
 	orch_server(c->op->pool, c->srv);
 	/* first what it says about the line: the locks come back with it */
 	/* TLS only: other programs keep a connection open and quiet on purpose */
-	if (c->tls_client && c->t_out_ms && now_ms() - c->t_out_ms >= ORCH_LINE_LATE_MS) line_note(c, true);
+	/* ... unless the server has said that it was the one who waited */
+	if (c->tls_client && c->t_out_ms && now_ms() - c->t_out_ms >= ORCH_LINE_LATE_MS && c->ask.said != ORCH_SAID_HELD) line_note(c, true);
 	orch_report_late(c->op->pool, c->host, c->strat, now_wall());
 	report_conn = NULL;
 	addr_silence(c, false);
@@ -2170,6 +2251,7 @@ static void watch_packet(oconn *c, const struct dissect *dis, bool in)
 			c->out_end_set = true;
 			c->t_last_out_ms = ms;
 			c->ask_resent = 0;
+			ask_note(c, dis);
 			client_burst(c, (uint32_t)dis->len_payload, ms);
 		}
 		else c->ask_resent++;
@@ -2660,6 +2742,7 @@ static void purge(time_t now)
 		{
 			if (c->strat < 0 || !c->op) continue;
 			uint64_t ms = now_ms();
+			if (!c->done || c->watch) ask_server(c, ms);
 			if (c->done)
 			{
 				if (!c->watch) orch_stream_free(&c->st);
@@ -2717,6 +2800,12 @@ static void purge(time_t now)
 				 * QUIET_S: the stream froze (the TSPU volume block can stop right after a whole record;
 				 * store.steampowered.com 2026-12-17 showed "complete" at 7-17 KB while the page never loaded) */
 				else if (asked_in_vain(c, ms)) conn_finish(c, false, "stalled");
+				/* a minute, and the server still says that it thinks: nothing to judge here */
+				else if (c->t_wait_ms && ms - c->t_wait_ms >= ORCH_ASK_GIVE_UP_MS - ORCH_ASK_FRESH_MS + 1000 && orch_ask_holds(&c->ask, c->t_wait_ms, ms))
+				{
+					unjudged_say(c, "server_slow");
+					c->done = true;
+				}
 				/* the browser resent its hello after a whole answer: it did not take it (see fake_reached) */
 				else if (c->tls_client && c->retrans_in && !c->out_after_in && c->strat != orch_strategy_find(c->op->pool, "pass"))
 					conn_finish(c, false, "unheard");
@@ -3336,7 +3425,7 @@ static void orch_packet(oprofile *op, const t_lua_desync_context *ctx)
 					conn_finish(c, true, "dialogue");
 			}
 			/* the server closed after a complete answer */
-			if ((dis->tcp->th_flags & TH_FIN) && c->in_data && !tls_incomplete(c))
+			if (!c->done && c->in_data && server_closed(c, dis) && !tls_incomplete(c))
 			{
 				/* closed at once after the request with next to nothing: no server does that to a browser request;
 				 * a fake of the strategy broke the request, or the filter closed it (ei.phncdn.com on another user's PC
@@ -3412,6 +3501,7 @@ static void orch_packet(oprofile *op, const t_lua_desync_context *ctx)
 				if (!c->first_out) c->first_out = time(NULL);
 				if (!c->t_out_ms) c->t_out_ms = now_ms();
 				c->t_last_out_ms = now_ms();
+				ask_note(c, dis);
 				client_burst(c, (uint32_t)dis->len_payload, c->t_last_out_ms);
 			}
 			/* while the engine itself is late, the resends in its queue say nothing about the site: they waited here */

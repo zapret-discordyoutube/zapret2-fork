@@ -1454,6 +1454,37 @@ static void test_the_second_name_of_a_video_server(void)
 	CHECK(!orch_is_youtube_video(""));
 }
 
+/* owner 2026-12-25: a late answer alone does not say who was late, the site or the filter; the server itself is asked */
+static void test_a_silent_server_is_asked(void)
+{
+	orch_ask a = { 0 };
+	uint64_t w = 100000;
+	CHECK(!orch_ask_due(&a, 0, w));                      /* nobody waits */
+	CHECK(!orch_ask_due(&a, w, w + 1400));
+	CHECK(orch_ask_due(&a, w, w + 1600) && a.sent == 1);
+	CHECK(!orch_ask_due(&a, w, w + 2000));
+	CHECK(orch_ask_due(&a, w, w + 2700) && a.sent == 2);  /* no answer: once more before the verdict at 4 s */
+	CHECK(!orch_ask_due(&a, w, w + 3900));                /* and then rarely */
+	CHECK(!orch_ask_holds(&a, w, w + 3900));              /* silence proves nothing: Meta's answers are not seen */
+	/* the server has all 700 bytes and has sent nothing beyond what came */
+	orch_ask_said(&a, 5000, 1700, 5000, 1700, w + 2780);
+	CHECK(a.said == ORCH_SAID_HELD && a.rtt_ms == 80 && !a.missing);
+	CHECK(orch_ask_holds(&a, w, w + 4000) && !orch_ask_holds(&a, w, w + 2780 + ORCH_ASK_FRESH_MS + 1));
+	CHECK(!orch_ask_holds(&a, w + 9000, w + 4000));       /* another request: asked anew */
+	CHECK(!orch_ask_due(&a, w, w + 7000) && orch_ask_due(&a, w, w + 7800));
+	/* it has sent 1448 bytes that never came */
+	orch_ask_said(&a, 6448, 1700, 5000, 1700, w + 7900);
+	CHECK(a.said == ORCH_SAID_LOST && a.missing == 1448 && !orch_ask_holds(&a, w, w + 8000));
+	/* a stray packet that nobody asked for changes nothing */
+	orch_ask_said(&a, 5000, 1700, 5000, 1700, w + 8000);
+	CHECK(a.said == ORCH_SAID_LOST);
+	/* the next request starts from nothing; this one has not reached the server; the numbers go round 2^32 */
+	CHECK(orch_ask_due(&a, w + 20000, w + 21600) && a.sent == 1 && a.said == ORCH_SAID_NOTHING);
+	orch_ask_said(&a, 100, 0xFFFFFF00u, 100, 200, w + 21700);
+	CHECK(a.said == ORCH_SAID_UNHEARD && a.missing == 456);
+	CHECK(!orch_ask_due(&a, w + 20000, w + 20000 + ORCH_ASK_GIVE_UP_MS));
+}
+
 /* user log ZAP-1995 2026-12-22: two early probes of Windows (0.0-0.1 s) were taken for a blocked site */
 static void test_an_early_probe_is_no_drop(void)
 {
@@ -1886,6 +1917,7 @@ int main(void)
 	test_closed_servers_do_not_take_a_proven_lock();
 	test_the_second_name_of_a_video_server();
 	test_an_early_probe_is_no_drop();
+	test_a_silent_server_is_asked();
 	test_a_refusing_server_does_not_burn_a_proven_strategy();
 	test_a_certificate_the_browser_refuses_is_no_failure();
 	test_a_server_of_its_own();

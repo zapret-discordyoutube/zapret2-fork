@@ -142,6 +142,7 @@ bool windivert_send(const uint8_t *packet, size_t len, const WINDIVERT_ADDRESS *
 void orch_voice_hook(const uint8_t *pkt, size_t len, bool out);
 void orch_call_end(void);
 void orch_chat_hook(const uint8_t *pkt, size_t len, bool out);
+void orch_ask_hook(const uint8_t *pkt, size_t len, size_t hl);
 
 static void send_reset(const char *ifin, const uint8_t *pkt, size_t len)
 {
@@ -165,16 +166,19 @@ bool wn_out_if(unsigned *idx, unsigned *sub)
 {
 	return out_if && *out_if && sscanf(out_if, "%u.%u", idx, sub) == 2;
 }
-void wn_send_in(const uint8_t *pkt, size_t len, unsigned idx, unsigned sub)
+static void send_made(const uint8_t *pkt, size_t len, unsigned idx, unsigned sub, bool out)
 {
 	WINDIVERT_ADDRESS wa;
 	memset(&wa, 0, sizeof(wa));
+	wa.Outbound = out;
 	wa.Network.IfIdx = idx;
 	wa.Network.SubIfIdx = sub;
 	wa.IPv6 = (pkt[0] >> 4) == 6;
 	wa.IPChecksum = wa.TCPChecksum = wa.UDPChecksum = 1;
 	windivert_send(pkt, len, &wa);
 }
+void wn_send_in(const uint8_t *pkt, size_t len, unsigned idx, unsigned sub) { send_made(pkt, len, idx, sub, false); }
+void wn_send_out(const uint8_t *pkt, size_t len, unsigned idx, unsigned sub) { send_made(pkt, len, idx, sub, true); }
 
 uint8_t __wrap_dpi_desync_packet(uint32_t fwmark, const char *ifin, const char *ifout, const uint8_t *data_pkt, size_t len_pkt, uint8_t *mod_pkt, size_t *len_mod_pkt)
 {
@@ -182,6 +186,14 @@ uint8_t __wrap_dpi_desync_packet(uint32_t fwmark, const char *ifin, const char *
 	out_if = ifout;
 	orch_voice_hook(data_pkt, len_pkt, ifout && *ifout);
 	orch_chat_hook(data_pkt, len_pkt, ifout && *ifout);
+	/* the answer to a question of the engine: not for the engine's own connection table (it counts packets), but the packets of a
+	 * redirected address still have to be rewritten */
+	size_t ask = ifout && *ifout ? 0 : wn_ask_answer(data_pkt, len_pkt);
+	if (ask)
+	{
+		orch_ask_hook(data_pkt, len_pkt, ask);
+		if (npairs == 0) return V_PASS;
+	}
 	uint8_t v = redirect_packet(fwmark, ifin, ifout, data_pkt, len_pkt, mod_pkt, len_mod_pkt);
 	orch_call_end();
 	if (wn_rst_want)

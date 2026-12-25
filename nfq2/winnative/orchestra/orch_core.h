@@ -164,6 +164,28 @@ bool orch_resent_is_drop(int resent, int limit, uint64_t ms_since_request, bool 
  * 2026-12-23..24: of such "stalled" verdicts 332 of 417 were taken back, the server did answer (discord.com asks every five
  * minutes and is answered after 9.8 s); of the verdicts on a strategy with nothing proven only 64 of 378 */
 int orch_ask_patience(double ok, double fail, int resent, bool video);
+/* is the site slow, or is its answer lost on the way? A late answer alone says neither (owner 2026-12-25: "are you sure that
+ * it is the site and not TSPU?"). So a server that is silent for ORCH_ASK_FIRST_MS is asked: the last byte of the request is
+ * sent once more. The server has it, throws it away and answers at once with an empty packet (RFC 9293 3.10.7.4) that holds two
+ * numbers: how much it has received and how much it has sent. 40 of 40 public servers answered so on 2026-12-25, 37 of them
+ * with a D-SACK block, by which the driver tells the answer from the empty packets of every upload (split.c); Meta's servers
+ * leave the block out, so an answer that was not seen proves nothing */
+#define ORCH_ASK_FIRST_MS 1500
+#define ORCH_ASK_AGAIN_MS 1000   /* no answer yet */
+#define ORCH_ASK_KEEP_MS 5000    /* it answered, or two questions got nothing */
+#define ORCH_ASK_FRESH_MS 7000   /* the last answer still counts */
+#define ORCH_ASK_GIVE_UP_MS 60000 /* the server still thinks: no verdict (oculus.com holds a request for exactly 60 s) */
+enum { ORCH_SAID_NOTHING = 0,
+	ORCH_SAID_HELD,      /* it has the whole request and has sent nothing: the site itself is slow */
+	ORCH_SAID_LOST,      /* it has sent more than has come here: the answer is lost on the way */
+	ORCH_SAID_UNHEARD }; /* it has not got the whole request: that is lost on the way */
+typedef struct { uint64_t t_wait, t_sent, t_said; int sent, unanswered, said; uint32_t rtt_ms, missing; } orch_ask;
+/* t_wait: when the oldest unanswered request went out; true: ask now (counted as asked) */
+bool orch_ask_due(orch_ask *a, uint64_t t_wait, uint64_t ms);
+/* seq and ack of the server's answer; in_next: the end of what came from it; out_end: the end of what was sent to it */
+void orch_ask_said(orch_ask *a, uint32_t seq, uint32_t ack, uint32_t in_next, uint32_t out_end, uint64_t ms);
+/* the server said lately that it has the request and has sent nothing: neither the strategy nor the filter is to blame */
+bool orch_ask_holds(const orch_ask *a, uint64_t t_wait, uint64_t ms);
 /* the service channel of a Discord call (a websocket to *.discord.media): Discord says "I am here" every 13.75 s and is always
  * answered at once. It was judged by the first answer, 0.1 s after the start, and never looked at again. Automatic reports
  * 2026-12-20..22: calls with up to 50 new channels in 10 minutes, each one a "success" of "pass", nobody heard in the call
