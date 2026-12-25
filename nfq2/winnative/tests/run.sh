@@ -16,6 +16,8 @@ ${HOSTCC:-cc} -std=gnu99 -O1 -Wall -Wextra -fsanitize=address,undefined -pthread
 "$TMP/test_send_lanes"
 ${HOSTCC:-cc} -std=gnu99 -O1 -Wall -Wextra -o "$TMP/test_load_log" "$HERE/test_load_log.c" "$HERE/../load_log.c"
 "$TMP/test_load_log"
+${HOSTCC:-cc} -std=gnu99 -O1 -Wall -Wextra -fsanitize=address,undefined -o "$TMP/test_winfix" "$HERE/test_winfix.c" "$HERE/../winfix.c"
+"$TMP/test_winfix"
 # the store needs the sqlite amalgamation that build.sh downloads
 SQ=$(ls -d ${WN_DEPS:-$HOME/tools/winws2-deps}/*/src/sqlite-amalgamation-* 2>/dev/null | head -1)
 if [ -n "$SQ" ]; then

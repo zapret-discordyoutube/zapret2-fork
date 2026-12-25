@@ -22,6 +22,7 @@
 
 #include "windivert/windivert.h"
 #include "redirect_core.h"
+#include "winfix.h"
 
 uint8_t __real_dpi_desync_packet(uint32_t fwmark, const char *ifin, const char *ifout, const uint8_t *data_pkt, size_t len_pkt, uint8_t *mod_pkt, size_t *len_mod_pkt);
 
@@ -180,6 +181,14 @@ static void send_made(const uint8_t *pkt, size_t len, unsigned idx, unsigned sub
 void wn_send_in(const uint8_t *pkt, size_t len, unsigned idx, unsigned sub) { send_made(pkt, len, idx, sub, false); }
 void wn_send_out(const uint8_t *pkt, size_t len, unsigned idx, unsigned sub) { send_made(pkt, len, idx, sub, true); }
 
+/* set by the program for the orchestrator (WN_WINDOW=1); an ordinary preset does exactly what is written in it */
+static bool winfix_on(void)
+{
+	static int on = -1;
+	if (on < 0) { const char *e = getenv("WN_WINDOW"); on = e && *e == '1'; }
+	return on == 1;
+}
+
 uint8_t __wrap_dpi_desync_packet(uint32_t fwmark, const char *ifin, const char *ifout, const uint8_t *data_pkt, size_t len_pkt, uint8_t *mod_pkt, size_t *len_mod_pkt)
 {
 	wn_rst_want = false;
@@ -194,8 +203,15 @@ uint8_t __wrap_dpi_desync_packet(uint32_t fwmark, const char *ifin, const char *
 		orch_ask_hook(data_pkt, len_pkt, ask);
 		if (npairs == 0) return V_PASS;
 	}
+	size_t cap = *len_mod_pkt;
 	uint8_t v = redirect_packet(fwmark, ifin, ifout, data_pkt, len_pkt, mod_pkt, len_mod_pkt);
 	orch_call_end();
+	if (ifout && *ifout && winfix_on())
+	{
+		uint8_t did = v & V_MASK;
+		if (wn_winfix(data_pkt, len_pkt, mod_pkt, len_mod_pkt, cap, did == V_MODIFY ? WINFIX_MODIFIED : did == V_DROP ? WINFIX_DROPPED : WINFIX_PASSED,
+			(double)GetTickCount64() / 1000)) v = (uint8_t)((v & ~V_MASK) | V_MODIFY);
+	}
 	if (wn_rst_want)
 	{
 		wn_rst_want = false;
@@ -208,7 +224,19 @@ uint8_t __wrap_dpi_desync_packet(uint32_t fwmark, const char *ifin, const char *
 
 const char *wn_redirect_filter(const char *filter)
 {
-	static char *widened;
+	static char *widened, *video;
+	if (filter && winfix_on())
+	{
+		size_t need = strlen(filter) + 512;
+		free(video);
+		video = (char *)malloc(need);
+		if (video && wn_winfix_widen(filter, video, need))
+		{
+			filter = video;
+			printf("window: connections opened with wssize keep their real window, bare ACKs to video networks captured\n");
+			fflush(stdout);
+		}
+	}
 	if (npairs < 0) load_pairs();
 	if (!npairs || !filter) return filter;
 	uint32_t bad[PAIRS_MAX], good[PAIRS_MAX];
