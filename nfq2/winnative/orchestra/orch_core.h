@@ -111,6 +111,8 @@ int orch_choose_home(orch_pool *p, const char *host, const char *net, double now
 void orch_server(orch_pool *p, const char *server);
 /* the last failure reported counted only for its server */
 bool orch_server_held(const orch_pool *p);
+/* before the choice: the shared hints say that this server opens with other strategies than the rest of its site */
+void orch_server_hard(orch_pool *p, bool hard);
 /* inside the unlock event: the successes the strategy had, and the failures on new servers that were not counted before it */
 void orch_unlock_facts(const orch_pool *p, int *ok, int *held);
 /* the server the last orch_server() named has a memory of its own */

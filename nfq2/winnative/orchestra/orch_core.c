@@ -100,6 +100,7 @@ struct orch_pool {
 	int nsrvs;
 	char srv[64];         /* the server of the next choice or verdict */
 	bool srv_held;
+	bool srv_hard;       /* other people open this server only with strategies the site's lock is not (orch_server_hard) */
 	int unlock_ok, unlock_held; /* of the last unlock (orch_unlock_facts) */
 	excl_t *ex;
 	orch_event_cb cb;
@@ -683,6 +684,8 @@ void orch_server(orch_pool *p, const char *server)
 }
 
 bool orch_server_held(const orch_pool *p) { return p->srv_held; }
+
+void orch_server_hard(orch_pool *p, bool hard) { p->srv_hard = hard; }
 void orch_unlock_facts(const orch_pool *p, int *ok, int *held) { *ok = p->unlock_ok; *held = p->unlock_held; }
 
 bool orch_server_apart(orch_pool *p, const char *host)
@@ -1036,6 +1039,13 @@ static int choose_impl(orch_pool *p, const char *name, const char *net, const si
 	}
 	host_t *srv = h->pinned ? NULL : srv_get(p, name, false);
 	if (!srv && !h->pinned && !answered_before(p, h)) srv = srv_neighbour(p, name);
+	/* a server that is silent to the lock everywhere: its own choice from the first connection, not after two or three tries of
+	 * 5 s each (googlevideo.com at Rostelecom, reports 2026-12-25: 20 % of the usual tries open there, 88 % on the rest) */
+	if (p->srv_hard && hint && !h->pinned && h->lock >= 0 && p->srv[0] && !strchr(p->srv, '/') && !(srv && srv->apart) && !answered_before(p, h))
+	{
+		host_t *own = srv_get(p, name, true);
+		if (own) { own->apart = true; srv = own; }
+	}
 	if (srv && srv->apart) return server_choose(p, h, srv, hint, now);
 	/* the protocol is off for this site for a while: a clean refusal beats a half-working one (QUIC whose
 	 * handshake gets stuck makes the browser wait ~10 s; with no answer at all it goes to TCP at once).

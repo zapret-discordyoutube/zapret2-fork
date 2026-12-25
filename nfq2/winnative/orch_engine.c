@@ -1208,6 +1208,32 @@ static bool hints_for(orch_pool *p, const char *host, const char *ip, signed cha
 	return false;
 }
 
+/* is id among the first n of "a,b,c" ? */
+static bool ids_have(const char *ids, const char *id, size_t len, int n)
+{
+	for (int k = 0; ids && *ids && k < n; k++)
+	{
+		size_t l = strcspn(ids, ",");
+		if (l == len && !strncmp(ids, id, l)) return true;
+		ids += l + (ids[l] == ',');
+	}
+	return false;
+}
+
+/* the best strategy of other people on this very subnet is one of the two best of the whole site, and the lock is not even among
+ * the five of the subnet: such servers are silent to the usual strategies (orch_server_hard) */
+static bool hard_server(orch_pool *p, const char *host, const char *ip)
+{
+	int lock = nhints ? orch_host_lock(p, host) : -1;
+	if (lock < 0) return false;
+	char subnet[64];
+	hint_subnet(subnet, sizeof(subnet), ip);
+	const char *pool = orch_pool_key(p), *site = hint_ids('T', pool, host), *net = *subnet ? hint_ids('S', pool, subnet) : NULL;
+	if (!site || !net) return false;
+	const char *mine = orch_strategy_id(p, lock);
+	return ids_have(site, net, strcspn(net, ","), 2) && !ids_have(net, mine, strlen(mine), 5);
+}
+
 static void load_skip_pass(orch_pool *p, const char *file)
 {
 	char line[ORCH_HOST_MAX], *s, *e;
@@ -3373,6 +3399,7 @@ static void orch_packet(oprofile *op, const t_lua_desync_context *ctx)
 				int ns = orch_strategy_count(op->pool);
 				const signed char *hint = ns <= (int)sizeof(hintbuf) && hints_for(op->pool, c->host, c->ip, hintbuf, ns) ? hintbuf : NULL;
 				orch_server(op->pool, c->srv);
+				orch_server_hard(op->pool, hint && hard_server(op->pool, c->host, c->ip));
 				/* one stranger more: the line of the program says it (peer_offline) */
 				if (dis->udp && strchr(c->host, '/') && !op->voice && orch_peers_on(c->app, now_wall())) quiet_now = true;
 				c->strat = (nhome4 || nhome6) && c->ip[0] && ip_home(c->ip)

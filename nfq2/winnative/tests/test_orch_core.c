@@ -1620,6 +1620,28 @@ static void test_a_server_of_its_own(void)
 		}
 		orch_pool_destroy(p);
 	}
+	/* a server known to be silent to the lock: another strategy from its first connection, and only there */
+	{
+		orch_pool *q = pool_new(12, 0);
+		const char *gv = "googlevideo.com";
+		signed char hint[12] = {0};
+		hint[10] = 5;
+		orch_server(q, "188.254.91.12");
+		for (int i = 0; i < 6; i++) orch_report(q, gv, 5, true, 1 + i);
+		CHECK(orch_host_lock(q, gv) == 5);
+		orch_server(q, "74.125.110.166");
+		CHECK(orch_choose_hinted(q, gv, NULL, hint, 20) == 5);   /* nothing is known: the lock */
+		orch_server_hard(q, true);
+		CHECK(orch_choose_hinted(q, gv, NULL, hint, 21) == 10);
+		orch_report(q, gv, 10, true, 22);
+		CHECK(orch_choose_hinted(q, gv, NULL, hint, 23) == 10);
+		CHECK(orch_host_lock(q, gv) == 5);
+		orch_server(q, "188.254.91.12");                          /* it has answered the lock before */
+		CHECK(orch_choose_hinted(q, gv, NULL, hint, 24) == 5);
+		orch_server(q, "74.125.99.100");
+		CHECK(orch_choose_hinted(q, gv, NULL, NULL, 25) == 5);   /* no hints: as before */
+		orch_pool_destroy(q);
+	}
 	/* a site on one server: nothing changes, three failures take the lock */
 	orch_pool *p = pool_new(12, 0);
 	orch_server(p, "1.2.3.0/24");
