@@ -188,6 +188,9 @@ bool orch_ask_due(orch_ask *a, uint64_t t_wait, uint64_t ms);
 void orch_ask_said(orch_ask *a, uint32_t seq, uint32_t ack, uint32_t in_next, uint32_t out_end, uint64_t ms);
 /* the server said lately that it has the request and has sent nothing: neither the strategy nor the filter is to blame */
 bool orch_ask_holds(const orch_ask *a, uint64_t t_wait, uint64_t ms);
+/* it said so about this very request, and nothing else since: some servers answer the first question only (Fastly, Twitch).
+ * Reports of 25.12.2026: 1210 of 3936 "stalled" verdicts were such, twitchcdn.net 171 of 189. Not a word against the strategy */
+bool orch_ask_held(const orch_ask *a, uint64_t t_wait);
 /* the service channel of a Discord call (a websocket to *.discord.media): Discord says "I am here" every 13.75 s and is always
  * answered at once. It was judged by the first answer, 0.1 s after the start, and never looked at again. Automatic reports
  * 2026-12-20..22: calls with up to 50 new channels in 10 minutes, each one a "success" of "pass", nobody heard in the call

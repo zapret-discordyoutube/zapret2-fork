@@ -1471,10 +1471,11 @@ static void test_a_silent_server_is_asked(void)
 	CHECK(a.said == ORCH_SAID_HELD && a.rtt_ms == 80 && !a.missing);
 	CHECK(orch_ask_holds(&a, w, w + 4000) && !orch_ask_holds(&a, w, w + 2780 + ORCH_ASK_FRESH_MS + 1));
 	CHECK(!orch_ask_holds(&a, w + 9000, w + 4000));       /* another request: asked anew */
+	CHECK(orch_ask_held(&a, w) && !orch_ask_held(&a, w + 9000) && !orch_ask_held(&a, 0)); /* Fastly answers one question only */
 	CHECK(!orch_ask_due(&a, w, w + 7000) && orch_ask_due(&a, w, w + 7800));
 	/* it has sent 1448 bytes that never came */
 	orch_ask_said(&a, 6448, 1700, 5000, 1700, w + 7900);
-	CHECK(a.said == ORCH_SAID_LOST && a.missing == 1448 && !orch_ask_holds(&a, w, w + 8000));
+	CHECK(a.said == ORCH_SAID_LOST && a.missing == 1448 && !orch_ask_holds(&a, w, w + 8000) && !orch_ask_held(&a, w));
 	/* a stray packet that nobody asked for changes nothing */
 	orch_ask_said(&a, 5000, 1700, 5000, 1700, w + 8000);
 	CHECK(a.said == ORCH_SAID_LOST);

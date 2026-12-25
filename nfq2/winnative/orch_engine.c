@@ -2919,6 +2919,20 @@ static bool small_answer(const oconn *c)
 	return c->tls_client && !c->st.off && c->out_after_in && c->dialog >= 1 && c->op->pool && orch_host_fakes_reach(c->op->pool, c->host);
 }
 
+/* the server has the request and had sent nothing when it was asked: the site thinks. A video server keeps its own limit */
+static bool server_held(const oconn *c)
+{
+	return !is_video_site(c->host) && orch_ask_held(&c->ask, c->t_wait_ms);
+}
+
+static void held_say(oconn *c)
+{
+	bool done = c->done;
+	c->done = false; /* a success before it stays, this request alone is not judged */
+	unjudged_say(c, "server_held");
+	c->done = done;
+}
+
 static void purge(time_t now)
 {
 	oconn *c, *tmp;
@@ -2950,7 +2964,10 @@ static void purge(time_t now)
 				 * total in the cut zone: frozen by volume after the "success" */
 				if (c->in_bytes >= THROTTLE_HEAD * 3 / 4 && c->in_bytes < CUT_MAX && tls_incomplete(c)) conn_late_fail(c, "cut_late");
 				else if (in_cut_zone(c) && asked_in_vain(c, ms))
-					conn_late_fail(c, "stalled_late");
+				{
+					if (server_held(c)) { c->watch = false; held_say(c); }
+					else conn_late_fail(c, "stalled_late");
+				}
 				else if (ms - c->t_last_in_ms >= 60000) c->watch = false; /* an idle keep-alive: nothing to judge */
 				continue;
 			}
@@ -2997,7 +3014,11 @@ static void purge(time_t now)
 				/* the answer ended on a record boundary, then the browser asked for more and got nothing for
 				 * QUIET_S: the stream froze (the TSPU volume block can stop right after a whole record;
 				 * store.steampowered.com 2026-12-17 showed "complete" at 7-17 KB while the page never loaded) */
-				else if (asked_in_vain(c, ms)) conn_finish(c, false, "stalled");
+				else if (asked_in_vain(c, ms))
+				{
+					if (server_held(c)) { held_say(c); c->done = true; }
+					else conn_finish(c, false, "stalled");
+				}
 				/* a minute, and the server still says that it thinks: nothing to judge here */
 				else if (c->t_wait_ms && ms - c->t_wait_ms >= ORCH_ASK_GIVE_UP_MS - ORCH_ASK_FRESH_MS + 1000 && orch_ask_holds(&c->ask, c->t_wait_ms, ms))
 				{

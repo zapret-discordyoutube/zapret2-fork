@@ -1709,6 +1709,11 @@ bool orch_ask_holds(const orch_ask *a, uint64_t t_wait, uint64_t ms)
 	return a->said == ORCH_SAID_HELD && a->t_wait == t_wait && ms - a->t_said <= ORCH_ASK_FRESH_MS;
 }
 
+bool orch_ask_held(const orch_ask *a, uint64_t t_wait)
+{
+	return t_wait && a->said == ORCH_SAID_HELD && a->t_wait == t_wait;
+}
+
 int orch_chat_in(orch_chat *s, uint32_t seq, uint32_t len, uint64_t ms)
 {
 	uint32_t end = seq + len;
