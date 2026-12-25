@@ -868,6 +868,7 @@ static enum orch_tier tier_of(const char *s)
 /* networks of Russian services (lists/ipset-ru-white.txt, refreshed at every build; owner 2026-12-19 «айпсеты точнее»):
  * a new site there tries "no bypass" first (orch_choose_home). Sorted, merged ranges: one binary search per new connection */
 typedef struct { uint8_t lo[16], hi[16]; } home_range;
+typedef struct { home_range *r4, *r6; size_t n4, n6; } home_nets;
 static home_range *home4, *home6;
 static size_t nhome4, nhome6;
 /* the file, and when it was last read: an update can put the file in place a moment after the engine starts
@@ -891,14 +892,14 @@ static size_t home_merge(home_range *r, size_t n)
 	return j + 1;
 }
 
-static void load_home(const char *file)
+static bool read_home(const char *file, home_nets *h)
 {
 	char line[128];
 	size_t cap4 = 0, cap6 = 0;
-	home_read_at = time(NULL);
+	memset(h, 0, sizeof(*h));
 	if (*file == '@') file++;
 	FILE *F = fopen(file, "rt");
-	if (!F) { DLOG("orchestra: home ipset '%s' is not there yet\n", file); return; }
+	if (!F) return false;
 	while (fgets(line, sizeof(line), F))
 	{
 		char *s = line, *slash;
@@ -920,8 +921,8 @@ static void load_home(const char *file)
 			r.lo[byte] &= (uint8_t)~(0x80 >> (b % 8));
 			r.hi[byte] |= (uint8_t)(0x80 >> (b % 8));
 		}
-		home_range **arr = v6 ? &home6 : &home4;
-		size_t *n = v6 ? &nhome6 : &nhome4, *cap = v6 ? &cap6 : &cap4;
+		home_range **arr = v6 ? &h->r6 : &h->r4;
+		size_t *n = v6 ? &h->n6 : &h->n4, *cap = v6 ? &cap6 : &cap4;
 		if (*n == *cap)
 		{
 			size_t nc = *cap ? *cap * 2 : 4096;
@@ -932,8 +933,16 @@ static void load_home(const char *file)
 		(*arr)[(*n)++] = r;
 	}
 	fclose(F);
-	nhome4 = home_merge(home4, nhome4);
-	nhome6 = home_merge(home6, nhome6);
+	h->n4 = home_merge(h->r4, h->n4);
+	h->n6 = home_merge(h->r6, h->n6);
+	return true;
+}
+
+static void take_home(const home_nets *h)
+{
+	free(home4);
+	free(home6);
+	home4 = h->r4; home6 = h->r6; nhome4 = h->n4; nhome6 = h->n6;
 	DLOG("orchestra: home ipset: %zu IPv4 and %zu IPv6 ranges\n", nhome4, nhome6);
 }
 
@@ -957,38 +966,44 @@ static bool ip_home(const char *ip)
  * 2026-12-20: an xray user's DNS checks spent 333 strategies on one closed address). The program writes the file
  * ("ip until-epoch" per line) and the engine reads it again when it changes; a line past its time is ignored */
 #define CLOSED_MAX 256
-static struct { char ip[48]; time_t until; } closed_ips[CLOSED_MAX];
-static int nclosed;
+typedef struct { struct { char ip[48]; time_t until; } a[CLOSED_MAX]; int n; } closed_list;
+static closed_list closed;
 static char closed_path[512];
 static time_t closed_mtime, closed_checked;
 
-static void load_closed(void)
+/* true: the file has changed, here is what it says now */
+static bool read_closed(closed_list *l)
 {
 	struct stat st;
-	closed_checked = time(NULL);
-	if (!closed_path[0] || stat(closed_path, &st) || st.st_mtime == closed_mtime) return;
+	if (stat(closed_path, &st) || st.st_mtime == closed_mtime) return false;
 	closed_mtime = st.st_mtime;
 	FILE *F = fopen(closed_path, "rt");
-	if (!F) return;
+	if (!F) return false;
 	char line[128], ip[48];
 	long long until;
-	nclosed = 0;
-	while (nclosed < CLOSED_MAX && fgets(line, sizeof(line), F))
+	l->n = 0;
+	while (l->n < CLOSED_MAX && fgets(line, sizeof(line), F))
 		if (sscanf(line, "%47s %lld", ip, &until) == 2 && until > (long long)time(NULL))
 		{
-			snprintf(closed_ips[nclosed].ip, sizeof(closed_ips[nclosed].ip), "%s", ip);
-			closed_ips[nclosed++].until = (time_t)until;
+			snprintf(l->a[l->n].ip, sizeof(l->a[l->n].ip), "%s", ip);
+			l->a[l->n++].until = (time_t)until;
 		}
 	fclose(F);
-	DLOG("orchestra: %d address(es) closed by IP: no strategies there\n", nclosed);
+	return true;
+}
+
+static void take_closed(const closed_list *l)
+{
+	closed = *l;
+	DLOG("orchestra: %d address(es) closed by IP: no strategies there\n", closed.n);
 }
 
 static bool ip_closed(const char *ip)
 {
-	if (!nclosed || !ip || !*ip) return false;
+	if (!closed.n || !ip || !*ip) return false;
 	time_t now = time(NULL);
-	for (int i = 0; i < nclosed; i++)
-		if (closed_ips[i].until > now && !strcmp(closed_ips[i].ip, ip)) return true;
+	for (int i = 0; i < closed.n; i++)
+		if (closed.a[i].until > now && !strcmp(closed.a[i].ip, ip)) return true;
 	return false;
 }
 
@@ -998,6 +1013,7 @@ static bool ip_closed(const char *ip)
  * on the packet path; nothing is parsed per connection). Used only for a site where nothing works yet (orch_choose_hinted) */
 #define HINTS_MAX 60000
 typedef struct { char kind; const char *pool, *key, *ids; } hint_row;
+typedef struct { hint_row *rows; int n; char *buf; } hint_table;
 static hint_row *hint_rows;
 static int nhints;
 static char *hints_buf;
@@ -1012,20 +1028,19 @@ static int hint_cmp(const void *a, const void *b)
 	return c ? c : strcmp(x->key, y->key);
 }
 
-static void load_hints(void)
+static bool read_hints(hint_table *t)
 {
 	struct stat st;
-	hints_checked = time(NULL);
-	if (!hints_path[0] || stat(hints_path, &st) || st.st_mtime == hints_mtime) return;
+	if (stat(hints_path, &st) || st.st_mtime == hints_mtime) return false;
 	hints_mtime = st.st_mtime;
-	if (st.st_size <= 0 || st.st_size > 16 * 1024 * 1024) return;
+	if (st.st_size <= 0 || st.st_size > 16 * 1024 * 1024) return false;
 	FILE *F = fopen(hints_path, "rb");
-	if (!F) return;
+	if (!F) return false;
 	char *buf = malloc((size_t)st.st_size + 1);
 	hint_row *rows = malloc(sizeof(hint_row) * HINTS_MAX);
 	size_t got = buf ? fread(buf, 1, (size_t)st.st_size, F) : 0;
 	fclose(F);
-	if (!buf || !rows) { free(buf); free(rows); return; }
+	if (!buf || !rows) { free(buf); free(rows); return false; }
 	buf[got] = 0;
 	int n = 0;
 	for (char *line = buf, *next; line && *line && n < HINTS_MAX; line = next)
@@ -1044,11 +1059,19 @@ static void load_hints(void)
 		n++;
 	}
 	qsort(rows, (size_t)n, sizeof(hint_row), hint_cmp);
+	t->rows = rows;
+	t->buf = buf;
+	t->n = n;
+	return true;
+}
+
+static void take_hints(const hint_table *t)
+{
 	free(hint_rows);
 	free(hints_buf);
-	hint_rows = rows;
-	hints_buf = buf;
-	nhints = n;
+	hint_rows = t->rows;
+	hints_buf = t->buf;
+	nhints = t->n;
 	DLOG("orchestra: %d shared hint line(s) of the report server\n", nhints);
 }
 
@@ -1098,6 +1121,73 @@ static void hint_subnet(char *dst, size_t size, const char *ip)
 	}
 }
 
+/* the engine looks at these files again while it runs. The look and the reading are made by a thread of its own: with a busy disk
+ * they took 3-7 s, each time on the first packet of a new connection, and the whole network of the computer stood (users' reports
+ * 2026-12-25, 22.0.1.105). The engine only asks, and takes a finished table with one of the next connections */
+enum { FILE_CLOSED = 1, FILE_HINTS = 2, FILE_HOME = 4 };
+static pthread_mutex_t files_mtx = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t files_cond = PTHREAD_COND_INITIALIZER;
+static unsigned files_asked;
+static volatile unsigned files_ready;
+static bool files_run;
+static closed_list new_closed;
+static hint_table new_hints;
+static home_nets new_home;
+
+static void *files_main(void *arg)
+{
+	(void)arg;
+	static closed_list c;
+	hint_table t;
+	home_nets h;
+	pthread_mutex_lock(&files_mtx);
+	for (;;)
+	{
+		/* a table the engine has not taken yet is not read again */
+		unsigned what = files_asked & ~files_ready;
+		files_asked = 0;
+		if (!what) { pthread_cond_wait(&files_cond, &files_mtx); continue; }
+		pthread_mutex_unlock(&files_mtx);
+		unsigned done = 0;
+		if ((what & FILE_CLOSED) && read_closed(&c)) done |= FILE_CLOSED;
+		if ((what & FILE_HINTS) && read_hints(&t)) done |= FILE_HINTS;
+		if ((what & FILE_HOME) && read_home(home_path, &h)) done |= FILE_HOME;
+		pthread_mutex_lock(&files_mtx);
+		if (done & FILE_CLOSED) new_closed = c;
+		if (done & FILE_HINTS) new_hints = t;
+		if (done & FILE_HOME) new_home = h;
+		files_ready |= done;
+	}
+	return NULL;
+}
+
+/* before the first packet; the files themselves have been read by then (profile_get) */
+static void files_start(void)
+{
+	pthread_t th;
+	if (files_run || (!closed_path[0] && !hints_path[0] && !home_path[0])) return;
+	if (!pthread_create(&th, NULL, files_main, NULL)) { pthread_detach(th); files_run = true; }
+}
+
+/* with every new connection */
+static void files_refresh(void)
+{
+	time_t now = time(NULL);
+	unsigned ask = 0;
+	if (!files_run) return;
+	if (closed_path[0] && now - closed_checked >= 2) { closed_checked = now; ask |= FILE_CLOSED; }
+	if (hints_path[0] && now - hints_checked >= 30) { hints_checked = now; ask |= FILE_HINTS; }
+	if (home_path[0] && !nhome4 && !nhome6 && now - home_read_at >= 60) { home_read_at = now; ask |= FILE_HOME; }
+	if (!ask && !files_ready) return;
+	pthread_mutex_lock(&files_mtx);
+	if (files_ready & FILE_CLOSED) take_closed(&new_closed);
+	if (files_ready & FILE_HINTS) take_hints(&new_hints);
+	if (files_ready & FILE_HOME) take_home(&new_home);
+	files_ready = 0;
+	if (ask) { files_asked |= ask; pthread_cond_signal(&files_cond); }
+	pthread_mutex_unlock(&files_mtx);
+}
+
 /* ranks of this connection's strategies from the hints: the site's own list first (5..1), then its server subnet
  * (4..1); the list of the protocol on this provider (2, 1) only when neither is known: it is made of the sites that open,
  * and on googlevideo.com its leaders, never good there, went before the site's own ones (ZAP-0488 2026-12-22: 33 strategies
@@ -1105,7 +1195,6 @@ static void hint_subnet(char *dst, size_t size, const char *ip)
 static bool hints_for(orch_pool *p, const char *host, const char *ip, signed char *out, int n)
 {
 	static const signed char rank_site[5] = { 5, 4, 3, 2, 1 }, rank_net[5] = { 4, 3, 2, 2, 1 }, rank_proto[5] = { 2, 1, 1, 1, 1 };
-	if (hints_path[0] && time(NULL) - hints_checked >= 30) load_hints();
 	if (!nhints || n <= 0) return false;
 	memset(out, 0, (size_t)n);
 	const char *pool = orch_pool_key(p);
@@ -1277,19 +1366,26 @@ static oprofile *profile_get(const struct desync_profile *dp)
 		if (cp && *cp && !closed_path[0])
 		{
 			snprintf(closed_path, sizeof(closed_path), "%s", *cp == '@' ? cp + 1 : cp);
-			load_closed();
+			closed_checked = time(NULL);
+			static closed_list c;
+			if (read_closed(&c)) take_closed(&c);
 		}
 		const char *hn = arg_get(orch, "hints");
 		if (hn && *hn && !hints_path[0])
 		{
 			snprintf(hints_path, sizeof(hints_path), "%s", *hn == '@' ? hn + 1 : hn);
-			load_hints();
+			hint_table t;
+			hints_checked = time(NULL);
+			if (read_hints(&t)) take_hints(&t);
 		}
 		const char *hp = arg_get(orch, "home_ipset");
 		if (hp && *hp && !home_path[0])
 		{
 			snprintf(home_path, sizeof(home_path), "%s", hp);
-			load_home(home_path);
+			home_nets h;
+			home_read_at = time(NULL);
+			if (read_home(home_path, &h)) take_home(&h);
+			else DLOG("orchestra: home ipset '%s' is not there yet\n", home_path);
 		}
 		const char *qa = arg_get(orch, "quiet_apps");
 		if (qa && *qa)
@@ -1484,6 +1580,7 @@ static void own_refresh(void)
 static struct { unsigned idx; time_t at; bool known; struct wn_adapter a; } adapters[ADAPTERS_MAX];
 static orch_tunnels tunnels;
 
+extern long long wn_net_ticks; /* batch.c */
 static const struct wn_adapter *adapter_of(unsigned idx, bool gone_too)
 {
 	time_t now = time(NULL);
@@ -1502,7 +1599,11 @@ static const struct wn_adapter *adapter_of(unsigned idx, bool gone_too)
 	if (!adapters[slot].at || age < 0 || age >= (adapters[slot].known ? ADAPTERS_S : 1))
 	{
 		adapters[slot].at = now;
+		LARGE_INTEGER a, b;
+		QueryPerformanceCounter(&a);
 		adapters[slot].known = wn_adapter_get(idx, &adapters[slot].a);
+		QueryPerformanceCounter(&b);
+		wn_net_ticks += b.QuadPart - a.QuadPart;
 	}
 	return adapters[slot].known || gone_too ? &adapters[slot].a : NULL;
 }
@@ -3089,33 +3190,37 @@ static uint64_t now_us(void)
 }
 
 bool wn_load_since(bool want, long *own, int *cpu); /* batch.c */
-void wn_spent(long *send, long *files);
+void wn_spent(long *send, long *files, long *names, long *net);
 long wn_look_longest(void); /* fast.c */
 unsigned wn_memory_load(void); /* batch.c */
 
+extern long wn_slept_ms; /* batch.c */
 static void engine_lag(long age, long busy, unsigned packets)
 {
-	static struct { long age, busy, orch, own, send, files; unsigned packets; int fresh, times, cpu; } worst;
+	static struct { long age, busy, orch, own, send, files, names, net; unsigned packets; int fresh, times, cpu; } worst;
 	static uint64_t said;
 	long orch = (long)(orch_us / 1000);
 	int fresh = orch_fresh;
 	orch_us = 0;
 	orch_fresh = 0;
 	uint64_t now = now_ms();
-	long own = -1, send = 0, files = 0;
+	long own = -1, send = 0, files = 0, names = 0, net = 0;
 	int cpu = -1;
-	if (wn_load_since(age >= ENGINE_LATE_MS, &own, &cpu)) wn_spent(&send, &files);
+	if (wn_load_since(age >= ENGINE_LATE_MS, &own, &cpu)) wn_spent(&send, &files, &names, &net);
 	if (age >= 500 && judge_from_ms < now + (age < 4000 ? (uint64_t)age : 4000)) judge_from_ms = now + (age < 4000 ? (uint64_t)age : 4000);
-	if (age >= ENGINE_LATE_MS)
+	if (age >= ENGINE_LATE_MS && age - wn_slept_ms < ENGINE_LATE_MS)
+		DLOG("orchestra: the computer slept for %ld ms\n", wn_slept_ms);
+	else if (age >= ENGINE_LATE_MS)
 	{
 		worst.times++;
-		if (age > worst.age) { worst.age = age; worst.busy = busy; worst.orch = orch; worst.packets = packets; worst.fresh = fresh; worst.own = own; worst.cpu = cpu; worst.send = send; worst.files = files; }
+		if (age > worst.age) { worst.age = age; worst.busy = busy; worst.orch = orch; worst.packets = packets; worst.fresh = fresh; worst.own = own; worst.cpu = cpu; worst.send = send; worst.files = files; worst.names = names; worst.net = net; }
 	}
 	if (!worst.times || (said && now - said < 10000)) return;
-	char line[500];
-	/* "disk": the longest look at a list file (a thread of its own waits for it), "ram": how full the memory is, percent */
-	snprintf(line, sizeof(line), "{\"t\":%.0f,\"ev\":\"lag\",\"pool\":\"\",\"host\":\"\",\"strategy\":\"\",\"ok\":0,\"fail\":0,\"n\":%d,\"ms\":%ld,\"busy\":%ld,\"orch\":%ld,\"packets\":%u,\"fresh\":%d,\"own\":%ld,\"cpu\":%d,\"send\":%ld,\"files\":%ld,\"disk\":%ld,\"ram\":%u}",
-		now_wall(), worst.times, worst.age, worst.busy, worst.orch, worst.packets, worst.fresh, worst.own, worst.cpu, worst.send, worst.files,
+	char line[600];
+	/* "names": the search for the program of a connection, "net": the questions about network adapters,
+	 * "disk": the longest look at a list file (a thread of its own waits for it), "ram": how full the memory is, percent */
+	snprintf(line, sizeof(line), "{\"t\":%.0f,\"ev\":\"lag\",\"pool\":\"\",\"host\":\"\",\"strategy\":\"\",\"ok\":0,\"fail\":0,\"n\":%d,\"ms\":%ld,\"busy\":%ld,\"orch\":%ld,\"packets\":%u,\"fresh\":%d,\"own\":%ld,\"cpu\":%d,\"send\":%ld,\"files\":%ld,\"names\":%ld,\"net\":%ld,\"disk\":%ld,\"ram\":%u}",
+		now_wall(), worst.times, worst.age, worst.busy, worst.orch, worst.packets, worst.fresh, worst.own, worst.cpu, worst.send, worst.files, worst.names, worst.net,
 		wn_look_longest(), wn_memory_load());
 	DLOG("orchestra: %s\n", line);
 	orch_events_put(line);
@@ -3220,9 +3325,8 @@ static void orch_packet(oprofile *op, const t_lua_desync_context *ctx)
 			quiet_now = c->quiet;
 			/* a server on a Russian service's network: a new site tries "no bypass" first (TCP only: QUIC and UDP
 			 * protocols keep the usual choice) */
-			if (home_path[0] && !nhome4 && !nhome6 && time(NULL) - home_read_at >= 60) load_home(home_path);
+			files_refresh();
 			/* TCP and QUIC (vkuserphoto.ru QUIC got a bypass strategy and "no answer", owner PC 2026-12-19) */
-			if (closed_path[0] && time(NULL) - closed_checked >= 2) load_closed();
 			if (by_tunnel(true))
 			{
 				/* a VPN tunnel: nothing to bypass there, and nothing to learn */
@@ -3647,6 +3751,8 @@ bool __wrap_lua_init(void)
 	if (!__real_lua_init()) return false;
 	struct desync_profile_list *dpl;
 	LIST_FOREACH(dpl, &params.desync_profiles, next) profile_get(&dpl->dp);
+	files_start();
+	own_refresh(); /* Windows lists the adapters in up to 800 ms: not on the first packets */
 	if (events_started) wn_load_hook = engine_load;
 	return true;
 }

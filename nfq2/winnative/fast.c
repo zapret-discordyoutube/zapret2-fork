@@ -12,6 +12,7 @@
 // by the thread of the engine only.
 #include <stdint.h>
 #include <stdbool.h>
+#include <stdio.h>
 #include <string.h>
 #include <windows.h>
 #include "helpers.h"
@@ -32,12 +33,26 @@ static CONDITION_VARIABLE look_want = CONDITION_VARIABLE_INIT, look_done = CONDI
 static uint64_t look_since;	// the look that runs now, 0 = none
 static long look_longest;	// ms, since the last question of the journal
 static bool look_late;		// the engine did not get an answer in time: until one comes it does not wait again
+static int look_runs;		// the thread: 0 not started, 1 runs, -1 Windows gave none
+static char say_line[600];	// a line for the output, empty = none
 
 static long ticks_ms(long long d)
 {
 	static LARGE_INTEGER f;
 	if (!f.QuadPart) QueryPerformanceFrequency(&f);
 	return (long)(d * 1000 / f.QuadPart);
+}
+
+// a changed list is read here once before the engine is told: then the engine reads it from the memory of Windows, and an antivirus
+// has already looked at it. Kaspersky holds a file until its cloud answers, and that question waits in the engine like every packet:
+// 21 s, the time Windows waits for a connection (users' reports 2026-12-25)
+static void read_ahead(const char *name)
+{
+	static char buf[65536];
+	FILE *F = fopen(name, "rb");
+	if (!F) return;
+	while (fread(buf, 1, sizeof(buf), F) == sizeof(buf));
+	fclose(F);
 }
 
 static DWORD WINAPI look_thread(LPVOID arg)
@@ -54,10 +69,12 @@ static DWORD WINAPI look_thread(LPVOID arg)
 			sigs[i].asked = false;
 			const char *name = sigs[i].name;
 			unsigned own = sigs[i].own;
+			file_mod_sig was = sigs[i].sig;
 			look_since = GetTickCount64();
 			ReleaseSRWLockExclusive(&look_lock);
 			file_mod_sig s;
 			bool ok = __real_file_mod_signature(name, &s);
+			if (ok && !FILE_MOD_COMPARE(&was, &s)) read_ahead(name);
 			AcquireSRWLockExclusive(&look_lock);
 			uint64_t now = GetTickCount64();
 			if ((long)(now - look_since) > look_longest) look_longest = (long)(now - look_since);
@@ -71,9 +88,45 @@ static DWORD WINAPI look_thread(LPVOID arg)
 			}
 			WakeAllConditionVariable(&look_done);
 		}
+		if (*say_line)
+		{
+			char line[sizeof(say_line)];
+			memcpy(line, say_line, sizeof(line));
+			*say_line = 0;
+			ReleaseSRWLockExclusive(&look_lock);
+			printf("%s", line);
+			AcquireSRWLockExclusive(&look_lock);
+			continue;
+		}
 		if (!any) SleepConditionVariableSRW(&look_want, &look_lock, INFINITE, 0);
 	}
 	return 0;
+}
+
+// under look_lock. it starts with the first look at a list, before the engine takes any packets: when it started on the first
+// packets, it held the engine for 21 and 28 s on two computers with Kaspersky (users' reports 2026-12-25, see read_ahead)
+static bool look_start(void)
+{
+	if (!look_runs)
+	{
+		HANDLE h = CreateThread(NULL, 0, look_thread, NULL, 0, NULL);
+		look_runs = h ? 1 : -1;
+		if (h) CloseHandle(h);
+	}
+	return look_runs > 0;
+}
+
+// a line of the engine for its output, written by the thread. the engine never waits: a line that comes while the last one is
+// not taken yet replaces it
+void wn_say(const char *line)
+{
+	AcquireSRWLockExclusive(&look_lock);
+	if (look_start())
+	{
+		snprintf(say_line, sizeof(say_line), "%s", line);
+		WakeConditionVariable(&look_want);
+	}
+	ReleaseSRWLockExclusive(&look_lock);
 }
 
 // the longest look at a list file since the last call, ms: a busy disk
@@ -101,23 +154,17 @@ static int sig_slot(const char *filename, bool create)
 
 bool __wrap_file_mod_signature(const char *filename, file_mod_sig *ms)
 {
-	static int thread;	// 0 not started, 1 runs, -1 Windows gave none
 	int i = sig_slot(filename, true);
 	if (i < 0) return __real_file_mod_signature(filename, ms);
 	uint64_t now = GetTickCount64();
 	LARGE_INTEGER a, b;
 	AcquireSRWLockExclusive(&look_lock);
+	bool runs = look_start();
 	bool stale = !sigs[i].fresh || now - sigs[i].at >= SIG_MS;
 	if (stale)
 	{
 		QueryPerformanceCounter(&a);
-		if (sigs[i].fresh && !thread)
-		{
-			HANDLE h = CreateThread(NULL, 0, look_thread, NULL, 0, NULL);
-			thread = h ? 1 : -1;
-			if (h) CloseHandle(h);
-		}
-		if (!sigs[i].fresh || thread < 0)
+		if (!sigs[i].fresh || !runs)
 		{
 			// the first look (at the start), and the one right after the engine wrote the file: the exact answer is needed
 			sigs[i].own++;

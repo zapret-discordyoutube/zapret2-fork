@@ -349,6 +349,9 @@ void wn_split_start(const char *sniff_filter, INT16 prio);
 void wn_split_close(HANDLE handle);
 extern bool wn_split_asks;
 bool wn_orchestra_present(void);
+extern HANDLE wn_diverting; /* open_probe.c */
+void wn_early_start(HANDLE h); /* early.c */
+extern long long wn_names_ticks; /* batch.c */
 
 bool __wrap_windivert_init(const char *filter, INT16 prio)
 {
@@ -358,6 +361,7 @@ bool __wrap_windivert_init(const char *filter, INT16 prio)
 	char *sniff = NULL, *main_filter = wn_split_filters(f, wn_redirect_keep(), &sniff);
 	wn_split_close(NULL);
 	bool ok = __real_windivert_init(main_filter ? main_filter : f, prio);
+	if (ok) wn_early_start(wn_diverting);
 	wn_split_asks = wn_orchestra_present();
 	if (ok && sniff) wn_split_start(sniff, prio);
 	else wn_split_asks = false;
@@ -377,6 +381,7 @@ char *__wrap_app_process_for_conn(uint8_t l3proto, uint8_t l4proto, const void *
 	QueryPerformanceCounter(&t1);
 	InterlockedIncrement64(&g_lookups);
 	InterlockedExchangeAdd64(&g_lookup_ticks, t1.QuadPart - t0.QuadPart);
+	wn_names_ticks += t1.QuadPart - t0.QuadPart;
 	return name;
 }
 

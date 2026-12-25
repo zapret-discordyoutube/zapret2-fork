@@ -46,7 +46,13 @@ static LONGLONG hand_time = 0, told_stamp = 0;
 static LONGLONG send_ticks = 0;
 static uint64_t send_count = 0;	// packets
 extern long long wn_files_ticks;
-static long spent_send = 0, spent_files = 0;
+// the search for the program of a connection (applist_fast.c), the questions about network adapters (orch_engine.c)
+long long wn_names_ticks = 0, wn_net_ticks = 0;
+static long spent_send = 0, spent_files = 0, spent_names = 0, spent_net = 0;
+
+/* early.c: the packets of the time the engine loads */
+void wn_early_stop(void);
+void wn_say(const char *line); /* fast.c */
 
 static LONGLONG qpc(void)
 {
@@ -97,9 +103,10 @@ bool wn_load_since(bool want, long *own, int *cpu)
 		*cpu = 100 - (int)((t_idle - was_idle) * 100 / (t_all - was_all));
 		if (*cpu < 0) *cpu = 0;
 	}
-	static LONGLONG was_send, was_files;
+	static LONGLONG was_send, was_files, was_names, was_net;
 	spent_send = ticks_ms(send_ticks - was_send); spent_files = ticks_ms(wn_files_ticks - was_files);
-	was_send = send_ticks; was_files = wn_files_ticks;
+	spent_names = ticks_ms(wn_names_ticks - was_names); spent_net = ticks_ms(wn_net_ticks - was_net);
+	was_send = send_ticks; was_files = wn_files_ticks; was_names = wn_names_ticks; was_net = wn_net_ticks;
 	at = now; was_own = t_own; was_idle = t_idle; was_all = t_all;
 	return ok;
 }
@@ -153,16 +160,31 @@ static void load_check(void)
 		if (wn_load_hook) wn_load_hook(&l, &d, own_pct, all_pct);
 		else
 		{
-			printf("load: %u s, %.0f Mbit/s, %llu packets/s, longest wait %ld ms, a packet is sent in %.1f us, engine thread %d%%, all threads %d%%, send threads %u (%llu%% of packets, queue up to %u, moved %llu, waited %llu times), send errors %llu; memory of the computer %u%% used%s\n",
+			char line[600];
+			snprintf(line, sizeof(line), "load: %u s, %.0f Mbit/s, %llu packets/s, longest wait %ld ms, a packet is sent in %.1f us, engine thread %d%%, all threads %d%%, send threads %u (%llu%% of packets, queue up to %u, moved %llu, waited %llu times), send errors %llu; memory of the computer %u%% used%s\n",
 				l.secs, (double)l.bytes * 8 / 1e6 / l.secs, (unsigned long long)(l.sent / l.secs), l.late, wn_send_cost() / 10.0, own_pct, all_pct, d.lanes,
 				(unsigned long long)(l.sent ? d.by_lanes * 100 / l.sent : 0), d.depth, (unsigned long long)d.moved, (unsigned long long)d.waits, (unsigned long long)d.errors, wn_memory_load(), l.over ? ", over" : "");
-			fflush(stdout);
+			wn_say(line); // written by another thread: a busy disk must not stop the engine
 		}
 	}
 	was_own = own; was_all = all; was = s;
 }
 
-void wn_spent(long *send, long *files) { *send = spent_send; *files = spent_files; }
+void wn_spent(long *send, long *files, long *names, long *net) { *send = spent_send; *files = spent_files; *names = spent_names; *net = spent_net; }
+
+// the computer slept with a packet in the driver: its clock went on, nobody waited. ms of sleep since a sample made once a second
+long wn_slept_ms = 0;
+static long slept_ms(LONGLONG now)
+{
+	static LONGLONG was_now;
+	static ULONGLONG was_awake;
+	long gone = ticks_ms(now - was_now);
+	ULONGLONG awake;
+	if ((was_now && gone < 1000) || !QueryUnbiasedInterruptTime(&awake)) return 0;
+	long r = was_now ? gone - (long)((awake - was_awake) / 10000) : 0;
+	was_now = now; was_awake = awake;
+	return r > 1000 ? r : 0;
+}
 
 static void lag_check(void)
 {
@@ -170,7 +192,11 @@ static void lag_check(void)
 	if (!rcv_addr || !rcv_addr_count || !rcv_addr[0].Timestamp || rcv_addr[0].Timestamp == told_stamp) return;
 	told_stamp = rcv_addr[0].Timestamp;
 	LONGLONG now = qpc();
-	load_late(ticks_ms(now - told_stamp));
+	long late = ticks_ms(now - told_stamp);
+	wn_slept_ms = slept_ms(now);
+	// a sleep longer than the wait of the packet was over before the packet came
+	if (wn_slept_ms > late) wn_slept_ms = 0;
+	load_late(late - wn_slept_ms);
 	if (!wn_lag_hook) return;
 	unsigned n = 0;
 	while (n < rcv_addr_count && rcv_addr[n].Timestamp >= told_stamp) n++;
@@ -217,6 +243,7 @@ static void wn_batch_flush(void)
 
 BOOL wn_WinDivertRecvEx(HANDLE handle, VOID *pPacket, UINT packetLen, UINT *pRecvLen, UINT64 flags, WINDIVERT_ADDRESS *pAddr, UINT *pAddrLen, LPOVERLAPPED lpOverlapped)
 {
+	wn_early_stop();
 	// receive buffer is about to be overwritten
 	wn_batch_flush();
 	lag_check();
@@ -279,6 +306,7 @@ BOOL wn_WinDivertSend(HANDLE handle, const VOID *pPacket, UINT packetLen, UINT *
 
 BOOL wn_WinDivertClose(HANDLE handle)
 {
+	wn_early_stop();
 	if (run_handle == handle)
 	{
 		run_handle = NULL;

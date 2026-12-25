@@ -41,6 +41,8 @@ static void probe(const char *filter, INT16 prio)
 	fflush(stdout);
 }
 
+HANDLE wn_diverting; // the handle that takes the packets (early.c)
+
 HANDLE wn_WinDivertOpen(const char *filter, WINDIVERT_LAYER layer, INT16 priority, UINT64 flags)
 {
 	const char *force = getenv("WINWS2_OPEN_PROBE");
@@ -49,7 +51,11 @@ HANDLE wn_WinDivertOpen(const char *filter, WINDIVERT_LAYER layer, INT16 priorit
 
 	if (force && *force == '1' && layer == WINDIVERT_LAYER_NETWORK) probe(filter, priority);
 	h = WinDivertOpen(filter, layer, priority, flags);
-	if (h != INVALID_HANDLE_VALUE) return h;
+	if (h != INVALID_HANDLE_VALUE)
+	{
+		if (layer == WINDIVERT_LAYER_NETWORK && !flags) wn_diverting = h;
+		return h;
+	}
 	err = GetLastError();
 	if (layer == WINDIVERT_LAYER_NETWORK && (err >> 16) == 0x8032) probe(filter, priority);
 	SetLastError(err);
