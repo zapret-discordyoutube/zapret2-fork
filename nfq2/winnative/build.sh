@@ -116,6 +116,9 @@ $TRIPLE-clang $CFLAGS -include "$W/compat.h" -I"$W/include" -Iwindows -c "$W/bat
 # both engines calls into it)
 $TRIPLE-clang $CFLAGS -Iwindows -c "$W/split.c" -o "$OBJ/winnative_split.o"
 $TRIPLE-clang $CFLAGS -c "$W/redirect_core.c" -o "$OBJ/winnative_redirect_core.o"
+# packets go back to the network by several threads (batch.c gives them out)
+$TRIPLE-clang $CFLAGS -c "$W/send_lanes.c" -o "$OBJ/winnative_send_lanes.o"
+$TRIPLE-clang $CFLAGS -c "$W/load_log.c" -o "$OBJ/winnative_load_log.o"
 # which part of the filter Windows refuses, one line after a refusal (open_probe.c)
 $TRIPLE-clang $CFLAGS -Iwindows -c "$W/open_probe.c" -o "$OBJ/winnative_open_probe.o"
 # the checks of the list files and the names of the strategies, cheap (fast.c)

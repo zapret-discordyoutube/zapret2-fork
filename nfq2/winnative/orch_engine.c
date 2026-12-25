@@ -33,6 +33,8 @@
 #include "orchestra/orch_events.h"
 #include "orchestra/orch_store.h"
 #include "orchestra/orch_stream.h"
+#include "send_lanes.h"
+#include "load_log.h"
 #include <arpa/inet.h>
 #include <ifaddrs.h>
 #include <netinet/in.h>
@@ -3087,33 +3089,55 @@ static uint64_t now_us(void)
 }
 
 bool wn_load_since(bool want, long *own, int *cpu); /* batch.c */
+void wn_spent(long *send, long *files);
+long wn_look_longest(void); /* fast.c */
+unsigned wn_memory_load(void); /* batch.c */
 
 static void engine_lag(long age, long busy, unsigned packets)
 {
-	static struct { long age, busy, orch, own; unsigned packets; int fresh, times, cpu; } worst;
+	static struct { long age, busy, orch, own, send, files; unsigned packets; int fresh, times, cpu; } worst;
 	static uint64_t said;
 	long orch = (long)(orch_us / 1000);
 	int fresh = orch_fresh;
 	orch_us = 0;
 	orch_fresh = 0;
 	uint64_t now = now_ms();
-	long own = -1;
+	long own = -1, send = 0, files = 0;
 	int cpu = -1;
-	wn_load_since(age >= ENGINE_LATE_MS, &own, &cpu);
+	if (wn_load_since(age >= ENGINE_LATE_MS, &own, &cpu)) wn_spent(&send, &files);
 	if (age >= 500 && judge_from_ms < now + (age < 4000 ? (uint64_t)age : 4000)) judge_from_ms = now + (age < 4000 ? (uint64_t)age : 4000);
 	if (age >= ENGINE_LATE_MS)
 	{
 		worst.times++;
-		if (age > worst.age) { worst.age = age; worst.busy = busy; worst.orch = orch; worst.packets = packets; worst.fresh = fresh; worst.own = own; worst.cpu = cpu; }
+		if (age > worst.age) { worst.age = age; worst.busy = busy; worst.orch = orch; worst.packets = packets; worst.fresh = fresh; worst.own = own; worst.cpu = cpu; worst.send = send; worst.files = files; }
 	}
 	if (!worst.times || (said && now - said < 10000)) return;
-	char line[300];
-	snprintf(line, sizeof(line), "{\"t\":%.0f,\"ev\":\"lag\",\"pool\":\"\",\"host\":\"\",\"strategy\":\"\",\"ok\":0,\"fail\":0,\"n\":%d,\"ms\":%ld,\"busy\":%ld,\"orch\":%ld,\"packets\":%u,\"fresh\":%d,\"own\":%ld,\"cpu\":%d}",
-		now_wall(), worst.times, worst.age, worst.busy, worst.orch, worst.packets, worst.fresh, worst.own, worst.cpu);
+	char line[500];
+	/* "disk": the longest look at a list file (a thread of its own waits for it), "ram": how full the memory is, percent */
+	snprintf(line, sizeof(line), "{\"t\":%.0f,\"ev\":\"lag\",\"pool\":\"\",\"host\":\"\",\"strategy\":\"\",\"ok\":0,\"fail\":0,\"n\":%d,\"ms\":%ld,\"busy\":%ld,\"orch\":%ld,\"packets\":%u,\"fresh\":%d,\"own\":%ld,\"cpu\":%d,\"send\":%ld,\"files\":%ld,\"disk\":%ld,\"ram\":%u}",
+		now_wall(), worst.times, worst.age, worst.busy, worst.orch, worst.packets, worst.fresh, worst.own, worst.cpu, worst.send, worst.files,
+		wn_look_longest(), wn_memory_load());
 	DLOG("orchestra: %s\n", line);
 	orch_events_put(line);
 	memset(&worst, 0, sizeof(worst));
 	said = now;
+}
+
+/* the engine under load: a line of its own, so that a report shows what the computer was doing when something was slow */
+extern void (*wn_load_hook)(const load_line *l, const lane_stats *s, int engine_cpu, int all_cpu);
+unsigned wn_send_cost(void); /* batch.c */
+static void engine_load(const load_line *l, const lane_stats *s, int engine_cpu, int all_cpu)
+{
+	char line[500];
+	unsigned secs = l->secs ? l->secs : 1;
+	snprintf(line, sizeof(line), "{\"t\":%.0f,\"ev\":\"load\",\"pool\":\"\",\"host\":\"\",\"strategy\":\"\",\"ok\":0,\"fail\":0,\"n\":%u,\"sec\":%u,\"over\":%d,\"mbit\":%.0f,\"packets\":%llu,\"copies\":%llu,"
+		"\"ms\":%ld,\"engine\":%d,\"all\":%d,\"threads\":%u,\"by_threads\":%llu,\"queue\":%u,\"moved\":%llu,\"waits\":%llu,\"errors\":%llu,\"code\":%lu,\"ram\":%u,\"send10\":%u}",
+		now_wall(), l->bursts, l->secs, l->over ? 1 : 0, (double)l->bytes * 8 / 1e6 / secs, (unsigned long long)(l->sent / secs), (unsigned long long)(l->copies / secs),
+		l->late, engine_cpu, all_cpu, s->lanes, (unsigned long long)(l->sent ? s->by_lanes * 100 / l->sent : 0), s->depth,
+		(unsigned long long)s->moved, (unsigned long long)s->waits, (unsigned long long)s->errors, s->errors ? s->last_error : 0ul,
+		wn_memory_load(), wn_send_cost());
+	DLOG("orchestra: %s\n", line);
+	orch_events_put(line);
 }
 
 static void orch_packet(oprofile *op, const t_lua_desync_context *ctx)
@@ -3623,12 +3647,14 @@ bool __wrap_lua_init(void)
 	if (!__real_lua_init()) return false;
 	struct desync_profile_list *dpl;
 	LIST_FOREACH(dpl, &params.desync_profiles, next) profile_get(&dpl->dp);
+	if (events_started) wn_load_hook = engine_load;
 	return true;
 }
 
 void __wrap_lua_shutdown(void)
 {
 	oconn *c, *tmp;
+	wn_load_hook = NULL;
 	for (int i = 0; i < npools; i++) orch_store_snapshot(pools[i], now_wall());
 	orch_store_close(&counters, now_wall());
 	memset(vcalls, 0, sizeof(vcalls));

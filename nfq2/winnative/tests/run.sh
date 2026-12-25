@@ -12,6 +12,10 @@ ${HOSTCC:-cc} -std=gnu99 -O1 -Wall -Wextra -fsanitize=address,undefined -o "$TMP
 "$TMP/test_orch_stream"
 ${HOSTCC:-cc} -std=gnu99 -O1 -Wall -Wextra -o "$TMP/test_redirect" "$HERE/test_redirect.c" "$HERE/../redirect_core.c"
 "$TMP/test_redirect"
+${HOSTCC:-cc} -std=gnu99 -O1 -Wall -Wextra -fsanitize=address,undefined -pthread -o "$TMP/test_send_lanes" "$HERE/test_send_lanes.c" "$HERE/../send_lanes.c"
+"$TMP/test_send_lanes"
+${HOSTCC:-cc} -std=gnu99 -O1 -Wall -Wextra -o "$TMP/test_load_log" "$HERE/test_load_log.c" "$HERE/../load_log.c"
+"$TMP/test_load_log"
 # the store needs the sqlite amalgamation that build.sh downloads
 SQ=$(ls -d ${WN_DEPS:-$HOME/tools/winws2-deps}/*/src/sqlite-amalgamation-* 2>/dev/null | head -1)
 if [ -n "$SQ" ]; then

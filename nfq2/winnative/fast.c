@@ -4,9 +4,12 @@
 // closes the file on Windows (30-50 us, more with an antivirus): 96 % of the engine's time in a burst of new connections, 5 ms
 // for each one, and everything else on the computer waited meanwhile (200 connections a second: the ping of another program
 // 586 ms, 2026-12-25). One look per file and second is enough: a changed list is taken up to a second later.
+// The look is made by a thread of its own: with a busy disk Windows answers after seconds (users' reports 2026-12-25: 5 s and
+// more on one new connection; with a look of 3 s on win10 the whole network of the computer stood), and the engine waits for it 20 ms at most, then goes on with the list it has.
 // desync_instance (winws2): the name "<function>_<profile>_<number>" is made for every strategy of the profile on every packet,
 // and an orchestrated profile has hundreds of them: ~60 % of the engine's time was snprintf.
-// Linked with -Wl,--wrap=file_mod_signature,--wrap=append_to_list_file,--wrap=desync_instance (build.sh), one thread only.
+// Linked with -Wl,--wrap=file_mod_signature,--wrap=append_to_list_file,--wrap=desync_instance (build.sh). All of them are called
+// by the thread of the engine only.
 #include <stdint.h>
 #include <stdbool.h>
 #include <string.h>
@@ -16,10 +19,72 @@
 bool __real_file_mod_signature(const char *filename, file_mod_sig *ms);
 bool __real_append_to_list_file(const char *filename, const char *s);
 
+long long wn_files_ticks; // QueryPerformanceCounter units the engine spent on it (batch.c tells it with a delay of the engine)
+
 #define SIG_SLOTS 512
 #define SIG_PROBES 8
 #define SIG_MS 1000
-static struct { char *name; file_mod_sig sig; bool ok, fresh; uint64_t at; } sigs[SIG_SLOTS];
+#define LOOK_WAIT_MS 20	// in a second, for all files together
+// "own": the engine has written the file itself, an older look says nothing about it
+static struct { char *name; file_mod_sig sig; bool ok, fresh, asked; unsigned own; uint64_t at; } sigs[SIG_SLOTS];
+static SRWLOCK look_lock = SRWLOCK_INIT;
+static CONDITION_VARIABLE look_want = CONDITION_VARIABLE_INIT, look_done = CONDITION_VARIABLE_INIT;
+static uint64_t look_since;	// the look that runs now, 0 = none
+static long look_longest;	// ms, since the last question of the journal
+static bool look_late;		// the engine did not get an answer in time: until one comes it does not wait again
+
+static long ticks_ms(long long d)
+{
+	static LARGE_INTEGER f;
+	if (!f.QuadPart) QueryPerformanceFrequency(&f);
+	return (long)(d * 1000 / f.QuadPart);
+}
+
+static DWORD WINAPI look_thread(LPVOID arg)
+{
+	(void)arg;
+	AcquireSRWLockExclusive(&look_lock);
+	for (;;)
+	{
+		bool any = false;
+		for (int i = 0; i < SIG_SLOTS; i++)
+		{
+			if (!sigs[i].asked) continue;
+			any = true;
+			sigs[i].asked = false;
+			const char *name = sigs[i].name;
+			unsigned own = sigs[i].own;
+			look_since = GetTickCount64();
+			ReleaseSRWLockExclusive(&look_lock);
+			file_mod_sig s;
+			bool ok = __real_file_mod_signature(name, &s);
+			AcquireSRWLockExclusive(&look_lock);
+			uint64_t now = GetTickCount64();
+			if ((long)(now - look_since) > look_longest) look_longest = (long)(now - look_since);
+			look_since = 0;
+			look_late = false;
+			if (own == sigs[i].own)
+			{
+				sigs[i].sig = s;
+				sigs[i].ok = ok;
+				sigs[i].at = now;
+			}
+			WakeAllConditionVariable(&look_done);
+		}
+		if (!any) SleepConditionVariableSRW(&look_want, &look_lock, INFINITE, 0);
+	}
+	return 0;
+}
+
+// the longest look at a list file since the last call, ms: a busy disk
+long wn_look_longest(void)
+{
+	AcquireSRWLockExclusive(&look_lock);
+	long r = look_longest, now = look_since ? (long)(GetTickCount64() - look_since) : 0;
+	look_longest = 0;
+	ReleaseSRWLockExclusive(&look_lock);
+	return now > r ? now : r;
+}
 
 static int sig_slot(const char *filename, bool create)
 {
@@ -36,24 +101,73 @@ static int sig_slot(const char *filename, bool create)
 
 bool __wrap_file_mod_signature(const char *filename, file_mod_sig *ms)
 {
+	static int thread;	// 0 not started, 1 runs, -1 Windows gave none
 	int i = sig_slot(filename, true);
 	if (i < 0) return __real_file_mod_signature(filename, ms);
 	uint64_t now = GetTickCount64();
-	if (!sigs[i].fresh || now - sigs[i].at >= SIG_MS)
+	LARGE_INTEGER a, b;
+	AcquireSRWLockExclusive(&look_lock);
+	bool stale = !sigs[i].fresh || now - sigs[i].at >= SIG_MS;
+	if (stale)
 	{
-		sigs[i].ok = __real_file_mod_signature(filename, &sigs[i].sig);
-		sigs[i].fresh = true;
-		sigs[i].at = now;
+		QueryPerformanceCounter(&a);
+		if (sigs[i].fresh && !thread)
+		{
+			HANDLE h = CreateThread(NULL, 0, look_thread, NULL, 0, NULL);
+			thread = h ? 1 : -1;
+			if (h) CloseHandle(h);
+		}
+		if (!sigs[i].fresh || thread < 0)
+		{
+			// the first look (at the start), and the one right after the engine wrote the file: the exact answer is needed
+			sigs[i].own++;
+			ReleaseSRWLockExclusive(&look_lock);
+			file_mod_sig s;
+			bool ok = __real_file_mod_signature(filename, &s);
+			AcquireSRWLockExclusive(&look_lock);
+			sigs[i].sig = s;
+			sigs[i].ok = ok;
+			sigs[i].fresh = true;
+			sigs[i].at = GetTickCount64();
+		}
+		else
+		{
+			uint64_t was = sigs[i].at;
+			sigs[i].asked = true;
+			WakeConditionVariable(&look_want);
+			static uint64_t second;
+			static long long waited;
+			if (now - second >= 1000) { second = now; waited = 0; }
+			for (LARGE_INTEGER t = a; !look_late && sigs[i].at == was;)
+			{
+				long left = LOOK_WAIT_MS - ticks_ms(waited);
+				if (left <= 0) break;
+				if (!SleepConditionVariableSRW(&look_done, &look_lock, (DWORD)left, 0)) look_late = true;
+				QueryPerformanceCounter(&b);
+				waited += b.QuadPart - t.QuadPart;
+				t = b;
+			}
+		}
+		QueryPerformanceCounter(&b);
+		wn_files_ticks += b.QuadPart - a.QuadPart;
 	}
 	*ms = sigs[i].sig;
-	return sigs[i].ok;
+	bool ok = sigs[i].ok;
+	ReleaseSRWLockExclusive(&look_lock);
+	return ok;
 }
 
 // the engine adds a site to its own list and takes the new signature right after it, so as not to read the file again
 bool __wrap_append_to_list_file(const char *filename, const char *s)
 {
 	int i = sig_slot(filename, false);
-	if (i >= 0) sigs[i].fresh = false;
+	if (i >= 0)
+	{
+		AcquireSRWLockExclusive(&look_lock);
+		sigs[i].fresh = false;
+		sigs[i].own++;
+		ReleaseSRWLockExclusive(&look_lock);
+	}
 	return __real_append_to_list_file(filename, s);
 }
 

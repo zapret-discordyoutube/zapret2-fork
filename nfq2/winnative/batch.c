@@ -12,6 +12,8 @@
 // Set environment variable WINWS2_NO_BATCH=1 to turn batching off.
 
 #include "windivert/windivert.h"
+#include "send_lanes.h"
+#include "load_log.h"
 
 #undef WinDivertRecvEx
 #undef WinDivertSend
@@ -39,6 +41,12 @@ static int batch_off = -1;
 // orchestrator took the packets that piled up meanwhile for an answerless site (user log 2026-12-22, 30 sites in a second)
 void (*wn_lag_hook)(long age, long busy, unsigned packets) = NULL;
 static LONGLONG hand_time = 0, told_stamp = 0;
+// what the engine waited for: the sends of its own thread, the looks at the list files (fast.c). since the last sample of
+// wn_load_since
+static LONGLONG send_ticks = 0;
+static uint64_t send_count = 0;	// packets
+extern long long wn_files_ticks;
+static long spent_send = 0, spent_files = 0;
 
 static LONGLONG qpc(void)
 {
@@ -89,28 +97,119 @@ bool wn_load_since(bool want, long *own, int *cpu)
 		*cpu = 100 - (int)((t_idle - was_idle) * 100 / (t_all - was_all));
 		if (*cpu < 0) *cpu = 0;
 	}
+	static LONGLONG was_send, was_files;
+	spent_send = ticks_ms(send_ticks - was_send); spent_files = ticks_ms(wn_files_ticks - was_files);
+	was_send = send_ticks; was_files = wn_files_ticks;
 	at = now; was_own = t_own; was_idle = t_idle; was_all = t_all;
 	return ok;
 }
+
+// how full the memory of the computer is, percent: with a full one Windows drops its file cache, and every look at a file is a wait
+// for the disk
+unsigned wn_memory_load(void)
+{
+	MEMORYSTATUSEX m = { .dwLength = sizeof(m) };
+	return GlobalMemoryStatusEx(&m) ? (unsigned)m.dwMemoryLoad : 0;
+}
+
+// what the engine did while there was much to do: speed, delay, its threads (load_log.h says when a line is due). the
+// orchestrator writes it into its journal, the engines without it print one line
+void (*wn_load_hook)(const load_line *l, const lane_stats *s, int engine_cpu, int all_cpu) = NULL;
+
+// what one packet costs on its way back to the network, tenths of a microsecond since the last call: the driver and Windows, not
+// the engine. it says how much one connection can get through at all, and whether threads for sending would help here
+unsigned wn_send_cost(void)
+{
+	static LONGLONG was_ticks;
+	static uint64_t was_count;
+	LARGE_INTEGER f;
+	QueryPerformanceFrequency(&f);
+	uint64_t n = send_count - was_count;
+	unsigned r = n ? (unsigned)((double)(send_ticks - was_ticks) * 1e7 / (double)f.QuadPart / (double)n) : 0;
+	was_ticks = send_ticks; was_count = send_count;
+	return r;
+}
+
+static void load_check(void)
+{
+	static uint64_t was_own, was_all;
+	static lane_stats was;
+	load_line l;
+	enum load_say say = load_tick(GetTickCount64(), &l);
+	if (say == LOAD_NOTHING) return;
+	FILETIME c, e, k, u;
+	uint64_t own = 0, all = 0;
+	if (GetThreadTimes(GetCurrentThread(), &c, &e, &k, &u)) own = ft64(k) + ft64(u);
+	if (GetProcessTimes(GetCurrentProcess(), &c, &e, &k, &u)) all = ft64(k) + ft64(u);
+	lane_stats s, d;
+	lanes_stats(&s);
+	if (say == LOAD_LINE)
+	{
+		// percent of one processor, over the loaded seconds
+		uint64_t span = (uint64_t)l.secs * 10000000;
+		int own_pct = (int)((own - was_own) * 100 / span), all_pct = (int)((all - was_all) * 100 / span);
+		d = s;
+		d.by_lanes -= was.by_lanes; d.by_engine -= was.by_engine; d.waits -= was.waits; d.moved -= was.moved; d.errors -= was.errors;
+		if (wn_load_hook) wn_load_hook(&l, &d, own_pct, all_pct);
+		else
+		{
+			printf("load: %u s, %.0f Mbit/s, %llu packets/s, longest wait %ld ms, a packet is sent in %.1f us, engine thread %d%%, all threads %d%%, send threads %u (%llu%% of packets, queue up to %u, moved %llu, waited %llu times), send errors %llu; memory of the computer %u%% used%s\n",
+				l.secs, (double)l.bytes * 8 / 1e6 / l.secs, (unsigned long long)(l.sent / l.secs), l.late, wn_send_cost() / 10.0, own_pct, all_pct, d.lanes,
+				(unsigned long long)(l.sent ? d.by_lanes * 100 / l.sent : 0), d.depth, (unsigned long long)d.moved, (unsigned long long)d.waits, (unsigned long long)d.errors, wn_memory_load(), l.over ? ", over" : "");
+			fflush(stdout);
+		}
+	}
+	was_own = own; was_all = all; was = s;
+}
+
+void wn_spent(long *send, long *files) { *send = spent_send; *files = spent_files; }
 
 static void lag_check(void)
 {
 	// a receive without new packets (a timeout, a control request) leaves the old bulk in the buffer
 	if (!rcv_addr || !rcv_addr_count || !rcv_addr[0].Timestamp || rcv_addr[0].Timestamp == told_stamp) return;
 	told_stamp = rcv_addr[0].Timestamp;
-	if (!wn_lag_hook) return;
 	LONGLONG now = qpc();
+	load_late(ticks_ms(now - told_stamp));
+	if (!wn_lag_hook) return;
 	unsigned n = 0;
 	while (n < rcv_addr_count && rcv_addr[n].Timestamp >= told_stamp) n++;
 	wn_lag_hook(ticks_ms(now - told_stamp), hand_time ? ticks_ms(now - hand_time) : -1, n);
+}
+
+// the threads that send (send_lanes.h) are off unless asked for. on win10 2026-12-25 with 8 uploads they gave from 0.2 to 3 times the
+// speed of one thread: a virtual machine whose processors are taken away loses more in the driver than it wins. the line about the
+// load tells what a send costs on real computers, then it is decided again
+_Static_assert(sizeof(lane_addr) == sizeof(WINDIVERT_ADDRESS) && WINDIVERT_BATCH_MAX <= 256, "send_lanes.h");
+
+static unsigned long send_now(void *h, const uint8_t *pkt, size_t len, const lane_addr *a, unsigned n)
+{
+	UINT sent;
+	return WinDivertSendEx((HANDLE)h, pkt, (UINT)len, &sent, 0, (const WINDIVERT_ADDRESS *)a, n * sizeof(WINDIVERT_ADDRESS), NULL) ? 0 : GetLastError();
+}
+
+static bool to_lanes(HANDLE h, const uint8_t *pkt, size_t len, const WINDIVERT_ADDRESS *a, unsigned n)
+{
+	static int off = -1;
+	if (off < 0)
+	{
+		const char *v = getenv("WINWS2_SEND_THREADS"); // four at most
+		unsigned max = v ? (unsigned)atoi(v) : 0;
+		off = !max;
+		lanes_init(max, send_now);
+	}
+	return !off && lanes_send(h, pkt, len, (const lane_addr *)a, n);
 }
 
 static void wn_batch_flush(void)
 {
 	if (run_count)
 	{
-		UINT sent;
-		WinDivertSendEx(run_handle, run_pkt, (UINT)run_len, &sent, 0, run_addr, run_count * sizeof(WINDIVERT_ADDRESS), NULL);
+		LONGLONG t = qpc();
+		if (!to_lanes(run_handle, run_pkt, run_len, run_addr, run_count))
+			send_now(run_handle, run_pkt, run_len, (const lane_addr *)run_addr, run_count);
+		send_ticks += qpc() - t;
+		send_count += run_count;
 		run_count = 0;
 		run_len = 0;
 	}
@@ -121,6 +220,7 @@ BOOL wn_WinDivertRecvEx(HANDLE handle, VOID *pPacket, UINT packetLen, UINT *pRec
 	// receive buffer is about to be overwritten
 	wn_batch_flush();
 	lag_check();
+	load_check();
 	wn_control_poll();
 	if (batch_off < 0) batch_off = getenv("WINWS2_NO_BATCH") != NULL;
 	rcv_buf = (const uint8_t*)pPacket;
@@ -137,10 +237,12 @@ BOOL wn_WinDivertSend(HANDLE handle, const VOID *pPacket, UINT packetLen, UINT *
 	// a sniffed copy: Windows delivered the original already, nothing goes back (split.c)
 	if (wn_split_is_sniffed(pAddr))
 	{
+		load_count(0, 0, 1);
 		if (pSendLen) *pSendLen = packetLen;
 		return TRUE;
 	}
 
+	load_count(1, packetLen, 0);
 	// packet that lives inside the receive buffer and has its original address is a reinject of unmodified packet.
 	// both buffers stay valid until the next receive
 	if (!batch_off && rcv_buf && pkt >= rcv_buf && pkt + packetLen <= rcv_buf + rcv_size &&
@@ -160,7 +262,19 @@ BOOL wn_WinDivertSend(HANDLE handle, const VOID *pPacket, UINT packetLen, UINT *
 		return TRUE;
 	}
 	wn_batch_flush();
-	return WinDivertSend(handle, pPacket, packetLen, pSendLen, pAddr);
+	// a fake or a changed packet follows the packets of its connection that are still on the way
+	if (pAddr && to_lanes(handle, pkt, packetLen, pAddr, 1))
+	{
+		if (pSendLen) *pSendLen = packetLen;
+		return TRUE;
+	}
+	LONGLONG t = qpc();
+	BOOL ok = WinDivertSend(handle, pPacket, packetLen, pSendLen, pAddr);
+	DWORD e = GetLastError();
+	send_ticks += qpc() - t;
+	send_count++;
+	SetLastError(e);
+	return ok;
 }
 
 BOOL wn_WinDivertClose(HANDLE handle)
@@ -175,6 +289,7 @@ BOOL wn_WinDivertClose(HANDLE handle)
 	rcv_buf = NULL;
 	rcv_addr = NULL;
 	rcv_addr_count = 0;
+	lanes_drain(2000); // packets given to the threads leave before the handle closes
 	wn_split_close(handle);
 	return WinDivertClose(handle);
 }
@@ -186,6 +301,7 @@ int wn_usleep(useconds_t us)
 {
 	wn_batch_flush();
 	int r = usleep(us);
+	load_check(); // the end of a load: no packets come any more
 	wn_control_poll();
 	return r;
 }
