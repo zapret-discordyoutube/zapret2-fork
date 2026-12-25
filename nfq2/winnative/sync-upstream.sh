@@ -40,7 +40,7 @@ agent() {
 				--skip-git-repo-check --ephemeral -C "$ROOT" --add-dir "${WN_DEPS:-$HOME/tools/winws2-deps}" -
 			;;
 		*)
-			$WN_AGENT -p --model sonnet --permission-mode acceptEdits \
+			$WN_AGENT -p --model haiku --permission-mode acceptEdits \
 				--allowedTools "Read,Edit,Write,Grep,Glob,Bash(git status:*),Bash(git diff:*),Bash(git log:*),Bash(git show:*),Bash(git add:*),Bash(nfq2/winnative/build.sh:*),Bash(bash nfq2/winnative/build.sh:*),Bash(sh nfq2/winnative/build.sh:*)"
 			;;
 		esac
