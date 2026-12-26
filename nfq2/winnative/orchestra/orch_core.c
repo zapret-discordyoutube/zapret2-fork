@@ -89,6 +89,9 @@ typedef struct host {
 } host_t;
 
 #define RECENT_MAX 64
+typedef struct { char name[ORCH_HOST_MAX]; double from, until; int n, idx[ORCH_NAME_TRIES]; } refused_name_t;
+#define REFUSED_NAMES 32
+
 struct orch_pool {
 	char key[32];
 	orch_config cfg;
@@ -109,6 +112,8 @@ struct orch_pool {
 	void *ud;
 	struct { double t; host_t *h; bool ok; } recent[RECENT_MAX]; /* locked sites of the last minute and how each ended last */
 	int nrecent;
+	refused_name_t *refused; /* names whose certificate the browser refuses (orch_name_refused): this run only */
+	int next_refused;
 	bool changed;         /* something to save since the last snapshot */
 	int off;              /* strategy that turns the protocol off for a site, -1 none (orch_pool_set_off) */
 };
@@ -228,7 +233,7 @@ void orch_pool_destroy(orch_pool *p)
 		p->ex = e->next;
 		free(e->suffix); free(e);
 	}
-	free(p->s); free(p->gok); free(p->gfail); free(p);
+	free(p->s); free(p->gok); free(p->gfail); free(p->refused); free(p);
 }
 
 void orch_pool_set_event_cb(orch_pool *p, orch_event_cb cb, void *ud)
@@ -1835,6 +1840,48 @@ bool orch_browser_refusal_counts(orch_pool *p, const char *name, double now)
 	if (h->bref_n >= ORCH_BREF_TRIES && browser_refuses(h, now)) return false;
 	if (h->bref_n < 255) h->bref_n++;
 	return true;
+}
+
+static refused_name_t *refused_name(orch_pool *p, const char *name)
+{
+	for (int i = 0; p->refused && i < REFUSED_NAMES; i++)
+		if (p->refused[i].name[0] && !strcmp(p->refused[i].name, name)) return &p->refused[i];
+	return NULL;
+}
+
+bool orch_name_refused(orch_pool *p, const char *name, int idx, double now)
+{
+	if (!name || !*name || strlen(name) >= ORCH_HOST_MAX || idx < 0 || idx >= p->n) return false;
+	if (!p->refused && !(p->refused = calloc(REFUSED_NAMES, sizeof(*p->refused)))) return false;
+	refused_name_t *r = refused_name(p, name);
+	if (!r)
+	{
+		r = &p->refused[p->next_refused];
+		p->next_refused = (p->next_refused + 1) % REFUSED_NAMES;
+		memset(r, 0, sizeof(*r));
+		strcpy(r->name, name);
+		r->from = now;
+	}
+	if (now >= r->from && now < r->until) return true;
+	if (!p->s[idx].plain) return false;
+	if (r->until > 0 || now < r->from || now - r->from >= ORCH_BREF_S)
+	{
+		r->from = now;
+		r->until = 0;
+		r->n = 0;
+	}
+	for (int i = 0; i < r->n; i++)
+		if (r->idx[i] == idx) return false; /* the same strategy again proves nothing new */
+	r->idx[r->n++] = idx;
+	if (r->n < ORCH_NAME_TRIES) return false;
+	r->until = now + ORCH_NAME_S;
+	return true;
+}
+
+void orch_name_opened(orch_pool *p, const char *name)
+{
+	refused_name_t *r = name && *name ? refused_name(p, name) : NULL;
+	if (r) memset(r, 0, sizeof(*r));
 }
 
 void orch_pool_stat(orch_pool *p, int idx, double now, double *ok, double *fail)

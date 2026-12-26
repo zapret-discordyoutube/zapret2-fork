@@ -1525,6 +1525,9 @@ static LONG WINAPI crash_filter(EXCEPTION_POINTERS *ep)
 int main(void)
 {
 	crash_next = SetUnhandledExceptionFilter(crash_filter);
+	/* after a stack overflow (0xC00000FD, one person of a version) Windows leaves one page: too little for the crash record */
+	ULONG spare = 32768;
+	SetThreadStackGuarantee(&spare);
 	struct wn_arg_vec av = { NULL, 0, 0 };
 	char *cmdline = w_to_u8(GetCommandLineW());
 	if (!cmdline || !wn_cl_parse(cmdline, &av, 0) || av.c < 1) return 1;

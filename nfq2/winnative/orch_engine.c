@@ -249,6 +249,7 @@ static bool tls_incomplete(const oconn *c)
  * and preconnects the browser never used made rutracker.org look locked by 11 such "successes");
  * plain HTTP - any answer */
 #define ANSWER_MIN 1024
+#define CERT_MIN 2048
 /* a server that closes this soon after the request, having sent less than this, did not answer it (closed_early) */
 #define EARLY_CLOSE_BYTES 4096
 #define EARLY_CLOSE_MS 1500
@@ -2199,7 +2200,7 @@ static void conn_finish(oconn *c, bool success, const char *why)
 		c->done = true;
 		return;
 	}
-	if (success) portal_good(c);
+	if (success) { portal_good(c); orch_name_opened(c->op->pool, c->sni); }
 	else if (c->rested || portal_fault(c, why))
 	{
 		c->done = true;
@@ -3747,6 +3748,16 @@ static void orch_packet(oprofile *op, const t_lua_desync_context *ctx)
 				srv_of(c->srv, sizeof(c->srv), c->ip, c->host);
 			}
 		}
+		else if (*key && !strchr(key, '/')) snprintf(c->sni, sizeof(c->sni), "%s", ct->hostname);
+	}
+	/* another name of the same site: the site's key stays, but the name is the one the browser says itself, not the last one seen
+	 * at this address (win10 2026-12-26: refusals of zws1.web.telegram.org were written down to web.telegram.org) */
+	else if (!in && dis->tcp && dis->len_payload && c->strat >= 0 && !c->in_data && c->sni[0] && ct->hostname && *ct->hostname && strcmp(c->sni, ct->hostname))
+	{
+		char key[ORCH_HOST_MAX];
+		flow_key(key, sizeof(key), ct, dis, op->nld);
+		key_part(op->pool, key, sizeof(key), ct->hostname);
+		if (!strcmp(key, c->host)) snprintf(c->sni, sizeof(c->sni), "%s", ct->hostname);
 	}
 	if (in && dis->tcp && dis->len_payload && c->ip[0]) heard_note(c->ip, now_ms());
 	if (c->hang && dis->tcp)
@@ -3947,7 +3958,9 @@ static void orch_packet(oprofile *op, const t_lua_desync_context *ctx)
 				 * and for an hour none for the other strategies either */
 				bool pass = c->strat == orch_strategy_find(c->op->pool, "pass");
 				if (pass) orch_browser_refused(c->op->pool, c->host, now_wall());
-				if (pass || !orch_browser_refusal_counts(c->op->pool, c->host, now_wall()))
+				/* the server's whole answer was here: a certificate is never shorter than CERT_MIN */
+				bool foreign = !pass && c->sni[0] && c->in_bytes >= CERT_MIN && orch_name_refused(c->op->pool, c->sni, c->strat, now_wall());
+				if (pass || foreign || !orch_browser_refusal_counts(c->op->pool, c->host, now_wall()))
 				{
 					alert_say(c, client_fatal_alert(dis->data_payload, dis->len_payload) ? dis->data_payload[6] : 0, "browser_refuses");
 					c->done = true;

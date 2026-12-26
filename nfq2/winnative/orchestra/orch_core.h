@@ -147,6 +147,14 @@ bool orch_alert_counts(orch_pool *p, const char *host, int idx, double now);
  * that gets past it exists. After ORCH_BREF_ASK of them one connection goes without bypass to find out (ORCH_WHY_REFUSED),
  * and once it is known all of them do. Any success on the site ends it */
 void orch_browser_refused(orch_pool *p, const char *host, double now);
+/* the same, but without bypass the filter cuts the connection, so the browser never gets to refuse there: zws1.web.telegram.org
+ * led by the hosts file to 149.154.167.220, whose certificate is for *.telegram.org (reports 2026-12-26: five people, 3724
+ * "broken strategies" in a day, and the choice of the whole telegram.org was spoilt with them). The name is what the browser
+ * asked for, not the site. True: the server's whole answer came and was refused with ORCH_NAME_TRIES different strategies that
+ * send no fake (a fake that reached the server makes the browser refuse in the same way), so none is to blame; it is so for
+ * ORCH_NAME_S, then the name is tried again. A success of the name ends it (orch_name_opened) */
+bool orch_name_refused(orch_pool *p, const char *name, int idx, double now);
+void orch_name_opened(orch_pool *p, const char *name);
 bool orch_browser_refusal_counts(orch_pool *p, const char *host, double now);
 /* is a request sent again a drop? Windows resends the end of a request as a probe after about two round trips, 10-50 ms on a
  * near server; only a resend by the timer (300 ms and later) means that the packets are gone. Two probes gave "no answer" to
@@ -224,6 +232,8 @@ int orch_chat_close(const orch_chat *s, bool client, bool rst, uint64_t ms);
 #define ORCH_ALERT_PAUSE_S 60.0
 #define ORCH_BREF_S 3600.0
 #define ORCH_BREF_TRIES 5
+#define ORCH_NAME_S 21600.0
+#define ORCH_NAME_TRIES 3
 #define ORCH_BREF_ASK 3
 #define ORCH_SERVER_FAILS 2
 #define ORCH_SERVER_FRESH_S 1800.0

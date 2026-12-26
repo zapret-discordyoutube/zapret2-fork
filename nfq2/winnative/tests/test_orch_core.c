@@ -1577,6 +1577,39 @@ static void test_a_certificate_the_browser_refuses_is_no_failure(void)
 	orch_pool_destroy(p);
 }
 
+static void test_a_foreign_certificate_behind_a_filter(void)
+{
+	orch_pool *p = pool_new(40, 0);
+	const char *zws = "zws1.web.telegram.org";
+	for (int i = 30; i < 36; i++) orch_strategy_set_plain(p, i, true);
+	for (int i = 0; i < 200; i++) CHECK(!orch_name_refused(p, zws, 1 + i % 29, 100)); /* their fakes may have reached the server */
+	int counted = 0;
+	for (int i = 0; i < 300; i++) /* another strategy each time, as in the reports: 1..39 */
+		if (!orch_name_refused(p, zws, 1 + i % 39, 100 + i)) counted++;
+	CHECK(counted == 31); /* the third one without a fake settles it */
+	CHECK(!orch_name_refused(p, "web.telegram.org", 31, 400)); /* another name of the same site is judged */
+	CHECK(orch_name_refused(p, zws, 3, 131 + ORCH_NAME_S - 1));
+	CHECK(!orch_name_refused(p, zws, 31, 131 + ORCH_NAME_S + 1)); /* then it is tried again */
+	orch_pool_destroy(p);
+
+	p = pool_new(40, 0);
+	for (int i = 30; i < 36; i++) orch_strategy_set_plain(p, i, true);
+	for (int i = 0; i < 100; i++) CHECK(!orch_name_refused(p, zws, 30 + i % 2, 100 + i)); /* the same two again prove nothing */
+	for (int i = 0; i < 12; i++) CHECK(!orch_name_refused(p, "slow.example", 30 + i % 6, 100 + i * 2000.0)); /* nor do refusals hours apart */
+	orch_name_refused(p, "opens.example", 30, 100);
+	orch_name_refused(p, "opens.example", 31, 101);
+	orch_name_opened(p, "opens.example"); /* a strategy got past the stub of the provider */
+	CHECK(!orch_name_refused(p, "opens.example", 32, 120));
+	CHECK(!orch_name_refused(p, "", 30, 100) && !orch_name_refused(p, zws, -1, 100));
+	for (int i = 0; i < 200; i++) /* the list is short: old names give way, nothing grows */
+	{
+		char name[32];
+		snprintf(name, sizeof(name), "n%d.example", i);
+		CHECK(!orch_name_refused(p, name, 30, 130));
+	}
+	orch_pool_destroy(p);
+}
+
 static void test_a_server_of_its_own(void)
 {
 	for (int apart = 0; apart < 2; apart++)
@@ -2019,6 +2052,7 @@ int main(void)
 	test_a_silent_server_is_asked();
 	test_a_refusing_server_does_not_burn_a_proven_strategy();
 	test_a_certificate_the_browser_refuses_is_no_failure();
+	test_a_foreign_certificate_behind_a_filter();
 	test_a_server_of_its_own();
 	test_fake_or_the_rest_of_the_hello();
 	test_own_networks();
