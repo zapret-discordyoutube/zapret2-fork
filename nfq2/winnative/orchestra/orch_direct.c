@@ -17,7 +17,7 @@ int orch_heat_add(orch_heat *h, const uint8_t ip[16], uint32_t ms, unsigned limi
 		/* another address lives here: it keeps the slot while it is busy */
 		if (h->s[i].used && ms - h->s[i].t < 1000 && h->s[i].n > 1) { h->s[i].n--; return 0; }
 		memcpy(h->s[i].ip, ip, 16);
-		h->s[i].used = 1; h->s[i].t = ms; h->s[i].n = 1; h->s[i].hot = 0;
+		h->s[i].used = 1; h->s[i].t = ms; h->s[i].n = 1; h->s[i].hot = 0; h->s[i].bn = 0;
 		return 0;
 	}
 	uint32_t d = ms - h->s[i].t;
@@ -30,6 +30,16 @@ int orch_heat_add(orch_heat *h, const uint8_t ip[16], uint32_t ms, unsigned limi
 	h->s[i].n = 0;
 	if (h->s[i].hot && rate) *rate = r;
 	return h->s[i].hot;
+}
+
+bool orch_heat_burst(orch_heat *h, const uint8_t ip[16], uint32_t ms)
+{
+	unsigned i = ip_hash(ip) % ORCH_HEAT_SLOTS;
+	if (!h->s[i].used || memcmp(h->s[i].ip, ip, 16)) return false; /* a busier address lives here */
+	if (!h->s[i].bn || ms - h->s[i].bt > ORCH_BURST_MS) { h->s[i].bt = ms; h->s[i].bn = 0; }
+	if (++h->s[i].bn < ORCH_BURST_PACKETS) return false;
+	h->s[i].bn = 0;
+	return true;
 }
 
 void orch_book_note(orch_book *b, const uint8_t ip[16], double now)
@@ -127,7 +137,7 @@ bool orch_direct_ask(orch_direct *d, const uint8_t ip[16], bool in_only, uint64_
 	if (have >= 0 && d->s[have].in_only && !in_only && d->s[have].state == ORCH_DIRECT_ON) lift(d, have, ORCH_DIRECT_BY_TIME);
 	if (ms < d->pause_until || have >= 0) return false;
 	for (int i = 0; i < ORCH_DIRECT_CONNECTS; i++)
-		if (d->c[i].t && ms - d->c[i].t < ORCH_DIRECT_CALM_MS && !memcmp(d->c[i].ip, ip, 16)) return false;
+		if (d->c[i].t && ms - d->c[i].t < (d->slow ? ORCH_DIRECT_CALM_SLOW_MS : ORCH_DIRECT_CALM_MS) && !memcmp(d->c[i].ip, ip, 16)) return false;
 	for (int i = 0; i < ORCH_DIRECT_MAX && slot < 0; i++) if (!d->s[i].state) slot = i;
 	if (slot < 0) return false;
 	memset(&d->s[slot], 0, sizeof(d->s[slot]));

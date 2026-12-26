@@ -18,6 +18,7 @@ typedef struct {
 	int n;                      /* seconds found */
 	int all, full;              /* mean; the most of the seconds */
 	int core, core_drv, core_busy; /* of the worst second */
+	int drv_mean;               /* the same share, mean of all the seconds */
 	unsigned in, out;           /* mean */
 	unsigned again10;           /* sent again, tenths of a percent */
 	char top[160];              /* "qbittorrent.exe 31, System 12": percent of one processor */
@@ -25,19 +26,20 @@ typedef struct {
 
 static inline void watch_add(watch_sum *o, const watch_second *ring, unsigned size, unsigned count, uint64_t now, unsigned secs)
 {
-	uint64_t all = 0, in = 0, out = 0, segs = 0, again = 0;
+	uint64_t all = 0, in = 0, out = 0, segs = 0, again = 0, drv = 0;
 	for (unsigned k = 0; k < size && k < count; k++)
 	{
 		const watch_second *s = &ring[(count - 1 - k) % size];
 		/* a second is written after it has passed: one more is looked at */
 		if (now - s->at > ((uint64_t)secs + 1) * 1000) break;
 		o->n++;
-		all += (unsigned)s->all; in += s->in; out += s->out; segs += s->segs; again += s->again;
+		drv += (unsigned)s->core_drv; all += (unsigned)s->all; in += s->in; out += s->out; segs += s->segs; again += s->again;
 		if (s->full > o->full) o->full = s->full;
 		if (o->n == 1 || s->core_drv > o->core_drv) { o->core = s->core; o->core_drv = s->core_drv; o->core_busy = s->core_busy; }
 	}
 	if (!o->n) return;
 	o->all = (int)(all / (unsigned)o->n);
+	o->drv_mean = (int)(drv / (unsigned)o->n);
 	o->in = (unsigned)(in / (unsigned)o->n);
 	o->out = (unsigned)(out / (unsigned)o->n);
 	o->again10 = segs ? (unsigned)(again * 1000 / segs) : 0;

@@ -59,13 +59,16 @@ static bool told_code, told_others;
 void (*wn_direct_back_hook)(const uint8_t ip[16], double seconds, int why) = NULL;
 // Windows took this long to accept the filter. While the processor of the network card is busy to the last percent no filter gets
 // in, the transfer stays in the engine all that time (win10 2026-12-26, 115 MB/s down and 37 up). from the worker thread
-void (*wn_direct_slow_hook)(const uint8_t ip[16], unsigned ms) = NULL;
+void (*wn_direct_slow_hook)(const uint8_t ip[16], unsigned ms, bool back) = NULL;
 #define SLOW_MS 1000
 #define PAUSE_MS 3000
+static volatile LONG slow_here; // Windows was slow to put or take a filter since the start: here it is asked late and never under a full load
+bool wn_direct_slow_here(void) { return slow_here; }
 
 // ---- which addresses are heavy: every packet the engine gets, and every copy of the sniffing thread (split.c) ----
 #define HEAT_LIMIT 400          // packets a second through the engine: ~5 Mbit/s of upload
 #define HEAT_LIMIT_SNIFFED 1500 // copies of incoming data: ~17 Mbit/s of download
+#define BURST_RATE (ORCH_BURST_PACKETS * 1000 / ORCH_BURST_MS) // at least so many a second (orch_heat_burst)
 void (*wn_hot_hook)(const uint8_t ip[16], unsigned rate, int seconds, bool down) = NULL; // engine thread. down: incoming data
 static orch_heat heat_engine, heat_sniffed;
 static struct { uint8_t ip[16]; unsigned rate; int seconds; } told[8]; // from the sniffing thread to the engine's
@@ -96,7 +99,9 @@ void wn_heat_packet(const uint8_t *p, size_t len, bool out)
 	static ULONGLONG woken;
 	if (now - woken >= 1000) { woken = now; SetEvent(wake); }
 	int seconds = orch_heat_add(&heat_engine, ip, (uint32_t)now, HEAT_LIMIT, &rate);
+	bool burst = !slow_here && orch_heat_burst(&heat_engine, ip, (uint32_t)now);
 	if (seconds) wn_hot_hook(ip, rate, seconds, false);
+	else if (burst) wn_hot_hook(ip, BURST_RATE, 1, false);
 	while (ntold)
 	{
 		EnterCriticalSection(&cs);
@@ -128,8 +133,11 @@ void wn_heat_sniffed(const uint8_t *p, size_t len)
 	uint8_t ip[16];
 	unsigned rate = 0;
 	if (running != 1 || !remote_of(p, len, false, ip)) return;
-	int seconds = orch_heat_add(&heat_sniffed, ip, (uint32_t)GetTickCount64(), HEAT_LIMIT_SNIFFED, &rate);
+	uint32_t now = (uint32_t)GetTickCount64();
+	int seconds = orch_heat_add(&heat_sniffed, ip, now, HEAT_LIMIT_SNIFFED, &rate);
+	bool burst = !slow_here && orch_heat_burst(&heat_sniffed, ip, now);
 	if (seconds) tell_engine(ip, rate, seconds);
+	else if (burst) tell_engine(ip, BURST_RATE, 1);
 }
 
 // ---- heavy downloads, from the counters of Windows (the worker thread, once a second) ----
@@ -381,14 +389,19 @@ static DWORD WINAPI worker_main(LPVOID arg)
 				if (others) tell_off(0);
 				else if ((r = filters_add(ip, in_only, id))) tell_off(r);
 				ok = !others && !r;
-				ULONGLONG took = GetTickCount64() - now;
-				if (took >= SLOW_MS && wn_direct_slow_hook) wn_direct_slow_hook(ip, (unsigned)took);
-				/* the processor of the network card is full: the filter got in when the load was nearly over (9-12 s, win10 2026-12-26).
-				 * Asking for the next address now would only make Windows wait again */
-				slow = took >= PAUSE_MS;
 			}
 			else ok = !(r = filters_delete(id));
+			ULONGLONG took = GetTickCount64() - now;
+			if (took >= SLOW_MS)
+			{
+				InterlockedExchange(&slow_here, 1);
+				if (wn_direct_slow_hook) wn_direct_slow_hook(ip, (unsigned)took, !add);
+			}
+			/* the processor of the network card is full: the filter got in when the load was nearly over (9-12 s, win10 2026-12-26).
+			 * Asking for the next address now would only make Windows wait again */
+			slow = took >= PAUSE_MS;
 			EnterCriticalSection(&cs);
+			table.slow = slow_here;
 			if (add) memcpy(table.s[i].id, id, sizeof(id));
 			double away = add ? 0 : (GetTickCount64() - table.s[i].since) / 1000.0;
 			int why = table.s[i].why;

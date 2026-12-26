@@ -26,6 +26,26 @@ static void test_heat(void)
 	CHECK(best == 0, "a burst and a long silence are not heavy");
 }
 
+static void test_burst(void)
+{
+	static orch_heat h;
+	uint8_t a[16];
+	unsigned rate;
+	int first = -1, times = 0;
+	ip(a, 5);
+	/* 500 Mbit/s: 43 packets a millisecond */
+	for (int n = 0; n < 6000; n++) { orch_heat_add(&h, a, 1000 + n / 43, 1500, &rate); if (orch_heat_burst(&h, a, 1000 + n / 43)) { times++; if (first < 0) first = n / 43; } }
+	CHECK(first >= 30 && first <= 40 && times >= 3, "seen after 40 ms, and again while it goes on");
+	/* a page: 700 packets at once, then nothing */
+	times = 0;
+	for (int k = 0; k < 10; k++) for (int n = 0; n < 700; n++) { orch_heat_add(&h, a, 10000 + k * 400 + n / 43, 1500, &rate); times += orch_heat_burst(&h, a, 10000 + k * 400 + n / 43); }
+	CHECK(times == 0, "pages of 1 MB are no transfer");
+	/* 40 Mbit/s: 3400 a second */
+	times = 0;
+	for (int n = 0; n < 10000; n++) { orch_heat_add(&h, a, 20000 + n * 10 / 34, 1500, &rate); times += orch_heat_burst(&h, a, 20000 + n * 10 / 34); }
+	CHECK(times == 0, "the slow way finds this one");
+}
+
 static void test_book(void)
 {
 	static orch_book b;
@@ -50,6 +70,9 @@ static void test_direct(void)
 	orch_direct_connect(&d, a, 1000);
 	CHECK(!orch_direct_ask(&d, a, false, 1000 + ORCH_DIRECT_CALM_MS - 1), "too early after a new connection");
 	CHECK(orch_direct_ask(&d, b, false, 1100), "another address is not held");
+	d.slow = true;
+	CHECK(!orch_direct_ask(&d, a, false, 1000 + ORCH_DIRECT_CALM_MS), "Windows is slow here: a new connection holds it for longer");
+	d.slow = false;
 	CHECK(orch_direct_ask(&d, a, false, 1000 + ORCH_DIRECT_CALM_MS), "asked");
 	CHECK(!orch_direct_ask(&d, a, false, 9000), "asked once");
 	CHECK(step(&d, 3000, true) >= 0 && step(&d, 3000, true) >= 0 && step(&d, 3000, true) < 0, "two filters to add");
@@ -165,6 +188,7 @@ int main(void)
 	test_half();
 	test_proof();
 	test_heat();
+	test_burst();
 	test_book();
 	test_direct();
 	if (!fails) printf("orch_direct: ok\n");

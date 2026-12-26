@@ -20,10 +20,16 @@
 
 /* packets per second by address */
 #define ORCH_HEAT_SLOTS 1024
-typedef struct { struct { uint8_t ip[16]; uint32_t t, n; uint8_t used, hot; } s[ORCH_HEAT_SLOTS]; } orch_heat;
+typedef struct { struct { uint8_t ip[16]; uint32_t t, n, bt, bn; uint8_t used, hot; } s[ORCH_HEAT_SLOTS]; } orch_heat;
 /* one packet of ip. When a second of it is over and it had limit packets: how many such seconds in a row (1..255), *rate is
  * packets per second. Else 0 */
 int orch_heat_add(orch_heat *h, const uint8_t ip[16], uint32_t ms, unsigned limit, unsigned *rate);
+/* after orch_heat_add for the same packet: ORCH_BURST_PACKETS of ip came within ORCH_BURST_MS. A second is too long to wait: on the
+ * owner's PC 2026-12-26 the first three seconds of a 550 Mbit/s download held every other packet for 0.4-0.9 s, then the address was
+ * away and nothing waited. 2 MB in 0.3 s is a transfer of 55 Mbit/s and more, at 500 Mbit/s it is seen after ~40 ms */
+#define ORCH_BURST_PACKETS 1500
+#define ORCH_BURST_MS 300
+bool orch_heat_burst(orch_heat *h, const uint8_t ip[16], uint32_t ms);
 
 /* addresses and when something was seen on them last */
 #define ORCH_BOOK_SLOTS 512
@@ -45,7 +51,8 @@ bool orch_proof_ok(const orch_proof *p, const uint8_t ip[16]);
 /* the addresses that go past the engine. The caller locks */
 #define ORCH_DIRECT_MAX 64
 #define ORCH_DIRECT_TTL_MS 120000   /* below the 300 s after which the engine forgets a silent connection */
-#define ORCH_DIRECT_CALM_MS 1500    /* a new connection was opened: its first packets come first */
+#define ORCH_DIRECT_CALM_MS 250     /* a new connection was opened: the engine has to see it first, then its state decides (orch_engine.c) */
+#define ORCH_DIRECT_CALM_SLOW_MS 1500 /* where Windows was slow with a filter (slow): connections 0.3 s apart made it put and take the filter all the time */
 #define ORCH_DIRECT_CONNECTS 256
 #define ORCH_DIRECT_PAUSE_MS 60000  /* Windows refused the filter: not again for a while */
 enum orch_direct_state { ORCH_DIRECT_FREE = 0, ORCH_DIRECT_ADD, ORCH_DIRECT_ADDING, ORCH_DIRECT_ON, ORCH_DIRECT_LIFT, ORCH_DIRECT_LIFTING };
@@ -55,6 +62,7 @@ typedef struct {
 	struct { uint8_t ip[16]; uint64_t t; } b[ORCH_DIRECT_MAX]; /* addresses that came back lately */
 	int next_c, next_b;
 	uint64_t pause_until;
+	bool slow;              /* Windows was slow with a filter once */
 } orch_direct;
 /* why an address came back */
 enum orch_direct_why { ORCH_DIRECT_BY_CONNECT = 1, ORCH_DIRECT_BY_TIME, ORCH_DIRECT_BY_OTHERS };

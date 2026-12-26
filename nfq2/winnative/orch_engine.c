@@ -2056,6 +2056,7 @@ static void conn_part(oconn *c, bool success, bool big, int proof)
 bool wn_direct_ask(const uint8_t ip[16], bool in_only);
 bool wn_direct_blind(const uint8_t ip[16], uint64_t ms);
 bool wn_direct_on(void);
+bool wn_direct_slow_here(void);
 static bool chat_on(const char *ip);
 bool wn_redirect_has(const uint8_t ip4[4]);
 extern void (*wn_hot_hook)(const uint8_t ip[16], unsigned rate, int seconds, bool down);
@@ -2066,7 +2067,7 @@ extern void (*wn_direct_off_hook)(unsigned long code);
 static orch_proof direct_proof;
 static orch_book direct_said, direct_busy;
 extern void (*wn_direct_back_hook)(const uint8_t ip[16], double seconds, int why);
-extern void (*wn_direct_slow_hook)(const uint8_t ip[16], unsigned ms);
+extern void (*wn_direct_slow_hook)(const uint8_t ip[16], unsigned ms, bool back);
 
 static bool ip16_of(const char *ip, uint8_t out[16])
 {
@@ -2117,6 +2118,15 @@ static void direct_verdict(oconn *c, bool success)
 /* may the engine lose sight of what comes from this address: every connection to it is judged and none is watched for silence to
  * its end (calls, chats, nameless exchanges). NULL no, else the connection to tell of */
 static const char *direct_no; /* why the last question ended with NULL */
+
+/* the engine may let this connection go before its verdict: the server has answered, and the strategy has opened this site before */
+static bool direct_known(const oconn *c)
+{
+	double ok = 0, fail = 0;
+	return !wn_direct_slow_here() && c->in_data && c->strat >= 0 && c->op && c->op->pool && c->host[0] &&
+		orch_host_stat(c->op->pool, c->host, c->strat, now_wall(), &ok, &fail) && ok >= ORCH_LINE_PROVEN && fail * 4 <= ok;
+}
+
 static const oconn *direct_in_ready(const char *text, uint64_t ms)
 {
 	const oconn *best = NULL;
@@ -2131,8 +2141,9 @@ static const oconn *direct_in_ready(const char *text, uint64_t ms)
 		direct_no = "lost";
 		if (c->lost_ms && ms - c->lost_ms < DIRECT_LOST_MS) return NULL;
 		direct_no = "early";
-		if (!c->done && (c->in_data || c->out_data || time(NULL) - c->seen < 10)) return NULL; /* its verdict comes first */
-		if (c->strat >= 0 && c->won && (!best || c->seen > best->seen)) best = c;
+		bool known = !c->done && direct_known(c);
+		if (!c->done && !known && (c->in_data || c->out_data || time(NULL) - c->seen < 10)) return NULL; /* its verdict comes first */
+		if (c->strat >= 0 && (c->won || known) && (!best || c->seen > best->seen)) best = c;
 	}
 	direct_no = "unknown";
 	return best;
@@ -2158,17 +2169,17 @@ static const oconn *direct_ready(const char *text, uint64_t ms)
 			if (!c->done && time(NULL) - c->seen < 10) return NULL;
 			continue;
 		}
+		/* its answer may still be cut: a new site on this address waits for its verdict, or a second and a half as before */
+		if (!c->done && ms - c->t_in_ms < 1500 && !direct_known(c)) return NULL;
 		if (!best || c->won || c->seen > best->seen) best = c;
 	}
 	return best;
 }
 
-/* a heavy transfer stays in the engine: why, once in ten minutes for an address, when it has lasted for four seconds. Without this
- * line a speed test on port 8080 looked like any other load (owner's PC 2026-12-26) */
-static void direct_no_say(const uint8_t ip[16], const char *text, unsigned rate, bool down, const char *why, uint64_t ms, double now)
+/* how long this address has been heavy without a break, ms */
+static uint64_t hot_for(const uint8_t ip[16], uint64_t ms)
 {
 	static struct { uint8_t ip[16]; uint64_t from, last; } hot[8];
-	static orch_book said;
 	int i, old = 0;
 	for (i = 0; i < 8; i++)
 	{
@@ -2178,7 +2189,15 @@ static void direct_no_say(const uint8_t ip[16], const char *text, unsigned rate,
 	if (i == 8) { i = old; memcpy(hot[i].ip, ip, 16); hot[i].last = 0; }
 	if (!hot[i].last || ms - hot[i].last > 3000) hot[i].from = ms;
 	hot[i].last = ms;
-	if (ms - hot[i].from < 4000 || orch_book_has(&said, ip, now, DIRECT_SAY_S)) return;
+	return ms - hot[i].from;
+}
+
+/* a heavy transfer stays in the engine: why, once in ten minutes for an address, when it has lasted for four seconds. Without this
+ * line a speed test on port 8080 looked like any other load (owner's PC 2026-12-26) */
+static void direct_no_say(const uint8_t ip[16], const char *text, unsigned rate, bool down, const char *why, uint64_t ms, double now)
+{
+	static orch_book said;
+	if (hot_for(ip, ms) < 4000 || orch_book_has(&said, ip, now, DIRECT_SAY_S)) return;
 	orch_book_note(&said, ip, now);
 	const oconn *best = NULL;
 	oconn *c, *tmp;
@@ -2202,6 +2221,7 @@ static void direct_hot(const uint8_t ip[16], unsigned rate, int seconds, bool do
 	static const uint8_t v4[12] = { 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xFF, 0xFF };
 	bool is4 = !memcmp(ip, v4, 12);
 	orch_book_note(&direct_busy, ip, now);
+	uint64_t waited = hot_for(ip, ms);
 	(void)seconds;
 	if (!(is4 ? inet_ntop(AF_INET, ip + 12, text, sizeof(text)) : inet_ntop(AF_INET6, ip, text, sizeof(text)))) return;
 	if (is4 && wn_redirect_has(ip + 12)) { direct_no_say(ip, text, rate, down, "redirect", ms, now); return; }
@@ -2211,8 +2231,9 @@ static void direct_hot(const uint8_t ip[16], unsigned rate, int seconds, bool do
 	if (in_only) best = direct_in_ready(text, ms);
 	if (!best) { if (wn_direct_on()) direct_no_say(ip, text, rate, down, direct_no, ms, now); return; }
 	/* a filter asked for while the processor of the network card is full gets in when the load is over, and the network of the whole
-	 * computer stands meanwhile: pauses above 0.3 s in 6 of 40 runs, none in 20 without asking (win10 2026-12-26) */
-	if (wn_watch_full()) { direct_no_say(ip, text, rate, down, "busy", ms, now); return; }
+	 * computer stands meanwhile: pauses above 0.3 s in 6 of 40 runs, none in 20 without asking (win10 2026-12-26). Not everywhere: the
+	 * owner's PC takes it at once at 90 %, and waiting for a calmer second cost it three. So only where Windows was slow once */
+	if (wn_direct_slow_here() && wn_watch_full()) { direct_no_say(ip, text, rate, down, "busy", ms, now); return; }
 	if (!wn_direct_ask(ip, in_only)) return;
 	HASH_ITER(hh, conns, c, tmp)
 		if (!strcmp(c->ip, text))
@@ -2226,8 +2247,8 @@ static void direct_hot(const uint8_t ip[16], unsigned rate, int seconds, bool do
 	char host[ORCH_HOST_MAX * 2], app[100], line[900];
 	json_str(host, sizeof(host), best->sni[0] ? best->sni : best->host);
 	json_str(app, sizeof(app), best->app);
-	snprintf(line, sizeof(line), "{\"t\":%.0f,\"ev\":\"direct\",\"pool\":\"%s\",\"host\":\"%s\",\"strategy\":\"\",\"ok\":0,\"fail\":0,\"n\":%u,\"ip\":\"%s\",\"port\":%u,\"app\":\"%s\",\"half\":%d}",
-		now, orch_pool_key(best->op->pool), host, rate, text, (unsigned)best->port, app, in_only);
+	snprintf(line, sizeof(line), "{\"t\":%.0f,\"ev\":\"direct\",\"pool\":\"%s\",\"host\":\"%s\",\"strategy\":\"\",\"ok\":0,\"fail\":0,\"n\":%u,\"ip\":\"%s\",\"port\":%u,\"app\":\"%s\",\"half\":%d,\"after\":%llu}",
+		now, orch_pool_key(best->op->pool), host, rate, text, (unsigned)best->port, app, in_only, (unsigned long long)waited);
 	DLOG("orchestra: %s\n", line);
 	orch_events_put(line);
 }
@@ -2251,7 +2272,7 @@ static void direct_back(const uint8_t ip[16], double seconds, int why)
 }
 
 /* from the thread of exempt.c. a line a minute at most */
-static void direct_slow(const uint8_t ip[16], unsigned took)
+static void direct_slow(const uint8_t ip[16], unsigned took, bool back)
 {
 	static uint64_t said;
 	static const uint8_t v4[12] = { 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xFF, 0xFF };
@@ -2260,7 +2281,7 @@ static void direct_slow(const uint8_t ip[16], unsigned took)
 	if (said && ms - said < 60000) return;
 	said = ms;
 	if (!memcmp(ip, v4, 12)) inet_ntop(AF_INET, ip + 12, text, sizeof(text)); else inet_ntop(AF_INET6, ip, text, sizeof(text));
-	snprintf(line, sizeof(line), "{\"t\":%.0f,\"ev\":\"direct_slow\",\"pool\":\"\",\"host\":\"\",\"strategy\":\"\",\"ok\":0,\"fail\":0,\"n\":0,\"ip\":\"%s\",\"ms\":%u}", now_wall(), text, took);
+	snprintf(line, sizeof(line), "{\"t\":%.0f,\"ev\":\"direct_slow\",\"pool\":\"\",\"host\":\"\",\"strategy\":\"\",\"ok\":0,\"fail\":0,\"n\":0,\"ip\":\"%s\",\"ms\":%u,\"back\":%d}", now_wall(), text, took, back);
 	orch_events_put(line);
 }
 
@@ -3631,8 +3652,8 @@ static const char *watch_json(char *dst, size_t size, unsigned secs)
 	watch_sum w;
 	*dst = 0;
 	if (wn_watch_look(secs, &w))
-		snprintf(dst, size, ",\"core\":%d,\"drv\":%d,\"core_busy\":%d,\"full\":%d,\"total\":%d,\"rx\":%u,\"tx\":%u,\"again\":%u,\"top\":\"%s\"",
-			w.core, w.core_drv, w.core_busy, w.full, w.all, w.in, w.out, w.again10, w.top);
+		snprintf(dst, size, ",\"core\":%d,\"drv\":%d,\"drv_mean\":%d,\"core_busy\":%d,\"full\":%d,\"total\":%d,\"rx\":%u,\"tx\":%u,\"again\":%u,\"top\":\"%s\"",
+			w.core, w.core_drv, w.drv_mean, w.core_busy, w.full, w.all, w.in, w.out, w.again10, w.top);
 	return dst;
 }
 

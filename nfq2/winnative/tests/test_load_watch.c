@@ -15,6 +15,7 @@ int main(void)
 	watch_add(&o, r, 8, 11, 11200, 2);
 	CHECK(o.n == 3, "the last two seconds and the one under way");
 	CHECK(o.core == 0 && o.core_drv == 97 && o.core_busy == 100 && o.full == 1, "the worst second is told");
+	CHECK(o.drv_mean == 35, "drivers, mean");
 	CHECK(o.all == 46 && o.in == 1000 && o.out == 500 && o.again10 == 20, "means");
 	memset(&o, 0, sizeof(o));
 	watch_add(&o, r, 8, 11, 11200, 1000);
