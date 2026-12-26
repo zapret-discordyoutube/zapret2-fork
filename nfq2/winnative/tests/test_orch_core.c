@@ -1486,6 +1486,25 @@ static void test_a_silent_server_is_asked(void)
 	CHECK(!orch_ask_due(&a, w + 20000, w + 20000 + ORCH_ASK_GIVE_UP_MS));
 }
 
+/* reports 2026-12-24..26: the hello was answered, the request for the film was not, and the player stood 21 s */
+static void test_a_dead_video_server_is_left(void)
+{
+	orch_ask a = { 0 };
+	uint64_t w = 500000;
+	CHECK(orch_ask_due(&a, w, w + 2000) && orch_ask_due(&a, w, w + 3000) && a.unanswered == 2);
+	CHECK(!orch_ask_dead(&a, w, w + 3900));               /* the second question has just gone out */
+	CHECK(orch_ask_dead(&a, w, w + 4000) && !orch_ask_dead(&a, w + 9000, w + 14000) && !orch_ask_dead(&a, 0, w + 4000));
+	/* it answers "I have the request": a live stream waits for its next piece, as long as before */
+	orch_ask_said(&a, 5000, 1700, 5000, 1700, w + 4050);
+	CHECK(!orch_ask_dead(&a, w, w + 5000));
+	CHECK(orch_ask_due(&a, w, w + 8100) && orch_ask_due(&a, w, w + 9200) && !orch_ask_dead(&a, w, w + 12000)); /* it was heard on this request */
+	memset(&a, 0, sizeof(a));
+	CHECK(orch_ask_due(&a, w, w + 1600) && !orch_ask_dead(&a, w, w + 4000)); /* one question may be lost */
+	/* ZAP-0488 2026-12-26: 2.0-4.4 s for every silent server, the usual first answer of that line 0.38 s */
+	CHECK(orch_video_silent_ms(0) == 1200 && orch_video_silent_ms(380) == 1200);
+	CHECK(orch_video_silent_ms(550) == 1650 && orch_video_silent_ms(3000) == 2000);
+}
+
 /* user log ZAP-1995 2026-12-22: two early probes of Windows (0.0-0.1 s) were taken for a blocked site */
 static void test_an_early_probe_is_no_drop(void)
 {
@@ -2050,6 +2069,7 @@ int main(void)
 	test_the_second_name_of_a_video_server();
 	test_an_early_probe_is_no_drop();
 	test_a_silent_server_is_asked();
+	test_a_dead_video_server_is_left();
 	test_a_refusing_server_does_not_burn_a_proven_strategy();
 	test_a_certificate_the_browser_refuses_is_no_failure();
 	test_a_foreign_certificate_behind_a_filter();

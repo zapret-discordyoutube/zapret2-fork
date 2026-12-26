@@ -199,6 +199,16 @@ bool orch_ask_holds(const orch_ask *a, uint64_t t_wait, uint64_t ms);
 /* it said so about this very request, and nothing else since: some servers answer the first question only (Fastly, Twitch).
  * Reports of 25.12.2026: 1210 of 3936 "stalled" verdicts were such, twitchcdn.net 171 of 189. Not a word against the strategy */
 bool orch_ask_held(const orch_ask *a, uint64_t t_wait);
+/* a video server that got the request and then says nothing, not even to two questions: the connection is dead, waiting for the
+ * piece is of no use. Reports of 24-26.12.2026, requests that waited past 4 s: 1869 of those that never got an answer were such and
+ * 96 of those that did (1585 of these said "I have it"). Each cost the film 21 s. Only for a line that lives (the engine looks) */
+bool orch_ask_dead(const orch_ask *a, uint64_t t_wait, uint64_t ms);
+/* how long a video server may keep silent after the hello, ms. mean: its usual first answer on this line, 0 unknown. Reports of
+ * 25-26.12.2026: 13 346 far servers with a small window answered in 0.34 s (half) and 0.97 s (99 of 100), 0.16 % later than 1.5 s;
+ * a silent one cost a live stream 2.8 s, more than its player has in store (ZAP-0488 2026-12-26: "lags every couple of minutes") */
+#define ORCH_VIDEO_SILENT_MIN_MS 1200
+#define ORCH_VIDEO_SILENT_MAX_MS 2000
+int orch_video_silent_ms(double mean);
 /* the service channel of a Discord call (a websocket to *.discord.media): Discord says "I am here" every 13.75 s and is always
  * answered at once. It was judged by the first answer, 0.1 s after the start, and never looked at again. Automatic reports
  * 2026-12-20..22: calls with up to 50 new channels in 10 minutes, each one a "success" of "pass", nobody heard in the call

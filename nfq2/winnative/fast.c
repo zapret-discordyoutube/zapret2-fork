@@ -27,7 +27,8 @@ long long wn_files_ticks; // QueryPerformanceCounter units the engine spent on i
 #define SIG_MS 1000
 #define LOOK_WAIT_MS 20	// in a second, for all files together
 // "own": the engine has written the file itself, an older look says nothing about it
-static struct { char *name; file_mod_sig sig; bool ok, fresh, asked; unsigned own; uint64_t at; } sigs[SIG_SLOTS];
+// "good", "seen": the last look that Windows allowed
+static struct { char *name; file_mod_sig sig, good; bool ok, fresh, asked, seen, told; unsigned own; uint64_t at; } sigs[SIG_SLOTS];
 static SRWLOCK look_lock = SRWLOCK_INIT;
 static CONDITION_VARIABLE look_want = CONDITION_VARIABLE_INIT, look_done = CONDITION_VARIABLE_INIT;
 static uint64_t look_since;	// the look that runs now, 0 = none
@@ -198,8 +199,27 @@ bool __wrap_file_mod_signature(const char *filename, file_mod_sig *ms)
 		QueryPerformanceCounter(&b);
 		wn_files_ticks += b.QuadPart - a.QuadPart;
 	}
-	*ms = sigs[i].sig;
 	bool ok = sigs[i].ok;
+	if (ok)
+	{
+		sigs[i].good = sigs[i].sig;
+		sigs[i].seen = true;
+		sigs[i].told = false;
+	}
+	else if (sigs[i].seen)
+	{
+		// a list that was loaded and cannot be looked at now (deleted, or refused after the engine gave up its rights) is not changed:
+		// the engine keeps what it has, and it is told once, not with every connection
+		sigs[i].sig = sigs[i].good;
+		ok = true;
+		if (!sigs[i].told && !*say_line && look_runs > 0)
+		{
+			sigs[i].told = true;
+			snprintf(say_line, sizeof(say_line), "cannot look at the list '%s' any more, its loaded content stays\n", filename);
+			WakeConditionVariable(&look_want);
+		}
+	}
+	*ms = sigs[i].sig;
 	ReleaseSRWLockExclusive(&look_lock);
 	return ok;
 }

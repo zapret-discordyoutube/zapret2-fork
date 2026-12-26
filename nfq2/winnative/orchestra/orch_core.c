@@ -1781,6 +1781,18 @@ bool orch_ask_held(const orch_ask *a, uint64_t t_wait)
 	return t_wait && a->said == ORCH_SAID_HELD && a->t_wait == t_wait;
 }
 
+bool orch_ask_dead(const orch_ask *a, uint64_t t_wait, uint64_t ms)
+{
+	return t_wait && a->t_wait == t_wait && a->said == ORCH_SAID_NOTHING && a->unanswered >= 2 && ms - t_wait >= ORCH_ASK_QUIET_MS &&
+		ms - a->t_sent >= ORCH_ASK_AGAIN_MS;
+}
+
+int orch_video_silent_ms(double mean)
+{
+	double ms = 3 * mean;
+	return ms < ORCH_VIDEO_SILENT_MIN_MS ? ORCH_VIDEO_SILENT_MIN_MS : ms > ORCH_VIDEO_SILENT_MAX_MS ? ORCH_VIDEO_SILENT_MAX_MS : (int)ms;
+}
+
 int orch_chat_in(orch_chat *s, uint32_t seq, uint32_t len, uint64_t ms)
 {
 	uint32_t end = seq + len;

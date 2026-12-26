@@ -49,11 +49,9 @@
 #include <limits.h>
 #include <sys/stat.h>
 #include <unistd.h>
-#include <dirent.h>
 #include <strings.h>
 
 bool __real_lua_instance_cutoff_check(lua_State *L, const t_lua_desync_context *ctx, bool bIn);
-bool __real_win_sandbox(void);
 bool __real_lua_init(void);
 void __real_lua_shutdown(void);
 void __real_lua_dlog_error(void);
@@ -481,13 +479,16 @@ static bool others_heard(const char *ip, uint64_t quiet_from)
 {
 	return heard_between(ip, quiet_from + 1000, quiet_from + QUIET_MS - 500);
 }
-/* a video server that says nothing to the hello: 99.6 % of those that answer do it within 2 s (54 000 connections, users'
- * reports of 24-25.12.2026), and the player has a spare one. Waiting the usual QUIET_S cost 5.2 s for each silent server, most of
- * all the time the site lost. Only while other servers are heard: when the whole line stands, it waits as before */
-#define VIDEO_SILENT_MS 2000
-static uint64_t silence_enough(const char *ip, bool spare, uint64_t asked, uint64_t ms)
+/* a video server that says nothing to the hello: the player has a spare one, and waiting the usual QUIET_S cost 5.2 s for each silent
+ * server, most of all the time the site lost (orch_video_silent_ms). Only while other servers are heard: when the whole line stands,
+ * it waits as before */
+static double video_first_ms[2]; /* the usual first answer: of the ordinary strategies, of those with a small window (more round trips) */
+static uint64_t video_until;     /* a hello to a video server may be unanswered till then: it is looked at more often (video_tick) */
+static bool small_window(const oconn *c) { return !strncmp(orch_strategy_id(c->op->pool, c->strat), "wssize", 6); }
+static uint64_t silence_enough(const oconn *c, uint64_t ms)
 {
-	return spare && ms - asked < QUIET_MS && heard_between(ip, asked + 500, ms + HEARD_STEP_MS) ? VIDEO_SILENT_MS : QUIET_MS;
+	return has_spare_servers(c) && ms - c->t_out_ms < QUIET_MS && heard_between(c->ip, c->t_out_ms + 500, ms + HEARD_STEP_MS)
+		? (uint64_t)orch_video_silent_ms(video_first_ms[small_window(c)]) : QUIET_MS;
 }
 
 static void json_str(char *dst, size_t size, const char *s);
@@ -553,6 +554,8 @@ static bool asked_in_vain(const oconn *c, uint64_t ms)
 	/* a file is being sent: the server answers when it has all of it. The engine follows only the first packets of the client
 	 * and took the rest of the upload for silence */
 	if (address_busy(c)) return false;
+	/* a video server that does not even answer the questions about it, while others are heard */
+	if (is_video_site(c->host) && orch_ask_dead(&c->ask, c->t_wait_ms, ms) && heard_between(c->ip, c->t_wait_ms + 1000, ms)) return true;
 	if (c->reqs)
 	{
 		orch_host_stat(c->op->pool, c->host, c->strat, now_wall(), &ok, &fail);
@@ -591,76 +594,46 @@ static int arg_int(const struct func_list *f, const char *name, int def)
 	return (v && *v) ? (int)strtol(v, NULL, 0) : def;
 }
 
-/* After windivert is up the engine drops to low integrity (win_sandbox, darkmagic.c) and only then starts Lua.
- * A low integrity process cannot create or write files in a normal folder, so the database (with its -wal and
- * -shm companions) and the events file would fail to open. Like upstream does for its log file and autohostlist,
- * the folders of db= and events= get the low label (inherited by the files created there) while the engine
- * still has its privileges. Give the orchestrator a folder of its own : everything in it becomes writable for
- * low integrity processes, and a folder with programs in it is refused. A pipe (\\.\pipe\...) is the business of the program that creates it. */
 static bool is_pipe(const char *p)
 {
 	return (p[0] == '\\' || p[0] == '/') && (p[1] == '\\' || p[1] == '/') && p[2] == '.' && (p[3] == '\\' || p[3] == '/');
 }
-/* labelling a folder relabels what is already in it : a program there would then start at low integrity
- * (that is how a winws2.exe next to the database lost its access to windivert) */
-static bool dir_has_programs(const char *dir)
+/* the folder of db= and events= : nobody else creates it. A pipe (\\.\pipe\...) is the business of the program that creates it */
+static void prepare_dir(const char *path)
 {
-	DIR *d = opendir(dir);
-	struct dirent *e;
-	bool found = false;
-	if (!d) return false;
-	while (!found && (e = readdir(d)))
-	{
-		size_t l = strlen(e->d_name);
-		found = l > 4 && (!strcasecmp(e->d_name + l - 4, ".exe") || !strcasecmp(e->d_name + l - 4, ".dll") ||
-			!strcasecmp(e->d_name + l - 4, ".sys") || !strcasecmp(e->d_name + l - 4, ".bat") || !strcasecmp(e->d_name + l - 4, ".cmd"));
-	}
-	closedir(d);
-	return found;
-}
-static void prepare_file(const char *path, bool db)
-{
-	char dir[PATH_MAX], side[PATH_MAX + 8];
+	char dir[PATH_MAX];
 	if (!path || !*path || is_pipe(path)) return;
 	snprintf(dir, sizeof(dir), "%s", path);
 	char *slash = NULL;
 	for (char *c = dir; *c; c++) if (*c == '/' || *c == '\\') slash = c;
-	if (slash) *slash = 0; else snprintf(dir, sizeof(dir), ".");
+	if (!slash) return;
+	*slash = 0;
 	if (mkdir(dir, 0755) && errno != EEXIST)
 		DLOG_ERR("orchestra: cannot create the folder '%s'\n", dir);
-	if (dir_has_programs(dir))
-	{
-		DLOG_ERR("orchestra: '%s' has programs in it, it is not made writable for the sandbox. Put db= and events= into a folder of their own\n", dir);
-		return;
-	}
-	if (!ensure_dir_access(dir))
-		DLOG_ERR("orchestra: cannot make the folder '%s' writable after the privilege drop\n", dir);
-	/* files that already exist keep the label they were created with */
-	static const char *const sfx[] = { "", "-wal", "-shm", "-journal" };
-	for (int i = 0; i < (db ? 4 : 1); i++)
-	{
-		snprintf(side, sizeof(side), "%s%s", path, sfx[i]);
-		if (!access(side, F_OK) && !ensure_file_access(side))
-			DLOG_ERR("orchestra: cannot make '%s' writable after the privilege drop\n", side);
-	}
 }
+/* Upstream gives up the administrator rights here (privileges removed, low integrity) and starts Lua without them. Ours keeps them
+ * (owner's decision 2026-12-27): everything opened later was refused on some computers - the Lua files (the engine died at every start,
+ * 0xE24C4A02), the lists, the database of the orchestrator in a folder without the low label. Only the job stays: the engine starts no
+ * other programs. winws 1 never gave its rights up. */
+BOOL JobSandbox(void);
 bool __wrap_win_sandbox(void)
 {
 	static bool prepared;
-	if (!prepared)
-	{
-		prepared = true;
-		const struct desync_profile_list *dpl;
-		const struct func_list *f;
-		LIST_FOREACH(dpl, &params.desync_profiles, next)
-			LIST_FOREACH(f, &dpl->dp.lua_desync, next)
-				if (!strcmp(f->func, ORCH_FUNC))
-				{
-					prepare_file(arg_get(f, "db"), true);
-					prepare_file(arg_get(f, "events"), false);
-				}
-	}
-	return __real_win_sandbox();
+	if (prepared) return true;
+	prepared = true;
+	lua_read_init_script_files();
+	const struct desync_profile_list *dpl;
+	const struct func_list *f;
+	LIST_FOREACH(dpl, &params.desync_profiles, next)
+		LIST_FOREACH(f, &dpl->dp.lua_desync, next)
+			if (!strcmp(f->func, ORCH_FUNC))
+			{
+				prepare_dir(arg_get(f, "db"));
+				prepare_dir(arg_get(f, "events"));
+			}
+	if (!JobSandbox())
+		DLOG_ERR("cannot forbid starting other programs. error %u, the engine works on\n", w_win32_error);
+	return true;
 }
 
 static void json_str(char *dst, size_t size, const char *s)
@@ -2403,6 +2376,11 @@ static void conn_finish(oconn *c, bool success, const char *why)
 		uint64_t span = busy_ms(c);
 		double kbs = c->in_new >= SPEED_BYTES && span >= 300 ? (double)c->in_new * 1000.0 / 1024.0 / (double)span : 0;
 		orch_report_speed(c->op->pool, c->host, c->strat, ttfb, kbs, now_wall());
+		if (ttfb > 0 && has_spare_servers(c))
+		{
+			double *mean = &video_first_ms[small_window(c)];
+			*mean = *mean > 0 ? *mean * 0.9 + ttfb * 0.1 : ttfb;
+		}
 	}
 	/* a failure kept for its server says nothing about the network either: one closed server of 74.125.0.0/16 sent all the video
 	 * servers of that /16 away from the lock (win10 2026-12-22, a server that worked got a strange strategy and failed) */
@@ -3264,9 +3242,25 @@ static void held_say(oconn *c)
 	c->done = done;
 }
 
+/* a silent video server is given up in time, not at the next whole second: that was half a second more on the average */
+static void video_tick(void)
+{
+	static uint64_t last;
+	oconn *c, *tmp;
+	uint64_t ms = now_ms();
+	if (ms - last < 100) return;
+	last = ms;
+	if (ms >= video_until) { video_until = 0; return; }
+	if (engine_behind()) return;
+	HASH_ITER(hh, conns, c, tmp)
+		if (!c->done && !c->in_data && c->out_data && c->t_out_ms && c->strat >= 0 && c->op && has_spare_servers(c) && ms - c->t_out_ms >= silence_enough(c, ms))
+			conn_finish(c, false, "silent");
+}
+
 static void purge(time_t now)
 {
 	oconn *c, *tmp;
+	if (video_until) video_tick();
 	if (now - last_snapshot >= 10)
 	{
 		last_snapshot = now;
@@ -3305,7 +3299,7 @@ static void purge(time_t now)
 			if (!c->in_data)
 			{
 				/* the request went out and nothing came back : dropped on the way */
-				if (c->out_data && c->t_out_ms && ms - c->t_out_ms >= silence_enough(c->ip, has_spare_servers(c), c->t_out_ms, ms))
+				if (c->out_data && c->t_out_ms && ms - c->t_out_ms >= silence_enough(c, ms))
 				{
 					if (c->udp && !c->quic) udp_fail_rotate(c, "silent");
 					else conn_finish(c, false, "silent");
@@ -4127,7 +4121,11 @@ static void orch_packet(oprofile *op, const t_lua_desync_context *ctx)
 				c->ask_resent = 0;
 				c->out_bytes += dis->len_payload;
 				if (!c->first_out) c->first_out = time(NULL);
-				if (!c->t_out_ms) c->t_out_ms = now_ms();
+				if (!c->t_out_ms)
+				{
+					c->t_out_ms = now_ms();
+					if (has_spare_servers(c)) video_until = c->t_out_ms + QUIET_MS + 1000;
+				}
 				c->t_last_out_ms = now_ms();
 				ask_note(c, dis);
 				client_burst(c, (uint32_t)dis->len_payload, c->t_last_out_ms);

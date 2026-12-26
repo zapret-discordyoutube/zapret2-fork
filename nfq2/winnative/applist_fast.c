@@ -15,8 +15,7 @@
 // Anything not in the table (the event has not arrived yet, the SOCKET layer could not be opened, a socket
 // created before winws2 started) goes to the unchanged upstream lookup, so the result is never worse.
 //
-// The SOCKET layer must be opened while winws2 still has its rights: right after its own WinDivert handle
-// (windivert_init) and before win_sandbox() restricts the process token (a later open fails with access denied).
+// The SOCKET layer is opened right after the own WinDivert handle (windivert_init), before the first packet is looked at.
 // So windivert_init is wrapped too, and the handle is opened only if some profile uses an app filter.
 //
 // Linked with -Wl,--wrap=app_process_for_conn,--wrap=app_cleanup,--wrap=windivert_init (build.sh, winws2 only):
