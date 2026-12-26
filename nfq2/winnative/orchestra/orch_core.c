@@ -1043,7 +1043,7 @@ static int choose_impl(orch_pool *p, const char *name, const char *net, const si
 	if (!srv && !h->pinned && !answered_before(p, h)) srv = srv_neighbour(p, name);
 	/* a server that is silent to the lock everywhere: its own choice from the first connection, not after two or three tries of
 	 * 5 s each (googlevideo.com at Rostelecom, reports 2026-12-25: 20 % of the usual tries open there, 88 % on the rest) */
-	if (p->srv_hard && hint && !h->pinned && h->lock >= 0 && p->srv[0] && !strchr(p->srv, '/') && !(srv && srv->apart) && !answered_before(p, h))
+	if (p->srv_hard && hint && !h->pinned && p->srv[0] && !strchr(p->srv, '/') && !(srv && srv->apart) && !answered_before(p, h))
 	{
 		host_t *own = srv_get(p, name, true);
 		if (own) { own->apart = true; srv = own; }

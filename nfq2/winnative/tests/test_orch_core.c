@@ -1642,6 +1642,18 @@ static void test_a_server_of_its_own(void)
 		orch_server(q, "74.125.99.100");
 		CHECK(orch_choose_hinted(q, gv, NULL, NULL, 25) == 5);   /* no hints: as before */
 		orch_pool_destroy(q);
+		/* no lock yet, but something works on the caches of the provider: a hard server does not begin with it either, and a
+		 * strategy the user pinned stays everywhere */
+		q = pool_new(12, 0);
+		orch_server(q, "188.254.91.12");
+		orch_report(q, gv, 5, true, 1);
+		CHECK(orch_host_lock(q, gv) == -1);
+		orch_server(q, "173.194.151.10");
+		orch_server_hard(q, true);
+		CHECK(orch_choose_hinted(q, gv, NULL, hint, 2) == 10);
+		orch_report(q, gv, 10, false, 3);
+		CHECK(orch_choose_hinted(q, gv, NULL, hint, 4) != 10);   /* it failed on this very server */
+		orch_pool_destroy(q);
 	}
 	/* a site on one server: nothing changes, three failures take the lock */
 	orch_pool *p = pool_new(12, 0);

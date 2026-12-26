@@ -1254,6 +1254,39 @@ static bool hard_server(orch_pool *p, const char *host, const char *ip)
 	return ids_have(site, net, strcspn(net, ","), 2) && !ids_have(net, mine, strlen(mine), 5);
 }
 
+/* Google's own video servers over IPv4 (the caches of the providers are other networks). Reports of 25-26.12.2026, 401 people: the
+ * wssize strategies fail there in 21 % of the tries, all the others in 69 %; better at each of the 35 providers that have both and
+ * for 72 of 79 people, worse for one. The hints said so only where the provider has enough people, and the lock came first.
+ * Only the networks whose empty ACKs the engine sees (winfix.c): elsewhere the window stays small and the video crawls */
+static bool google_video(const oprofile *op, const char *host, const char *ip)
+{
+	return !op->voice && !strcmp(host, "googlevideo.com") && (!strncmp(ip, "74.125.", 7) || !strncmp(ip, "173.194.", 8));
+}
+
+static const char *const video_first[] = { "wssize_1_1_multisplit_complex", "wssize_1_1_multidisorder_complex" };
+
+/* such a server that has not answered yet begins with them. False: the pool has none (QUIC), or people of this provider open
+ * this very subnet with the lock */
+static bool video_hints(orch_pool *p, const char *host, const char *ip, signed char *out, int n, bool hinted)
+{
+	bool any = false;
+	int lock = orch_host_lock(p, host);
+	char subnet[64];
+	hint_subnet(subnet, sizeof(subnet), ip);
+	const char *net = lock >= 0 ? hint_ids('S', orch_pool_key(p), subnet) : NULL, *mine = lock >= 0 ? orch_strategy_id(p, lock) : "";
+	if (net && ids_have(net, mine, strlen(mine), 1)) return false;
+	for (int k = 0; k < 2; k++) if (orch_strategy_find(p, video_first[k]) == lock && lock >= 0) return false;
+	for (int k = 0; k < 2; k++)
+	{
+		int idx = orch_strategy_find(p, video_first[k]);
+		if (idx < 0 || idx >= n) continue;
+		if (!any && !hinted) memset(out, 0, (size_t)n);
+		if (out[idx] < 6 - k) out[idx] = (signed char)(6 - k); /* before every shared hint (5..1) */
+		any = true;
+	}
+	return any;
+}
+
 static void load_skip_pass(orch_pool *p, const char *file)
 {
 	char line[ORCH_HOST_MAX], *s, *e;
@@ -3672,8 +3705,10 @@ static void orch_packet(oprofile *op, const t_lua_desync_context *ctx)
 				signed char hintbuf[1024];
 				int ns = orch_strategy_count(op->pool);
 				const signed char *hint = ns <= (int)sizeof(hintbuf) && hints_for(op->pool, c->host, c->ip, hintbuf, ns) ? hintbuf : NULL;
+				bool video = google_video(op, c->host, c->ip) && ns <= (int)sizeof(hintbuf) && video_hints(op->pool, c->host, c->ip, hintbuf, ns, hint != NULL);
+				if (video) hint = hintbuf;
 				orch_server(op->pool, c->srv);
-				orch_server_hard(op->pool, hint && hard_server(op->pool, c->host, c->ip));
+				orch_server_hard(op->pool, video || (hint && hard_server(op->pool, c->host, c->ip)));
 				/* one stranger more: the line of the program says it (peer_offline) */
 				if (dis->udp && strchr(c->host, '/') && !op->voice && orch_peers_on(c->app, now_wall())) quiet_now = true;
 				c->strat = (nhome4 || nhome6) && c->ip[0] && ip_home(c->ip)
