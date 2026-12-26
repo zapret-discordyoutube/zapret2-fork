@@ -70,7 +70,16 @@ if [ -n "$(git status --porcelain --untracked-files=no)" ]; then
 	log "working tree is not clean. stop"
 	exit 10
 fi
-git fetch -q upstream || { log "fetch failed"; exit 11; }
+git fetch -q upstream && git fetch -q origin || { log "fetch failed"; exit 11; }
+# our own commits come from other clones too : on 2026-12-26 a pushed fix was not built, this tree did not have it
+if ! git merge-base --is-ancestor origin/main HEAD; then
+	if ! git merge -q --no-edit origin/main; then
+		git merge --abort 2>/dev/null
+		log "origin/main conflicts with this tree"
+		exit 12
+	fi
+	log "taken from origin: $(git describe --tags --always)"
+fi
 if git merge-base --is-ancestor upstream/master HEAD; then
 	log "already up to date"
 	# a push that failed last time must not be forgotten : the engine release refers to this commit
