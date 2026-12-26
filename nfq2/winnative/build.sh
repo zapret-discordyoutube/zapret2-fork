@@ -44,13 +44,16 @@ esac
 TRIPLE=$ARCH-w64-mingw32
 DEPS=$WN_DEPS/$ARCH
 OUT=$ROOT/binaries/my/winnative-$ARCH
-OBJ=$DEPS/obj-$WN_ENGINE
 
 PATH=$WN_TOOLCHAIN/bin:$PATH
 export PATH
 command -v $TRIPLE-clang >/dev/null || { echo "llvm-mingw not found in $WN_TOOLCHAIN" >&2; exit 1; }
 
-mkdir -p "$DEPS/src" "$DEPS/lib" "$DEPS/include" "$OUT" "$OBJ"
+mkdir -p "$DEPS/src" "$DEPS/lib" "$DEPS/include" "$OUT"
+# a folder of its own for every run : two builds at once (the hourly automaton and a person, 2026-12-26) wiped the objects of each other
+OBJ=$(mktemp -d "$DEPS/obj-$WN_ENGINE.XXXXXX")
+trap 'rm -rf "$OBJ"' EXIT
+trap 'exit 1' HUP INT TERM
 
 # luajit is rebuilt when the compat header changes
 LJ_STAMP=$DEPS/lib/luajit.stamp
@@ -102,7 +105,6 @@ CFLAGS="-std=gnu99 $WN_OPTIMIZE -flto -ffunction-sections -fdata-sections $LJ_CP
 CFLAGS="$CFLAGS -DHAS_LUASPAWN=0"
 
 cd "$SRC"
-rm -f "$OBJ"/*.o
 W=$HERE
 for f in *.c crypto/*.c; do
 	# pre/<file>.h : a header force-included before compat.h for one upstream file that needs it
