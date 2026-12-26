@@ -28,8 +28,10 @@ typedef struct excl {
 #define FLY_MAX 16
 #define FLY_S 6.0
 
+#define NB_BUCKETS 256 /* networks of sites known by address */
 typedef struct host {
 	char name[ORCH_HOST_MAX];
+	struct host *nb_next;  /* sites known by address, one list per bucket of networks (neighbours_scan) */
 	int lock, lock_fails;
 	uint16_t lock_hist;   /* last outcomes of the lock, newest in bit 0 (1 = failure) */
 	uint8_t lock_n;       /* how many of them are counted (up to LOCK_WINDOW) */
@@ -100,6 +102,7 @@ struct orch_pool {
 	int n, cap;
 	double *gok, *gfail, gt;
 	host_t *hosts;
+	host_t *nb[NB_BUCKETS];
 	host_t *nets;         /* server networks of named sites (orch_note_net): this run only, never saved */
 	host_t *srvs;         /* servers of sites that failed (orch_server), "host|server": this run only */
 	int nsrvs;
@@ -374,6 +377,37 @@ static bool host_grow(host_t *h, int n)
 	return true;
 }
 
+/* two sites known by address are neighbours when they share the /16 of IPv4 or the /32 of IPv6: one
+ * provider's network, where the filter treats them alike (Discord voice servers 35.217.x.x 2026-12-18).
+ * The length of that shared prefix, 0 for a named site */
+static size_t addr_prefix_len(const char *name)
+{
+	if (!strchr(name, '/')) return 0;
+	char sep = strchr(name, ':') ? ':' : '.';
+	const char *s = strchr(name, sep);
+	if (!s) return 0;
+	s = strchr(s + 1, sep);
+	return s ? (size_t)(s - name + 1) : 0;
+}
+
+/* the list a site known by address belongs to, NULL for a named one: the first two parts of the address say it */
+static host_t **nb_bucket(orch_pool *p, const char *name)
+{
+	size_t l = addr_prefix_len(name);
+	uint32_t x = 2166136261u;
+	if (!l) return NULL;
+	for (size_t i = 0; i < l; i++) x = (x ^ (uint8_t)name[i]) * 16777619u;
+	return &p->nb[(x ^ x >> 16) % NB_BUCKETS];
+}
+
+static void host_drop(orch_pool *p, host_t *h)
+{
+	host_t **at = nb_bucket(p, h->name);
+	while (at && *at && *at != h) at = &(*at)->nb_next;
+	if (at && *at) *at = h->nb_next;
+	HASH_DEL(p->hosts, h);
+}
+
 static host_t *host_get(orch_pool *p, const char *name, bool create)
 {
 	host_t *h;
@@ -390,6 +424,8 @@ static host_t *host_get(orch_pool *p, const char *name, bool create)
 		 * be open on this network after all, and the learning finds it out (owner 2026-12-17) */
 		if (host_matches_suffix(name, e->suffix)) h->late[e->idx] = 1;
 	HASH_ADD_STR(p->hosts, name, h);
+	host_t **at = nb_bucket(p, name);
+	if (at) { h->nb_next = *at; *at = h; }
 	return h;
 }
 
@@ -414,19 +450,6 @@ static bool sibling_works(const host_t *s, int i)
 	return s->ok[i] >= 0.5f && s->miss[i] < 2 && s->ok[i] > s->fail[i];
 }
 
-/* two sites known by address are neighbours when they share the /16 of IPv4 or the /32 of IPv6: one
- * provider's network, where the filter treats them alike (Discord voice servers 35.217.x.x 2026-12-18).
- * The length of that shared prefix, 0 for a named site */
-static size_t addr_prefix_len(const char *name)
-{
-	if (!strchr(name, '/')) return 0;
-	char sep = strchr(name, ':') ? ':' : '.';
-	const char *s = strchr(name, sep);
-	if (!s) return 0;
-	s = strchr(s + 1, sep);
-	return s ? (size_t)(s - name + 1) : 0;
-}
-
 /* what the neighbours of a site known by address say about each strategy: nb[i] = 1 it works on one of
  * them, 2 it is proven there (NB_PROVEN successes and hardly a failure), -1 it failed on one and works on none, 0 nothing
  * known or it works on one of them and breaks as often on others. False when the site has no neighbours */
@@ -438,7 +461,9 @@ static bool neighbours_scan(orch_pool *p, const host_t *h, signed char *nb)
 	bool any = false;
 	memset(nb, 0, (size_t)p->n);
 	float *sum = calloc((size_t)p->n * 2, sizeof(float)); /* all the neighbours together: successes, failures */
-	for (host_t *s = p->hosts; s; s = s->hh.next)
+	/* only the sites of this network: a computer with torrents and games knows thousands of addresses, and all of them were
+	 * looked through for every new nameless connection */
+	for (host_t *s = *nb_bucket(p, h->name); s; s = s->nb_next)
 	{
 		if (s == h || addr_prefix_len(s->name) != l || strncmp(s->name, h->name, l)) continue;
 		any = true;
@@ -1913,7 +1938,7 @@ bool orch_host_reset(orch_pool *p, const char *name)
 			host_free(s);
 			p->nsrvs--;
 		}
-	HASH_DEL(p->hosts, h);
+	host_drop(p, h);
 	/* its parts too (orch_part) */
 	host_t *q, *qtmp;
 	HASH_ITER(hh, p->hosts, q, qtmp)
@@ -1922,7 +1947,7 @@ bool orch_host_reset(orch_pool *p, const char *name)
 		if (lq > len + 1 && q->name[lq - len - 1] == '.' && !strcmp(q->name + lq - len, h->name))
 		{
 			recent_forget(p, q);
-			HASH_DEL(p->hosts, q);
+			host_drop(p, q);
 			emit(p, ORCH_EV_RESET, q, -1, 0);
 			host_free(q);
 		}

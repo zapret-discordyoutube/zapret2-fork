@@ -61,11 +61,12 @@ void (*wn_direct_back_hook)(const uint8_t ip[16], double seconds, int why) = NUL
 // in, the transfer stays in the engine all that time (win10 2026-12-26, 115 MB/s down and 37 up). from the worker thread
 void (*wn_direct_slow_hook)(const uint8_t ip[16], unsigned ms) = NULL;
 #define SLOW_MS 1000
+#define PAUSE_MS 3000
 
 // ---- which addresses are heavy: every packet the engine gets, and every copy of the sniffing thread (split.c) ----
 #define HEAT_LIMIT 400          // packets a second through the engine: ~5 Mbit/s of upload
 #define HEAT_LIMIT_SNIFFED 1500 // copies of incoming data: ~17 Mbit/s of download
-void (*wn_hot_hook)(const uint8_t ip[16], unsigned rate, int seconds) = NULL; // engine thread
+void (*wn_hot_hook)(const uint8_t ip[16], unsigned rate, int seconds, bool down) = NULL; // engine thread. down: incoming data
 static orch_heat heat_engine, heat_sniffed;
 static struct { uint8_t ip[16]; unsigned rate; int seconds; } told[8]; // from the sniffing thread to the engine's
 static volatile LONG ntold;
@@ -95,7 +96,7 @@ void wn_heat_packet(const uint8_t *p, size_t len, bool out)
 	static ULONGLONG woken;
 	if (now - woken >= 1000) { woken = now; SetEvent(wake); }
 	int seconds = orch_heat_add(&heat_engine, ip, (uint32_t)now, HEAT_LIMIT, &rate);
-	if (seconds) wn_hot_hook(ip, rate, seconds);
+	if (seconds) wn_hot_hook(ip, rate, seconds, false);
 	while (ntold)
 	{
 		EnterCriticalSection(&cs);
@@ -105,7 +106,7 @@ void wn_heat_packet(const uint8_t *p, size_t len, bool out)
 		seconds = told[i].seconds;
 		ntold = i;
 		LeaveCriticalSection(&cs);
-		wn_hot_hook(ip, rate, seconds);
+		wn_hot_hook(ip, rate, seconds, true);
 	}
 }
 
@@ -255,7 +256,7 @@ static bool is_v4(const uint8_t ip[16])
 	return !memcmp(ip, p, 12);
 }
 
-static DWORD filters_add(const uint8_t ip[16], uint64_t id[2])
+static DWORD filters_add(const uint8_t ip[16], bool in_only, uint64_t id[2])
 {
 	int first = is_v4(ip) ? 0 : 2;
 	UINT64 weight = ~0ull;
@@ -276,10 +277,10 @@ static DWORD filters_add(const uint8_t ip[16], uint64_t id[2])
 		c.conditionValue.byteArray16 = &a6;
 	}
 	id[0] = id[1] = 0;
-	// both directions or none
+	// all that is asked for or nothing. 0 is the outgoing layer, 1 the incoming one
 	DWORD r = FwpmTransactionBegin0(engine, 0);
 	if (r) return r;
-	for (int k = 0; k < 2; k++)
+	for (int k = in_only ? 1 : 0; k < 2; k++)
 	{
 		FWPM_FILTER0 f;
 		memset(&f, 0, sizeof(f));
@@ -304,6 +305,7 @@ static DWORD filters_delete(const uint64_t id[2])
 	DWORD bad = 0;
 	for (int k = 0; k < 2; k++)
 	{
+		if (!id[k]) continue;
 		DWORD r = FwpmFilterDeleteById0(engine, id[k]);
 		if (r && r != (DWORD)FWP_E_FILTER_NOT_FOUND) bad = r;
 	}
@@ -367,20 +369,23 @@ static DWORD WINAPI worker_main(LPVOID arg)
 			uint64_t id[2];
 			EnterCriticalSection(&cs);
 			int i = orch_direct_work(&table, now);
-			bool add = i >= 0 && table.s[i].state == ORCH_DIRECT_ADDING;
+			bool add = i >= 0 && table.s[i].state == ORCH_DIRECT_ADDING, in_only = i >= 0 && table.s[i].in_only;
 			if (i >= 0) { memcpy(ip, table.s[i].ip, 16); memcpy(id, table.s[i].id, sizeof(id)); }
 			LeaveCriticalSection(&cs);
 			if (i < 0) break;
-			bool ok;
+			bool ok, slow = false;
 			DWORD r = 0;
 			if (add)
 			{
 				if (!looked || now - looked >= OTHERS_EVERY_MS) { others = others_use_windivert(); looked = now; }
 				if (others) tell_off(0);
-				else if ((r = filters_add(ip, id))) tell_off(r);
+				else if ((r = filters_add(ip, in_only, id))) tell_off(r);
 				ok = !others && !r;
 				ULONGLONG took = GetTickCount64() - now;
 				if (took >= SLOW_MS && wn_direct_slow_hook) wn_direct_slow_hook(ip, (unsigned)took);
+				/* the processor of the network card is full: the filter got in when the load was nearly over (9-12 s, win10 2026-12-26).
+				 * Asking for the next address now would only make Windows wait again */
+				slow = took >= PAUSE_MS;
 			}
 			else ok = !(r = filters_delete(id));
 			EnterCriticalSection(&cs);
@@ -388,6 +393,7 @@ static DWORD WINAPI worker_main(LPVOID arg)
 			double away = add ? 0 : (GetTickCount64() - table.s[i].since) / 1000.0;
 			int why = table.s[i].why;
 			orch_direct_done(&table, i, ok, GetTickCount64());
+			if (slow) orch_direct_pause(&table, GetTickCount64());
 			LeaveCriticalSection(&cs);
 			if (!add) stuck = ok ? 0 : stuck + 1;
 			if (!add && ok && wn_direct_back_hook) wn_direct_back_hook(ip, away, why);
@@ -481,7 +487,7 @@ void wn_direct_start(bool sniffing)
 	worker = wake ? CreateThread(NULL, 0, worker_main, NULL, CREATE_SUSPENDED, NULL) : NULL;
 	if (worker) { keep_right(worker); ResumeThread(worker); }
 	if (!worker) { InterlockedExchange(&running, 0); FwpmEngineClose0(engine); engine = NULL; return; }
-	printf("direct: heavy transfers without a bypass go past the engine\n");
+	printf("direct: heavy transfers without a bypass and heavy downloads go past the engine\n");
 }
 
 // before the WinDivert handle closes: the filters must be gone when the driver unloads
@@ -494,7 +500,7 @@ void wn_direct_stop(void)
 	CloseHandle(worker);
 	worker = NULL;
 	for (int i = 0; engine && clean && i < ORCH_DIRECT_MAX; i++)
-		if (table.s[i].state != ORCH_DIRECT_FREE && table.s[i].id[0] && filters_delete(table.s[i].id)) clean = false;
+		if (table.s[i].state != ORCH_DIRECT_FREE && filters_delete(table.s[i].id)) clean = false;
 	// the end of a dynamic session takes its filters along
 	if (!clean && engine) { FwpmEngineClose0(engine); engine = NULL; }
 	InterlockedExchange(&running, 0);
@@ -503,14 +509,24 @@ void wn_direct_stop(void)
 bool wn_direct_on(void) { return running == 1; }
 
 // the engine is done with this address for now
-bool wn_direct_ask(const uint8_t ip[16])
+bool wn_direct_ask(const uint8_t ip[16], bool in_only)
 {
 	if (running != 1) return false;
 	EnterCriticalSection(&cs);
-	bool ok = orch_direct_ask(&table, ip, GetTickCount64());
+	bool ok = orch_direct_ask(&table, ip, in_only, GetTickCount64());
 	LeaveCriticalSection(&cs);
 	if (ok) SetEvent(wake);
 	return ok;
+}
+
+// was the engine blind to this address at some moment of the last ms milliseconds
+bool wn_direct_blind(const uint8_t ip[16], uint64_t ms)
+{
+	if (!cs_ready) return false;
+	EnterCriticalSection(&cs);
+	bool blind = orch_direct_blind(&table, ip, ms, GetTickCount64());
+	LeaveCriticalSection(&cs);
+	return blind;
 }
 
 // a program opens a connection (applist_fast.c, before its first packet)

@@ -287,6 +287,8 @@ void wn_split_start(const char *sniff_filter, INT16 prio)
 }
 
 bool wn_split_on(void) { return h_sniff != NULL; }
+/* bulks of copies the engine never saw since the start: it was too far behind */
+uint64_t wn_split_lost(void) { return dropped_batches; }
 
 /* the diverting handle closes (or winws2 opens it again): the sniffing one goes with it, the queue is emptied */
 void wn_split_close(HANDLE handle)

@@ -48,10 +48,10 @@ static void test_direct(void)
 	ip(a, 1); ip(b, 2);
 	/* a new connection was opened a moment ago: its first packets belong to the engine */
 	orch_direct_connect(&d, a, 1000);
-	CHECK(!orch_direct_ask(&d, a, 1000 + ORCH_DIRECT_CALM_MS - 1), "too early after a new connection");
-	CHECK(orch_direct_ask(&d, b, 1100), "another address is not held");
-	CHECK(orch_direct_ask(&d, a, 1000 + ORCH_DIRECT_CALM_MS), "asked");
-	CHECK(!orch_direct_ask(&d, a, 9000), "asked once");
+	CHECK(!orch_direct_ask(&d, a, false, 1000 + ORCH_DIRECT_CALM_MS - 1), "too early after a new connection");
+	CHECK(orch_direct_ask(&d, b, false, 1100), "another address is not held");
+	CHECK(orch_direct_ask(&d, a, false, 1000 + ORCH_DIRECT_CALM_MS), "asked");
+	CHECK(!orch_direct_ask(&d, a, false, 9000), "asked once");
 	CHECK(step(&d, 3000, true) >= 0 && step(&d, 3000, true) >= 0 && step(&d, 3000, true) < 0, "two filters to add");
 	CHECK(orch_direct_count(&d) == 2, "both are out");
 	/* a new connection brings the address back, the other one stays */
@@ -66,27 +66,27 @@ static void test_direct(void)
 	CHECK(step(&d, 3000 + ORCH_DIRECT_TTL_MS - 1, true) < 0, "not yet");
 	CHECK(step(&d, 3000 + ORCH_DIRECT_TTL_MS, true) >= 0 && orch_direct_count(&d) == 0, "comes back by itself");
 	/* a new connection while Windows adds the filter: the filter goes at once, never ON */
-	CHECK(orch_direct_ask(&d, b, 200000), "asked again");
+	CHECK(orch_direct_ask(&d, b, false, 200000), "asked again");
 	i = orch_direct_work(&d, 200000);
 	CHECK(orch_direct_connect(&d, b, 200001), "the worker is told");
 	orch_direct_done(&d, i, true, 200002);
 	CHECK(d.s[i].state == ORCH_DIRECT_LIFT && step(&d, 200003, true) == i && !orch_direct_count(&d), "added and taken away");
 	/* a new connection before Windows was asked: nothing to undo */
-	CHECK(orch_direct_ask(&d, a, 300000) && !orch_direct_connect(&d, a, 300001) && orch_direct_work(&d, 300002) < 0, "not even added");
+	CHECK(orch_direct_ask(&d, a, false, 300000) && !orch_direct_connect(&d, a, 300001) && orch_direct_work(&d, 300002) < 0, "not even added");
 	/* Windows refuses: a pause */
-	CHECK(orch_direct_ask(&d, a, 400000), "asked");
+	CHECK(orch_direct_ask(&d, a, false, 400000), "asked");
 	step(&d, 400000, false);
-	CHECK(!orch_direct_count(&d) && !orch_direct_ask(&d, b, 400001) && orch_direct_ask(&d, b, 400000 + ORCH_DIRECT_PAUSE_MS), "pause after a refusal");
+	CHECK(!orch_direct_count(&d) && !orch_direct_ask(&d, b, false, 400001) && orch_direct_ask(&d, b, false, 400000 + ORCH_DIRECT_PAUSE_MS), "pause after a refusal");
 	/* the way back goes before new ones */
 	step(&d, 500000, true);
-	orch_direct_ask(&d, a, 500001);
+	orch_direct_ask(&d, a, false, 500001);
 	orch_direct_connect(&d, b, 500002);
 	i = orch_direct_work(&d, 500003);
 	CHECK(i >= 0 && d.s[i].state == ORCH_DIRECT_LIFTING, "the way back first");
 	orch_direct_done(&d, i, true, 500003);
 	step(&d, 500004, true);
 	/* a full table refuses, all of them come back together */
-	for (unsigned k = 0; k < ORCH_DIRECT_MAX + 5; k++) { uint8_t x[16]; ip(x, 100 + k); orch_direct_ask(&d, x, 500005); }
+	for (unsigned k = 0; k < ORCH_DIRECT_MAX + 5; k++) { uint8_t x[16]; ip(x, 100 + k); orch_direct_ask(&d, x, false, 500005); }
 	CHECK(orch_direct_count(&d) == ORCH_DIRECT_MAX, "no more than the table holds");
 	while (step(&d, 500006, true) >= 0) ;
 	orch_direct_lift_all(&d);
@@ -95,7 +95,7 @@ static void test_direct(void)
 	/* a program that opens hundreds of connections to one server does not hide the connection of another */
 	orch_direct_connect(&d, a, 600000);
 	for (int k = 0; k < 1000; k++) orch_direct_connect(&d, b, 600001);
-	CHECK(!orch_direct_ask(&d, a, 600100), "one entry per address");
+	CHECK(!orch_direct_ask(&d, a, false, 600100), "one entry per address");
 }
 
 static orch_proof proof;
@@ -127,8 +127,42 @@ static void test_proof(void)
 	CHECK(orch_proof_ok(&proof, c), "a full table still learns");
 }
 
+/* the incoming half of an address (a download from a site that needs a bypass) */
+static void test_half(void)
+{
+	static orch_direct d;
+	uint8_t a[16];
+	ip(a, 1);
+	CHECK(orch_direct_ask(&d, a, true, 1000), "the incoming half");
+	int i = orch_direct_work(&d, 1001);
+	CHECK(i >= 0 && d.s[i].in_only, "the filter is asked for incoming packets only");
+	orch_direct_done(&d, i, true, 1001);
+	CHECK(!orch_direct_ask(&d, a, true, 2000) && orch_direct_work(&d, 2000) < 0, "it is there already");
+	CHECK(!orch_direct_ask(&d, a, false, 3000), "all of it: the half has to come back first");
+	i = orch_direct_work(&d, 3001);
+	CHECK(i >= 0 && d.s[i].state == ORCH_DIRECT_LIFTING, "the half comes back");
+	orch_direct_done(&d, i, true, 3001);
+	CHECK(orch_direct_ask(&d, a, false, 4000), "then all of it");
+	i = orch_direct_work(&d, 4001);
+	CHECK(i >= 0 && !d.s[i].in_only, "both directions");
+	orch_direct_done(&d, i, true, 4001);
+	CHECK(!orch_direct_ask(&d, a, true, 5000) && orch_direct_work(&d, 5000) < 0, "all of it is not made a half");
+	CHECK(orch_direct_connect(&d, a, 6000), "a new connection brings it back");
+	/* Windows is slow to bring it back: what the new connection got meanwhile was not seen */
+	CHECK(orch_direct_blind(&d, a, 10, 8000), "still away");
+	i = orch_direct_work(&d, 8000);
+	orch_direct_done(&d, i, true, 9000);
+	CHECK(orch_direct_blind(&d, a, 3000, 12000), "opened before the address came back");
+	CHECK(!orch_direct_blind(&d, a, 2999, 12000), "opened after it");
+	ip(a, 2);
+	CHECK(!orch_direct_blind(&d, a, 100000, 12000), "another address was never away");
+	orch_direct_pause(&d, 20000);
+	CHECK(!orch_direct_ask(&d, a, true, 20001) && orch_direct_ask(&d, a, true, 20000 + ORCH_DIRECT_PAUSE_MS), "a pause after a slow filter");
+}
+
 int main(void)
 {
+	test_half();
 	test_proof();
 	test_heat();
 	test_book();

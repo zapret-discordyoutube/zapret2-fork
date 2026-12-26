@@ -14,6 +14,8 @@ ${HOSTCC:-cc} -std=gnu99 -O1 -Wall -Wextra -o "$TMP/test_redirect" "$HERE/test_r
 "$TMP/test_redirect"
 ${HOSTCC:-cc} -std=gnu99 -O1 -Wall -Wextra -fsanitize=address,undefined -o "$TMP/test_orch_direct" "$HERE/test_orch_direct.c" "$HERE/../orchestra/orch_direct.c"
 "$TMP/test_orch_direct"
+${HOSTCC:-cc} -std=gnu99 -O1 -Wall -Wextra -fsanitize=address,undefined -o "$TMP/test_load_watch" "$HERE/test_load_watch.c"
+"$TMP/test_load_watch"
 ${HOSTCC:-cc} -std=gnu99 -O1 -Wall -Wextra -fsanitize=address,undefined -pthread -o "$TMP/test_send_lanes" "$HERE/test_send_lanes.c" "$HERE/../send_lanes.c"
 "$TMP/test_send_lanes"
 ${HOSTCC:-cc} -std=gnu99 -O1 -Wall -Wextra -o "$TMP/test_load_log" "$HERE/test_load_log.c" "$HERE/../load_log.c"

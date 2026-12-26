@@ -36,6 +36,7 @@
 #include "send_lanes.h"
 #include "load_log.h"
 #include "orchestra/orch_direct.h"
+#include "load_watch.h"
 #include <arpa/inet.h>
 #include <ifaddrs.h>
 #include <netinet/in.h>
@@ -122,7 +123,10 @@ typedef struct {
 	 * ru.wikipedia.org on the owner's PC 2026-12-19 were "closed" right after syndata strategies, moved to other
 	 * addresses for a day, while their addresses answered a plain connection at once */
 	uint8_t *syn_touch;
-	int nsyn_touch;
+	int nsyn_touch;            /* of syn_touch and of idle */
+	/* by strategy index: it consists of "pass" alone and touches nothing. By name it is only found in the pools with a catalog,
+	 * the others have pass_9d4e and alike: a speed test on port 8080 never went past the engine (owner's PC 2026-12-26) */
+	uint8_t *idle;
 } oprofile;
 
 typedef struct oconn_s {
@@ -1382,6 +1386,16 @@ static oprofile *profile_get(const struct desync_profile *dp)
 			int idx = op->strat_of[k];
 			if (op->syn_touch && idx >= 0 && idx < op->nsyn_touch && !strcmp(f->func, "syndata")) op->syn_touch[idx] = 1;
 		}
+		op->idle = calloc(op->nsyn_touch > 0 ? op->nsyn_touch : 1, 1);
+		for (int pass = 1; op->idle && pass >= 0; pass--) /* every strategy with a "pass" in it, then without those that do more */
+		{
+			k = 0;
+			LIST_FOREACH(f, &dp->lua_desync, next)
+			{
+				int idx = op->strat_of[++k];
+				if (idx >= 0 && idx < op->nsyn_touch && !strcmp(f->func, "pass") == pass) op->idle[idx] = (uint8_t)pass;
+			}
+		}
 		/* the weight of each strategy in this profile; one used by several profiles of the pool keeps the heaviest */
 		int ns = orch_strategy_count(op->pool);
 		int *cost = calloc(ns > 0 ? ns : 1, sizeof(int));
@@ -2039,9 +2053,12 @@ static void conn_part(oconn *c, bool success, bool big, int proof)
 }
 
 /* ---- heavy transfers that need no engine (orchestra/orch_direct.h: why and when, exempt.c: how) ---- */
-bool wn_direct_ask(const uint8_t ip[16]);
+bool wn_direct_ask(const uint8_t ip[16], bool in_only);
+bool wn_direct_blind(const uint8_t ip[16], uint64_t ms);
+bool wn_direct_on(void);
+static bool chat_on(const char *ip);
 bool wn_redirect_has(const uint8_t ip4[4]);
-extern void (*wn_hot_hook)(const uint8_t ip[16], unsigned rate, int seconds);
+extern void (*wn_hot_hook)(const uint8_t ip[16], unsigned rate, int seconds, bool down);
 extern void (*wn_direct_off_hook)(unsigned long code);
 #define DIRECT_LOST_MS 60000   /* a failure on this address */
 #define DIRECT_SAY_S 600.0     /* one line per address */
@@ -2059,9 +2076,16 @@ static bool ip16_of(const char *ip, uint8_t out[16])
 	return inet_pton(AF_INET, ip, out + 12) == 1;
 }
 
+/* packets of this address went past the engine since then: a silence is not to be judged */
+static bool blind_since(const char *ip, uint64_t since)
+{
+	uint8_t a[16];
+	return since && ip[0] && ip16_of(ip, a) && wn_direct_blind(a, now_ms() - since);
+}
+
 static bool is_pass(const oconn *c)
 {
-	return c->strat >= 0 && c->op && c->op->pool && c->strat == orch_strategy_find(c->op->pool, "pass");
+	return c->strat >= 0 && c->op && c->op->idle && c->strat < c->op->nsyn_touch && c->op->idle[c->strat];
 }
 
 static bool address_busy(const oconn *c)
@@ -2090,39 +2114,106 @@ static void direct_verdict(oconn *c, bool success)
 	if (known && is_pass(c)) orch_proof_win(&direct_proof, ip);
 }
 
-/* packets of ip went at rate a second for so many seconds in a row. Every connection to it has to be one the engine has
- * nothing more to do with: opened without a bypass, answered, no failure */
-static void direct_hot(const uint8_t ip[16], unsigned rate, int seconds)
+/* may the engine lose sight of what comes from this address: every connection to it is judged and none is watched for silence to
+ * its end (calls, chats, nameless exchanges). NULL no, else the connection to tell of */
+static const char *direct_no; /* why the last question ended with NULL */
+static const oconn *direct_in_ready(const char *text, uint64_t ms)
 {
-	char text[INET6_ADDRSTRLEN];
-	double now = now_wall();
-	uint64_t ms = now_ms();
 	const oconn *best = NULL;
 	oconn *c, *tmp;
-	static const uint8_t v4[12] = { 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xFF, 0xFF };
-	bool is4 = !memcmp(ip, v4, 12);
-	orch_book_note(&direct_busy, ip, now);
-	(void)seconds;
-	if (!orch_proof_ok(&direct_proof, ip) || (is4 && wn_redirect_has(ip + 12))) return;
-	if (!(is4 ? inet_ntop(AF_INET, ip + 12, text, sizeof(text)) : inet_ntop(AF_INET6, ip, text, sizeof(text)))) return;
+	direct_no = "chat";
+	if (chat_on(text)) return NULL;
+	HASH_ITER(hh, conns, c, tmp)
+	{
+		if (strcmp(c->ip, text)) continue;
+		direct_no = "udp";
+		if (c->udp && !c->quic) return NULL;
+		direct_no = "lost";
+		if (c->lost_ms && ms - c->lost_ms < DIRECT_LOST_MS) return NULL;
+		direct_no = "early";
+		if (!c->done && (c->in_data || c->out_data || time(NULL) - c->seen < 10)) return NULL; /* its verdict comes first */
+		if (c->strat >= 0 && c->won && (!best || c->seen > best->seen)) best = c;
+	}
+	direct_no = "unknown";
+	return best;
+}
+
+/* the same for the whole address: every connection opened without a bypass, answered, no failure */
+static const oconn *direct_ready(const char *text, uint64_t ms)
+{
+	const oconn *best = NULL;
+	oconn *c, *tmp;
 	HASH_ITER(hh, conns, c, tmp)
 	{
 		if (strcmp(c->ip, text)) continue;
 		if (c->strat < 0)
 		{
-			if (!c->done) return;
+			if (!c->done) return NULL;
 			continue;   /* a call, a torrent, a tunnel: left alone */
 		}
-		if (!is_pass(c)) return;
-		if (c->lost_ms && ms - c->lost_ms < DIRECT_LOST_MS) return;
+		if (!is_pass(c)) return NULL;
+		if (c->lost_ms && ms - c->lost_ms < DIRECT_LOST_MS) return NULL;
 		if (!c->in_data)
 		{
-			if (!c->done && time(NULL) - c->seen < 10) return;
+			if (!c->done && time(NULL) - c->seen < 10) return NULL;
 			continue;
 		}
 		if (!best || c->won || c->seen > best->seen) best = c;
 	}
-	if (!best || !wn_direct_ask(ip)) return;
+	return best;
+}
+
+/* a heavy transfer stays in the engine: why, once in ten minutes for an address, when it has lasted for four seconds. Without this
+ * line a speed test on port 8080 looked like any other load (owner's PC 2026-12-26) */
+static void direct_no_say(const uint8_t ip[16], const char *text, unsigned rate, bool down, const char *why, uint64_t ms, double now)
+{
+	static struct { uint8_t ip[16]; uint64_t from, last; } hot[8];
+	static orch_book said;
+	int i, old = 0;
+	for (i = 0; i < 8; i++)
+	{
+		if (hot[i].last && !memcmp(hot[i].ip, ip, 16)) break;
+		if (hot[i].last < hot[old].last) old = i;
+	}
+	if (i == 8) { i = old; memcpy(hot[i].ip, ip, 16); hot[i].last = 0; }
+	if (!hot[i].last || ms - hot[i].last > 3000) hot[i].from = ms;
+	hot[i].last = ms;
+	if (ms - hot[i].from < 4000 || orch_book_has(&said, ip, now, DIRECT_SAY_S)) return;
+	orch_book_note(&said, ip, now);
+	const oconn *best = NULL;
+	oconn *c, *tmp;
+	HASH_ITER(hh, conns, c, tmp)
+		if (!strcmp(c->ip, text) && (!best || c->seen > best->seen)) best = c;
+	char host[ORCH_HOST_MAX * 2] = "", app[100] = "", line[1000];
+	if (best) { json_str(host, sizeof(host), best->sni[0] ? best->sni : best->host); json_str(app, sizeof(app), best->app); }
+	snprintf(line, sizeof(line), "{\"t\":%.0f,\"ev\":\"direct_no\",\"pool\":\"%s\",\"host\":\"%s\",\"strategy\":\"\",\"ok\":0,\"fail\":0,\"n\":%u,\"ip\":\"%s\",\"port\":%u,\"app\":\"%s\",\"down\":%d,\"why\":\"%s\"}",
+		now, best && best->op && best->op->pool ? orch_pool_key(best->op->pool) : "", host, rate, text, best ? (unsigned)best->port : 0u, app, down, why);
+	DLOG("orchestra: %s\n", line);
+	orch_events_put(line);
+}
+
+/* packets of ip went at rate a second for so many seconds in a row, down: they came from there */
+static void direct_hot(const uint8_t ip[16], unsigned rate, int seconds, bool down)
+{
+	char text[INET6_ADDRSTRLEN];
+	double now = now_wall();
+	uint64_t ms = now_ms();
+	oconn *c, *tmp;
+	static const uint8_t v4[12] = { 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xFF, 0xFF };
+	bool is4 = !memcmp(ip, v4, 12);
+	orch_book_note(&direct_busy, ip, now);
+	(void)seconds;
+	if (!(is4 ? inet_ntop(AF_INET, ip + 12, text, sizeof(text)) : inet_ntop(AF_INET6, ip, text, sizeof(text)))) return;
+	if (is4 && wn_redirect_has(ip + 12)) { direct_no_say(ip, text, rate, down, "redirect", ms, now); return; }
+	const oconn *best = orch_proof_ok(&direct_proof, ip) ? direct_ready(text, ms) : NULL;
+	direct_no = "bypass"; /* an upload: a bypass is or was needed here, or not enough is known yet */
+	bool in_only = !best && down;
+	if (in_only) best = direct_in_ready(text, ms);
+	if (!best) { if (wn_direct_on()) direct_no_say(ip, text, rate, down, direct_no, ms, now); return; }
+	/* a filter asked for while the processor of the network card is full gets in when the load is over, and the network of the whole
+	 * computer stands meanwhile: pauses above 0.3 s in 6 of 40 runs, none in 20 without asking (win10 2026-12-26) */
+	if (wn_watch_full()) { direct_no_say(ip, text, rate, down, "busy", ms, now); return; }
+	if (!wn_direct_ask(ip, in_only)) return;
 	HASH_ITER(hh, conns, c, tmp)
 		if (!strcmp(c->ip, text))
 		{
@@ -2135,8 +2226,8 @@ static void direct_hot(const uint8_t ip[16], unsigned rate, int seconds)
 	char host[ORCH_HOST_MAX * 2], app[100], line[900];
 	json_str(host, sizeof(host), best->sni[0] ? best->sni : best->host);
 	json_str(app, sizeof(app), best->app);
-	snprintf(line, sizeof(line), "{\"t\":%.0f,\"ev\":\"direct\",\"pool\":\"%s\",\"host\":\"%s\",\"strategy\":\"\",\"ok\":0,\"fail\":0,\"n\":%u,\"ip\":\"%s\",\"port\":%u,\"app\":\"%s\"}",
-		now, orch_pool_key(best->op->pool), host, rate, text, (unsigned)best->port, app);
+	snprintf(line, sizeof(line), "{\"t\":%.0f,\"ev\":\"direct\",\"pool\":\"%s\",\"host\":\"%s\",\"strategy\":\"\",\"ok\":0,\"fail\":0,\"n\":%u,\"ip\":\"%s\",\"port\":%u,\"app\":\"%s\",\"half\":%d}",
+		now, orch_pool_key(best->op->pool), host, rate, text, (unsigned)best->port, app, in_only);
 	DLOG("orchestra: %s\n", line);
 	orch_events_put(line);
 }
@@ -2197,6 +2288,12 @@ static void conn_finish(oconn *c, bool success, const char *why)
 	if (!success && c->t_out_ms && orch_tunnel_broke(&tunnels, now_wall() - (double)(now_ms() - c->t_out_ms) / 1000.0, now_wall()))
 	{
 		unjudged_say(c, "tunnel");
+		c->done = true;
+		return;
+	}
+	if (!success && blind_since(c->ip, c->t_out_ms))
+	{
+		unjudged_say(c, "past_engine");
 		c->done = true;
 		return;
 	}
@@ -2572,6 +2669,7 @@ static void conn_late_fail(oconn *c, const char *why)
 	c->watch = false;
 	if (c->strat < 0 || !c->op || !c->op->pool || c->quiet) return;
 	if (home_pass(c)) return; /* a Russian service with no bypass: its own long polls, not the filter (see conn_finish) */
+	if (blind_since(c->ip, c->t_out_ms)) return;
 	report_why = why;
 	report_in = c->in_bytes;
 	report_conn = c;
@@ -2775,6 +2873,7 @@ static void syn_scan(void)
 		if (!s->t0 || s->ok || s->sent || s->n < 2 || ms - s->t0 < UNREACH_MS) continue;
 		s->sent = true;
 		if (ip_closed(s->ip)) continue; /* already proven closed: said once by the program */
+		if (blind_since(s->ip, s->t0)) continue; /* its answer may have gone past the engine */
 		if (s->syn_pool && s->syn_strat >= 0 && syn_alive_lately(s->ip))
 		{
 			if (app_is_quiet(s->syn_app)) continue; /* the program's own check: never learned, never written */
@@ -2999,6 +3098,12 @@ static void chat_tick(uint64_t ms)
 		if (ms - (h->s.t_ask > h->s.t_in ? h->s.t_ask : h->s.t_in) > 300000) chat_free(h); /* gone without a word */
 		else chat_verdict(h, orch_chat_tick(&h->s, deaf, ms), NULL, ms);
 	}
+}
+
+static bool chat_on(const char *ip)
+{
+	for (int i = 0; i < CHATS; i++) if (chats[i].used && !strcmp(chats[i].c.ip, ip)) return true;
+	return false;
 }
 
 /* every packet of the engine, before Lua (redirect.c) */
@@ -3516,6 +3621,21 @@ long wn_look_longest(void); /* fast.c */
 unsigned wn_memory_load(void); /* batch.c */
 
 extern long wn_slept_ms; /* batch.c */
+uint64_t wn_split_lost(void); /* split.c */
+
+/* what the computer did in these seconds (load_watch.c): "drv" percent of one processor taken by drivers, "core" which one, "full" how
+ * many processors had nothing left, "rx"/"tx" packets a second of the whole computer, "again" TCP segments sent again (tenths of a
+ * percent), "top" the programs. Empty when nothing is known */
+static const char *watch_json(char *dst, size_t size, unsigned secs)
+{
+	watch_sum w;
+	*dst = 0;
+	if (wn_watch_look(secs, &w))
+		snprintf(dst, size, ",\"core\":%d,\"drv\":%d,\"core_busy\":%d,\"full\":%d,\"total\":%d,\"rx\":%u,\"tx\":%u,\"again\":%u,\"top\":\"%s\"",
+			w.core, w.core_drv, w.core_busy, w.full, w.all, w.in, w.out, w.again10, w.top);
+	return dst;
+}
+
 static void engine_lag(long age, long busy, unsigned packets, bool copy)
 {
 	static struct { long age, busy, orch, own, send, files, names, net; unsigned packets; int fresh, times, cpu; bool copy; } worst;
@@ -3542,12 +3662,12 @@ static void engine_lag(long age, long busy, unsigned packets, bool copy)
 		if (worse) { worst.age = age; worst.copy = copy; worst.busy = busy; worst.orch = orch; worst.packets = packets; worst.fresh = fresh; worst.own = own; worst.cpu = cpu; worst.send = send; worst.files = files; worst.names = names; worst.net = net; }
 	}
 	if (!worst.times || (said && now - said < 10000)) return;
-	char line[600];
+	char line[1000], seen[360];
 	/* "names": the search for the program of a connection, "net": the questions about network adapters,
 	 * "disk": the longest look at a list file (a thread of its own waits for it), "ram": how full the memory is, percent */
-	snprintf(line, sizeof(line), "{\"t\":%.0f,\"ev\":\"lag\",\"pool\":\"\",\"host\":\"\",\"strategy\":\"\",\"ok\":0,\"fail\":0,\"n\":%d,\"ms\":%ld,\"busy\":%ld,\"orch\":%ld,\"packets\":%u,\"fresh\":%d,\"own\":%ld,\"cpu\":%d,\"send\":%ld,\"files\":%ld,\"names\":%ld,\"net\":%ld,\"disk\":%ld,\"ram\":%u,\"copy\":%d}",
+	snprintf(line, sizeof(line), "{\"t\":%.0f,\"ev\":\"lag\",\"pool\":\"\",\"host\":\"\",\"strategy\":\"\",\"ok\":0,\"fail\":0,\"n\":%d,\"ms\":%ld,\"busy\":%ld,\"orch\":%ld,\"packets\":%u,\"fresh\":%d,\"own\":%ld,\"cpu\":%d,\"send\":%ld,\"files\":%ld,\"names\":%ld,\"net\":%ld,\"disk\":%ld,\"ram\":%u,\"copy\":%d%s}",
 		now_wall(), worst.times, worst.age, worst.busy, worst.orch, worst.packets, worst.fresh, worst.own, worst.cpu, worst.send, worst.files, worst.names, worst.net,
-		wn_look_longest(), wn_memory_load(), worst.copy ? 1 : 0);
+		wn_look_longest(), wn_memory_load(), worst.copy ? 1 : 0, watch_json(seen, sizeof(seen), said && now - said < 20000 ? 10 : (unsigned)(worst.age / 1000) + 2));
 	DLOG("orchestra: %s\n", line);
 	orch_events_put(line);
 	memset(&worst, 0, sizeof(worst));
@@ -3559,14 +3679,17 @@ extern void (*wn_load_hook)(const load_line *l, const lane_stats *s, int engine_
 unsigned wn_send_cost(void); /* batch.c */
 static void engine_load(const load_line *l, const lane_stats *s, int engine_cpu, int all_cpu)
 {
-	char line[500];
+	static uint64_t lost_was;
+	uint64_t lost = wn_split_lost();
+	char line[1000], seen[360];
 	unsigned secs = l->secs ? l->secs : 1;
 	snprintf(line, sizeof(line), "{\"t\":%.0f,\"ev\":\"load\",\"pool\":\"\",\"host\":\"\",\"strategy\":\"\",\"ok\":0,\"fail\":0,\"n\":%u,\"sec\":%u,\"over\":%d,\"mbit\":%.0f,\"packets\":%llu,\"copies\":%llu,"
-		"\"ms\":%ld,\"engine\":%d,\"all\":%d,\"threads\":%u,\"by_threads\":%llu,\"queue\":%u,\"moved\":%llu,\"waits\":%llu,\"errors\":%llu,\"code\":%lu,\"ram\":%u,\"send10\":%u}",
+		"\"ms\":%ld,\"engine\":%d,\"all\":%d,\"threads\":%u,\"by_threads\":%llu,\"queue\":%u,\"moved\":%llu,\"waits\":%llu,\"errors\":%llu,\"code\":%lu,\"ram\":%u,\"send10\":%u,\"lost\":%llu%s}",
 		now_wall(), l->bursts, l->secs, l->over ? 1 : 0, (double)l->bytes * 8 / 1e6 / secs, (unsigned long long)(l->sent / secs), (unsigned long long)(l->copies / secs),
 		l->late, engine_cpu, all_cpu, s->lanes, (unsigned long long)(l->sent ? s->by_lanes * 100 / l->sent : 0), s->depth,
 		(unsigned long long)s->moved, (unsigned long long)s->waits, (unsigned long long)s->errors, s->errors ? s->last_error : 0ul,
-		wn_memory_load(), wn_send_cost());
+		wn_memory_load(), wn_send_cost(), (unsigned long long)(lost - lost_was), watch_json(seen, sizeof(seen), secs + (l->over ? LOAD_CALM_S : 0)));
+	lost_was = lost;
 	DLOG("orchestra: %s\n", line);
 	orch_events_put(line);
 }

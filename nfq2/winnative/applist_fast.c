@@ -38,6 +38,7 @@ bool __real_windivert_init(const char *filter, INT16 prio);
 bool wn_applist_present(void);   // applist_fast_params.c
 bool wn_orchestra_present(void);
 void wn_direct_start(bool sniffing); // exempt.c
+void wn_watch_start(void); // load_watch.c
 bool wn_split_on(void);
 void wn_direct_connect(const uint8_t ip[16]);
 
@@ -424,6 +425,7 @@ bool __wrap_windivert_init(const char *filter, INT16 prio)
 	free(sniff);
 	if (ok && wn_applist_present()) ensure_started();
 	// only with the events of new connections (exempt.c)
+	if (ok && wn_orchestra_present()) wn_watch_start();
 	if (ok && wn_orchestra_present() && InterlockedCompareExchange(&g_state, 0, 0) == 1) wn_direct_start(wn_split_on());
 	return ok;
 }

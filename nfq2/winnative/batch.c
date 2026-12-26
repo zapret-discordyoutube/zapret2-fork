@@ -47,6 +47,7 @@ static LONGLONG hand_time = 0, told_stamp = 0;
 // wn_load_since
 static LONGLONG send_ticks = 0;
 static uint64_t send_count = 0;	// packets
+static uint64_t send_errors = 0; static unsigned long send_last_error = 0; // packets Windows did not take
 extern long long wn_files_ticks;
 // the search for the program of a connection (applist_fast.c), the questions about network adapters (orch_engine.c)
 long long wn_names_ticks = 0, wn_net_ticks = 0;
@@ -152,6 +153,8 @@ static void load_check(void)
 	if (GetProcessTimes(GetCurrentProcess(), &c, &e, &k, &u)) all = ft64(k) + ft64(u);
 	lane_stats s, d;
 	lanes_stats(&s);
+	s.errors += send_errors;
+	if (send_errors) s.last_error = send_last_error;
 	if (say == LOAD_LINE)
 	{
 		// percent of one processor, over the loaded seconds
@@ -227,13 +230,31 @@ static bool to_lanes(HANDLE h, const uint8_t *pkt, size_t len, const WINDIVERT_A
 	return !off && lanes_send(h, pkt, len, (const lane_addr *)a, n);
 }
 
+// the driver sends a bulk packet by packet and stops at the first one Windows refuses: the rest was lost without a word, although
+// upstream had been told that all are sent. then each goes on its own. one that has left already goes twice, TCP drops the copy
+static void send_run(void)
+{
+	unsigned long e = send_now(run_handle, run_pkt, run_len, (const lane_addr *)run_addr, run_count);
+	if (!e) return;
+	size_t off = 0;
+	for (unsigned i = 0; i < run_count; i++)
+	{
+		const uint8_t *p = run_pkt + off;
+		size_t left = run_len - off, l = left < 20 ? 0 : (p[0] >> 4) == 4 ? (size_t)(p[2] << 8 | p[3]) : left < 40 ? 0 : 40 + (size_t)(p[4] << 8 | p[5]);
+		if (!l || l > left) break;
+		if (run_count > 1) e = send_now(run_handle, p, l, (const lane_addr *)(run_addr + i), 1);
+		if (e) { send_errors++; send_last_error = e; }
+		off += l;
+	}
+}
+
 static void wn_batch_flush(void)
 {
 	if (run_count)
 	{
 		LONGLONG t = qpc();
 		if (!to_lanes(run_handle, run_pkt, run_len, run_addr, run_count))
-			send_now(run_handle, run_pkt, run_len, (const lane_addr *)run_addr, run_count);
+			send_run();
 		send_ticks += qpc() - t;
 		send_count += run_count;
 		run_count = 0;
@@ -300,6 +321,7 @@ BOOL wn_WinDivertSend(HANDLE handle, const VOID *pPacket, UINT packetLen, UINT *
 	DWORD e = GetLastError();
 	send_ticks += qpc() - t;
 	send_count++;
+	if (!ok) { send_errors++; send_last_error = e; }
 	SetLastError(e);
 	return ok;
 }

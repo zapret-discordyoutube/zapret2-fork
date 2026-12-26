@@ -109,21 +109,6 @@ static int find(const orch_direct *d, const uint8_t ip[16])
 	return -1;
 }
 
-bool orch_direct_ask(orch_direct *d, const uint8_t ip[16], uint64_t ms)
-{
-	int slot = -1;
-	if (ms < d->pause_until || find(d, ip) >= 0) return false;
-	for (int i = 0; i < ORCH_DIRECT_CONNECTS; i++)
-		if (d->c[i].t && ms - d->c[i].t < ORCH_DIRECT_CALM_MS && !memcmp(d->c[i].ip, ip, 16)) return false;
-	for (int i = 0; i < ORCH_DIRECT_MAX && slot < 0; i++) if (!d->s[i].state) slot = i;
-	if (slot < 0) return false;
-	memset(&d->s[slot], 0, sizeof(d->s[slot]));
-	memcpy(d->s[slot].ip, ip, 16);
-	d->s[slot].state = ORCH_DIRECT_ADD;
-	d->s[slot].since = ms;
-	return true;
-}
-
 static bool lift(orch_direct *d, int i, uint8_t why)
 {
 	if (d->s[i].state == ORCH_DIRECT_ADDING || d->s[i].state == ORCH_DIRECT_ON) d->s[i].why = why;
@@ -136,6 +121,24 @@ static bool lift(orch_direct *d, int i, uint8_t why)
 	}
 }
 
+bool orch_direct_ask(orch_direct *d, const uint8_t ip[16], bool in_only, uint64_t ms)
+{
+	int slot = -1, have = find(d, ip);
+	if (have >= 0 && d->s[have].in_only && !in_only && d->s[have].state == ORCH_DIRECT_ON) lift(d, have, ORCH_DIRECT_BY_TIME);
+	if (ms < d->pause_until || have >= 0) return false;
+	for (int i = 0; i < ORCH_DIRECT_CONNECTS; i++)
+		if (d->c[i].t && ms - d->c[i].t < ORCH_DIRECT_CALM_MS && !memcmp(d->c[i].ip, ip, 16)) return false;
+	for (int i = 0; i < ORCH_DIRECT_MAX && slot < 0; i++) if (!d->s[i].state) slot = i;
+	if (slot < 0) return false;
+	memset(&d->s[slot], 0, sizeof(d->s[slot]));
+	memcpy(d->s[slot].ip, ip, 16);
+	d->s[slot].in_only = in_only;
+	d->s[slot].state = ORCH_DIRECT_ADD;
+	d->s[slot].since = ms;
+	return true;
+}
+
+
 bool orch_direct_connect(orch_direct *d, const uint8_t ip[16], uint64_t ms)
 {
 	int i;
@@ -145,6 +148,15 @@ bool orch_direct_connect(orch_direct *d, const uint8_t ip[16], uint64_t ms)
 	d->c[i].t = ms ? ms : 1;
 	i = find(d, ip);
 	return i >= 0 && lift(d, i, ORCH_DIRECT_BY_CONNECT);
+}
+
+bool orch_direct_blind(const orch_direct *d, const uint8_t ip[16], uint64_t ms_ago, uint64_t ms)
+{
+	int i = find(d, ip);
+	if (i >= 0 && d->s[i].state != ORCH_DIRECT_ADD) return true;
+	for (i = 0; i < ORCH_DIRECT_MAX; i++)
+		if (d->b[i].t && ms - d->b[i].t <= ms_ago && !memcmp(d->b[i].ip, ip, 16)) return true;
+	return false;
 }
 
 void orch_direct_lift_all(orch_direct *d)
@@ -177,10 +189,18 @@ void orch_direct_done(orch_direct *d, int i, bool ok, uint64_t ms)
 	/* a filter that could not be deleted is tried again on the next round */
 	else if (d->s[i].state == ORCH_DIRECT_LIFTING)
 	{
-		if (ok) memset(&d->s[i], 0, sizeof(d->s[i]));
+		if (ok)
+		{
+			memcpy(d->b[d->next_b].ip, d->s[i].ip, 16);
+			d->b[d->next_b].t = ms ? ms : 1;
+			d->next_b = (d->next_b + 1) % ORCH_DIRECT_MAX;
+			memset(&d->s[i], 0, sizeof(d->s[i]));
+		}
 		else d->s[i].state = ORCH_DIRECT_LIFT;
 	}
 }
+
+void orch_direct_pause(orch_direct *d, uint64_t ms) { d->pause_until = ms + ORCH_DIRECT_PAUSE_MS; }
 
 int orch_direct_count(const orch_direct *d)
 {
