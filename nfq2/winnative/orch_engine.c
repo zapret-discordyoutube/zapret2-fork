@@ -163,6 +163,7 @@ typedef struct oconn_s {
 	uint8_t rst_len;
 	unsigned rst_if, rst_sub;    /* the interface it goes in by */
 	bool left_alone;             /* a call joined in its middle, or a storm: no strategy for all of its packets */
+	bool rested;                 /* nothing ever opened this nameless server (orch_rest): no strategy, its silence is no failure */
 	bool heard;                  /* the server sent data (orch_storm_answer was told) */
 	bool client_fin;             /* the client closed its side */
 	bool watch;                  /* judged a success on a small answer : still watched until it passes the cut */
@@ -2166,7 +2167,7 @@ static void conn_finish(oconn *c, bool success, const char *why)
 		return;
 	}
 	if (success) portal_good(c);
-	else if (portal_fault(c, why))
+	else if (c->rested || portal_fault(c, why))
 	{
 		c->done = true;
 		return;
@@ -2448,6 +2449,24 @@ static bool peer_flow(const oconn *c)
 {
 	return c->udp && !c->quic && c->op && !c->op->voice && c->app[0] && c->ip[0] && strchr(c->host, '/');
 }
+static void rest_say(const oconn *c, const char *ev, int tried)
+{
+	char host[ORCH_HOST_MAX * 2], app[140], line[600];
+	if (c->quiet) return;
+	json_str(host, sizeof(host), c->host);
+	json_str(app, sizeof(app), c->app);
+	snprintf(line, sizeof(line), "{\"t\":%.0f,\"ev\":\"%s\",\"pool\":\"%s\",\"host\":\"%s\",\"strategy\":\"\",\"ok\":0,\"fail\":0,\"n\":%d,\"ip\":\"%s\",\"port\":%u,\"app\":\"%s\"}",
+		now_wall(), ev, orch_pool_key(c->op->pool), host, tried, c->ip, (unsigned)c->port, app);
+	DLOG("orchestra: %s\n", line);
+	orch_events_put(line);
+}
+/* nothing ever opened this server (QUIC of a site too: the browser has TCP): it is left alone, and a real try is made ever more seldom (orch_core.h orch_rest) */
+static bool rest_now(const oconn *c)
+{
+	int tried = 0, r = c->op && !c->op->voice && (strchr(c->host, '/') || !strcmp(orch_pool_key(c->op->pool), "quic")) ? orch_rest(c->op->pool, c->host, now_wall(), &tried) : ORCH_REST_NO;
+	if (r == ORCH_REST_BEGINS) rest_say(c, "rest", tried);
+	return r != ORCH_REST_NO;
+}
 static bool peer_offline(const oconn *c)
 {
 	int say = 0;
@@ -2497,6 +2516,7 @@ static bool udp_other_path_alive(const oconn *c, uint64_t ms)
 
 static void udp_fail_rotate(oconn *c, const char *why)
 {
+	if (c->rested) { c->done = true; return; }
 	if (udp_peer_offline(c, now_ms())) { conn_drop(c); return; }
 	if (peer_offline(c)) { c->done = true; return; }
 	conn_finish(c, false, why);
@@ -3552,10 +3572,11 @@ static void orch_packet(oprofile *op, const t_lua_desync_context *ctx)
 		orch_storm_answer(storm_key(c, key, sizeof(key)));
 	}
 
-	if (in && dis->len_payload && dis->udp && !c->heard && peer_flow(c))
+	if (in && dis->len_payload && dis->udp && !c->heard && (c->rested || peer_flow(c)))
 	{
 		c->heard = true;
-		orch_peer_answered(c->app, c->ip, c->port, now_wall());
+		if (peer_flow(c)) orch_peer_answered(c->app, c->ip, c->port, now_wall());
+		if (c->rested && c->strat < 0 && orch_rest_answered(op->pool, c->host, now_wall())) rest_say(c, "rest_over", 0);
 	}
 
 	if (c->strat < 0 && !in && remote_is_local(dis))
@@ -3635,6 +3656,16 @@ static void orch_packet(oprofile *op, const t_lua_desync_context *ctx)
 				c->strat = -1;
 				c->done = true;
 				c->left_alone = true;
+			}
+			/* (c->udp is set further down, with the first packet judged: dis says it already) */
+			else if (dis->udp && rest_now(c))
+			{
+				c->udp = true;
+				/* where the pool has "pass" an answer is judged as usual and its success ends the rest. The pools of nameless
+				 * UDP have none (the rule never worked there until 2026-12-26): no strategy, see orch_rest_answered */
+				c->strat = orch_strategy_find(op->pool, "pass");
+				c->rested = true;
+				if (c->strat < 0) c->done = c->left_alone = true;
 			}
 			else
 			{

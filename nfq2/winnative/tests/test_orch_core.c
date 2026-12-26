@@ -1930,6 +1930,41 @@ static void test_the_service_channel_of_a_call(void)
 	CHECK(orch_chat_close(&m, false, true, 500000) == ORCH_CHAT_END);
 }
 
+/* reports of 24-25.12.2026: 146000 of 329000 failures of nameless UDP were spent on servers that never answered anything */
+static void test_a_server_nothing_opens_is_left_alone(void)
+{
+	orch_config c;
+	orch_config_default(&c);
+	orch_pool *p = orch_pool_create("unknown", &c, 7);
+	char id[16];
+	const char *h = "103.195.103.0/24";
+	int tried = 0;
+	for (int i = 0; i < 40; i++) { snprintf(id, sizeof(id), "s%d", i); orch_strategy_add(p, i ? id : "pass", ORCH_TIER_STOCK); }
+	CHECK(orch_rest(p, h, 1000, &tried) == ORCH_REST_NO && tried == 0);
+	for (int i = 0; i < ORCH_REST_TRIED - 1; i++) orch_report(p, h, i, false, 1000 + i);
+	CHECK(orch_rest(p, h, 1100, &tried) == ORCH_REST_NO && tried == ORCH_REST_TRIED - 1);
+	orch_report(p, h, 20, false, 1101);
+	CHECK(orch_rest(p, h, 1102, &tried) == ORCH_REST_NO && tried == ORCH_REST_TRIED);      /* one real try, then the pause */
+	CHECK(orch_rest(p, h, 1103, &tried) == ORCH_REST_BEGINS);
+	CHECK(orch_rest(p, h, 1104, &tried) == ORCH_REST_ON);
+	CHECK(orch_rest(p, h, 1102 + ORCH_REST_MIN_S, &tried) == ORCH_REST_NO);               /* the next try */
+	CHECK(orch_rest(p, h, 1103 + ORCH_REST_MIN_S * 2, &tried) == ORCH_REST_ON);            /* the pause has doubled */
+	CHECK(orch_rest(p, h, 1103 + ORCH_REST_MIN_S * 3, &tried) == ORCH_REST_NO);
+	double t = 5000;
+	int tries = 0;
+	for (int i = 0; i < 7200; i++) tries += orch_rest(p, h, t + i, &tried) == ORCH_REST_NO;
+	CHECK(tries >= 4 && tries <= 8);                                                      /* two hours: a handful, not 7200 */
+	CHECK(orch_rest(p, "8.8.8.0/24", t, &tried) == ORCH_REST_NO);
+	/* it answers with no strategy at all: no real try for a long time, and one line only */
+	CHECK(orch_rest(p, h, 19000, &tried) == ORCH_REST_NO && orch_rest_answered(p, h, 19001) && !orch_rest_answered(p, h, 19002));
+	CHECK(orch_rest(p, h, 19001 + ORCH_REST_MAX_S, &tried) == ORCH_REST_ON);
+	CHECK(orch_rest(p, h, 19003 + ORCH_REST_MAX_S, &tried) == ORCH_REST_NO);               /* silent again: tried again */
+	CHECK(!orch_rest_answered(p, "8.8.8.0/24", 19003));
+	orch_report(p, h, 0, true, 20000);                                                    /* it answers */
+	CHECK(orch_rest(p, h, 20001, &tried) == ORCH_REST_NO && orch_rest(p, h, 20002, &tried) == ORCH_REST_NO);
+	orch_pool_destroy(p);
+}
+
 /* reports of 24-25.12.2026: balance.beeline.ru instead of every page */
 static void test_portal(void)
 {
@@ -1960,6 +1995,7 @@ static void test_portal(void)
 int main(void)
 {
 	test_portal();
+	test_a_server_nothing_opens_is_left_alone();
 	test_a_part_of_a_site_in_another_cloud();
 	test_a_part_needs_a_proof();
 	test_small_answers_leave_the_question_open();

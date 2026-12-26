@@ -471,6 +471,20 @@ void orch_peer_answered(const char *app, const char *ip, unsigned port, double n
 /* the program asks strangers now: its choices are not worth a line each */
 bool orch_peers_on(const char *app, double now);
 
+/* A nameless UDP server (a node of ZeroTier, a DNSCrypt relay, a computer that is switched off) that answers nothing whatever the
+ * strategy. Reports of 24-25.12.2026: of 51516 such servers that ever answered only 74 did it after 16 different strategies, but
+ * 146000 of 329000 failures were spent on servers that never did. So after ORCH_REST_TRIED strategies with not one success the
+ * server is left alone: no strategy, its silence is no failure; one real try after ORCH_REST_MIN_S, then ever more seldom.
+ * Any answer ends it. *tried: how many strategies failed.
+ * Most pools of nameless UDP have no "pass": there the connection simply gets no strategy, and orch_rest_answered tells of an
+ * answer: the server needs no bypass, so the next real try is put off. true: the first such answer, worth a line */
+#define ORCH_REST_TRIED 16
+#define ORCH_REST_MIN_S 120.0
+#define ORCH_REST_MAX_S 1800.0
+enum { ORCH_REST_NO = 0, ORCH_REST_ON, ORCH_REST_BEGINS };
+int orch_rest(orch_pool *p, const char *name, double now, int *tried);
+bool orch_rest_answered(orch_pool *p, const char *name, double now);
+
 /* Connections that end with no verdict: a short answer, a program that left early, a server that refused the connection
  * itself. One is nothing, a site that never gets a verdict learns nothing and no line of the log said why (users' logs
  * 2026-12-22: 1.2 % of the sites, up to hundreds of tries). Returns how many there were since the last line when it is time

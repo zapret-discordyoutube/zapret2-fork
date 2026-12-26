@@ -47,6 +47,8 @@ typedef struct host {
 	uint8_t block;        /* how this site is blocked besides the cut (ORCH_BLOCK_*), this run */
 	struct { int idx; double t; } fly[FLY_MAX]; /* strategies handed to connections still without a verdict */
 	int nfly;
+	double rest_next, rest_step; /* orch_rest: the next real try and the pause after it, this run */
+	bool rest_said, rest_alive;
 	bool apart;          /* a server's record (orch_server): it has a memory of its own */
 	int down;            /* a server's record: failures in a row */
 	char ok_srv[64];     /* the server that answered last, and when: a failure of another one is that server's own */
@@ -1671,6 +1673,41 @@ bool orch_host_stat(orch_pool *p, const char *name, int idx, double now, double 
 	if (!h || idx < 0 || idx >= h->cap) return false;
 	double f = h->t < 0 ? 1.0 : decay_factor(p, h->t, now);
 	*ok = h->ok[idx] * f; *fail = h->fail[idx] * f;
+	return true;
+}
+
+int orch_rest(orch_pool *p, const char *name, double now, int *tried)
+{
+	host_t *h = p && name ? host_get(p, name, false) : NULL;
+	int n = 0;
+	*tried = 0;
+	if (!h || h->lock >= 0) return ORCH_REST_NO;
+	for (int i = 0; i < h->cap; i++)
+	{
+		if (h->ok[i] >= 0.05f) return ORCH_REST_NO;
+		if (h->fail[i] >= 0.05f || (h->miss && h->miss[i])) n++;
+	}
+	*tried = n;
+	if (n < ORCH_REST_TRIED) return ORCH_REST_NO;
+	if (now >= h->rest_next || h->rest_next > now + ORCH_REST_MAX_S)
+	{
+		h->rest_step = h->rest_step > 0 ? h->rest_step * 2 : ORCH_REST_MIN_S;
+		if (h->rest_step > ORCH_REST_MAX_S) h->rest_step = ORCH_REST_MAX_S;
+		h->rest_next = now + h->rest_step;
+		return ORCH_REST_NO; /* one real try */
+	}
+	if (h->rest_said) return ORCH_REST_ON;
+	h->rest_said = true;
+	return ORCH_REST_BEGINS;
+}
+
+bool orch_rest_answered(orch_pool *p, const char *name, double now)
+{
+	host_t *h = p && name ? host_get(p, name, false) : NULL;
+	if (!h || h->rest_step <= 0) return false;
+	h->rest_next = now + ORCH_REST_MAX_S;
+	if (h->rest_alive) return false;
+	h->rest_alive = true;
 	return true;
 }
 
