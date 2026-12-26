@@ -14,6 +14,7 @@
 #include "windivert/windivert.h"
 #include "send_lanes.h"
 #include "load_log.h"
+#include "slept.h"
 
 #undef WinDivertRecvEx
 #undef WinDivertSend
@@ -173,18 +174,17 @@ static void load_check(void)
 
 void wn_spent(long *send, long *files, long *names, long *net) { *send = spent_send; *files = spent_files; *names = spent_names; *net = spent_net; }
 
-// the computer slept with a packet in the driver: its clock went on, nobody waited. ms of sleep since a sample made once a second
+// the part of the last wait that was a sleep of the computer, ms (slept.h)
 long wn_slept_ms = 0;
-static long slept_ms(LONGLONG now)
+static long slept_ms(LONGLONG now, LONGLONG stamp)
 {
-	static LONGLONG was_now;
-	static ULONGLONG was_awake;
-	long gone = ticks_ms(now - was_now);
+	static slept_watch w;
+	static LARGE_INTEGER f;
+	if (!f.QuadPart) QueryPerformanceFrequency(&f);
+	int64_t ms = now * 1000 / f.QuadPart; // 64 bits: ticks_ms ends at 24 days
 	ULONGLONG awake;
-	if ((was_now && gone < 1000) || !QueryUnbiasedInterruptTime(&awake)) return 0;
-	long r = was_now ? gone - (long)((awake - was_awake) / 10000) : 0;
-	was_now = now; was_awake = awake;
-	return r > 1000 ? r : 0;
+	if (slept_due(&w, ms) && QueryUnbiasedInterruptTime(&awake)) slept_look(&w, ms, (int64_t)(awake / 10000));
+	return (long)slept_part(&w, ms, stamp * 1000 / f.QuadPart);
 }
 
 static void lag_check(void)
@@ -194,9 +194,7 @@ static void lag_check(void)
 	told_stamp = rcv_addr[0].Timestamp;
 	LONGLONG now = qpc();
 	long late = ticks_ms(now - told_stamp);
-	wn_slept_ms = slept_ms(now);
-	// a sleep longer than the wait of the packet was over before the packet came
-	if (wn_slept_ms > late) wn_slept_ms = 0;
+	wn_slept_ms = slept_ms(now, told_stamp);
 	bool copy = wn_split_is_sniffed(&rcv_addr[0]);
 	if (!copy) load_late(late - wn_slept_ms);
 	if (!wn_lag_hook) return;

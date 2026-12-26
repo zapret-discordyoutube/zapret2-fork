@@ -3528,9 +3528,12 @@ static void engine_lag(long age, long busy, unsigned packets, bool copy)
 	int cpu = -1;
 	if (wn_load_since(age >= ENGINE_LATE_MS, &own, &cpu)) wn_spent(&send, &files, &names, &net);
 	if (age >= 500 && judge_from_ms < now + (age < 4000 ? (uint64_t)age : 4000)) judge_from_ms = now + (age < 4000 ? (uint64_t)age : 4000);
-	if (age >= ENGINE_LATE_MS && age - wn_slept_ms < ENGINE_LATE_MS)
+	if (age >= ENGINE_LATE_MS && wn_slept_ms)
+	{
 		DLOG("orchestra: the computer slept for %ld ms\n", wn_slept_ms);
-	else if (age >= ENGINE_LATE_MS)
+		age -= wn_slept_ms; /* what is left is a wait of the packets */
+	}
+	if (age >= ENGINE_LATE_MS)
 	{
 		/* a late copy of a download says little: the traffic itself went on. A packet that really waited goes first */
 		bool worse = !worst.times || (copy == worst.copy ? age > worst.age : worst.copy);
