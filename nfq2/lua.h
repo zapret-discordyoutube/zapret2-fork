@@ -43,6 +43,7 @@
 void desync_instance(const char *func, unsigned int dp_n, unsigned int func_n, char *instance, size_t inst_size);
 
 bool lua_test_init_script_files(void);
+void lua_read_init_script_files(void);
 void lua_req_quit(void);
 bool lua_init(void);
 void lua_shutdown(void);

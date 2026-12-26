@@ -4187,12 +4187,84 @@ bool lua_test_init_script_files(void)
 	return true;
 }
 
+/* the texts of --lua-init files, read once at the start (winnative: orch_engine.c, __wrap_win_sandbox). They run later, and on some
+ * computers a second opening is refused (user report 2026-12-26: Kaspersky, a folder on F:) */
+static struct lua_text { struct lua_text *next; char *name, *buf; size_t size; } *lua_texts;
+static void lua_texts_free(void)
+{
+	struct lua_text *t;
+	while ((t = lua_texts))
+	{
+		lua_texts = t->next;
+		free(t->name); free(t->buf); free(t);
+	}
+}
+void lua_read_init_script_files(void)
+{
+	struct str_list *str;
+	lua_texts_free();
+	LIST_FOREACH(str, &params.lua_init_scripts, next)
+	{
+		bool b_gzip, ok = false;
+		char fname[PATH_MAX];
+		struct lua_text *t;
+		FILE *F;
+
+		if (str->str[0]!='@' || !lua_file_open_test(str->str+1, &b_gzip, fname) || !(t = calloc(1, sizeof(*t)))) continue;
+		if ((F = fopen(fname, "rb")))
+		{
+			if (b_gzip)
+				ok = z_readfile(F, &t->buf, &t->size, 0) == Z_STREAM_END;
+			else
+			{
+				size_t room = 0, rd;
+				for (ok = true;;)
+				{
+					if (t->size == room)
+					{
+						char *p = realloc(t->buf, room += 65536);
+						if (!p) { ok = false; break; }
+						t->buf = p;
+					}
+					if (!(rd = fread(t->buf + t->size, 1, room - t->size, F))) break;
+					t->size += rd;
+				}
+				ok = ok && !ferror(F);
+			}
+			fclose(F);
+		}
+		// an error here is not the last word: the file is tried again when it has to run, and that error is told
+		if (!ok || !(t->name = strdup(str->str+1)))
+		{
+			free(t->buf); free(t);
+			continue;
+		}
+		t->next = lua_texts;
+		lua_texts = t;
+	}
+}
+static int lua_run_text(lua_State *L, const char *name, const char *buf, size_t size)
+{
+	char chunk[PATH_MAX+1];
+	int r;
+	snprintf(chunk, sizeof(chunk), "@%s", name); // "@" : errors name the file and the line, like luaL_dofile
+	r = luaL_loadbuffer(L, buf, size, chunk);
+	return r ? r : lua_pcall(L, 0, LUA_MULTRET, 0);
+}
+
+/* an error is returned with its text on the stack, like luaL_dofile does. luaL_error has nobody to catch it here : the engine
+ * died with 0xE24C4A02 and no word about the file (user report 2026-12-26, 22.0.1.124) */
 static int luaL_doZfile(lua_State *L, const char *filename)
 {
 	bool b_gzip;
 	char fname[PATH_MAX];
+	for (struct lua_text *t = lua_texts; t; t = t->next)
+		if (!strcmp(t->name, filename)) return lua_run_text(L, filename, t->buf, t->size);
 	if (!lua_file_open_test(filename, &b_gzip, fname))
-		luaL_error(L, "could not open lua file '%s' or '%s.gz'", filename, filename);
+	{
+		lua_pushfstring(L, "could not open lua file '%s' or '%s.gz' : %s", filename, filename, strerror(errno));
+		return LUA_ERRFILE;
+	}
 	if (b_gzip)
 	{
 		size_t size;
@@ -4200,14 +4272,19 @@ static int luaL_doZfile(lua_State *L, const char *filename)
 		int r;
 		FILE *F = fopen(fname, "rb");
 		if (!F)
-			luaL_error(L, "could not open lua file '%s'", fname);
+		{
+			lua_pushfstring(L, "could not open lua file '%s' : %s", fname, strerror(errno));
+			return LUA_ERRFILE;
+		}
 		r = z_readfile(F, &buf, &size, 0);
 		fclose(F);
 		if (r != Z_STREAM_END)
-			luaL_error(L, "could not unzip lua file '%s'", fname);
-		r = luaL_loadbuffer(L, buf, size, fname);
+		{
+			lua_pushfstring(L, "could not unzip lua file '%s'", fname);
+			return LUA_ERRFILE;
+		}
+		r = lua_run_text(L, fname, buf, size);
 		free(buf);
-		if (!r) r=lua_pcall(L, 0, LUA_MULTRET, 0);
 		return r;
 	}
 	else
@@ -4791,6 +4868,7 @@ bool lua_init(void)
 	lua_init_static_modules();
 	lua_init_mt();
 	if (!lua_init_scripts()) goto err;
+	lua_texts_free();
 	if (!lua_desync_functions_exist()) goto err;
 
 	LUA_STACK_GUARD_LEAVE(params.L,0)
