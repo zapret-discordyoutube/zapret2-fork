@@ -173,7 +173,7 @@ $TRIPLE-clang $CFLAGS -static -Wl,--gc-sections -Wl,--nxcompat -Wl,--dynamicbase
 # the engine keeps its administrator rights (owner's decision 2026-12-27, __wrap_win_sandbox in orch_engine.c). Only upstream's
 # LowMandatoryLevel calls SetTokenInformation: when it is in the program, an update from upstream gives the rights up again
 IMPORTS=$("$WN_TOOLCHAIN/bin/llvm-readobj" --coff-imports "$OUT/$EXE")
-if grep -q 'Symbol: SetTokenInformation' <<< "$IMPORTS"; then
+if echo "$IMPORTS" | grep -q 'Symbol: SetTokenInformation'; then
 	echo "ERROR: $EXE gives up its administrator rights again (win_sandbox / LowMandatoryLevel of upstream). See orch_engine.c, __wrap_win_sandbox" >&2
 	rm -f "$OUT/$EXE"
 	exit 1
