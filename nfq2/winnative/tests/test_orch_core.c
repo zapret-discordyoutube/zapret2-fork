@@ -1500,9 +1500,15 @@ static void test_a_dead_video_server_is_left(void)
 	CHECK(orch_ask_due(&a, w, w + 8100) && orch_ask_due(&a, w, w + 9200) && !orch_ask_dead(&a, w, w + 12000)); /* it was heard on this request */
 	memset(&a, 0, sizeof(a));
 	CHECK(orch_ask_due(&a, w, w + 1600) && !orch_ask_dead(&a, w, w + 4000)); /* one question may be lost */
+	/* reports 27.12.2026: one stream and nothing else open, so no other server is heard: three questions instead of two, not 21 s */
+	CHECK(orch_ask_due(&a, w, w + 2700) && orch_ask_gone(&a, w, w + 4000, true) && !orch_ask_gone(&a, w, w + 7000, false));
+	CHECK(orch_ask_due(&a, w, w + 7800) && !orch_ask_gone(&a, w, w + 8000, false) && orch_ask_gone(&a, w, w + 8800, false));
+	orch_ask_said(&a, 5000, 1700, 5000, 1700, w + 8900);
+	CHECK(!orch_ask_gone(&a, w, w + 10000, false));        /* it has the request: a live stream waits for its next piece */
 	/* ZAP-0488 2026-12-26: 2.0-4.4 s for every silent server, the usual first answer of that line 0.38 s */
-	CHECK(orch_video_silent_ms(0) == 1200 && orch_video_silent_ms(380) == 1200);
-	CHECK(orch_video_silent_ms(550) == 1650 && orch_video_silent_ms(3000) == 2000);
+	CHECK(orch_video_silent_ms(0, true) == 1200 && orch_video_silent_ms(380, true) == 1200);
+	CHECK(orch_video_silent_ms(550, true) == 1650 && orch_video_silent_ms(3000, true) == 2000);
+	CHECK(orch_video_silent_ms(380, false) == 2500 && orch_video_silent_ms(3000, false) == 2500); /* nobody else is heard: 4-5 s before */
 }
 
 /* user log ZAP-1995 2026-12-22: two early probes of Windows (0.0-0.1 s) were taken for a blocked site */

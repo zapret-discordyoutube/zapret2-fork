@@ -1787,9 +1787,15 @@ bool orch_ask_dead(const orch_ask *a, uint64_t t_wait, uint64_t ms)
 		ms - a->t_sent >= ORCH_ASK_AGAIN_MS;
 }
 
-int orch_video_silent_ms(double mean)
+bool orch_ask_gone(const orch_ask *a, uint64_t t_wait, uint64_t ms, bool line_lives)
+{
+	return orch_ask_dead(a, t_wait, ms) && (line_lives || a->unanswered >= ORCH_ASK_ALONE);
+}
+
+int orch_video_silent_ms(double mean, bool line_lives)
 {
 	double ms = 3 * mean;
+	if (!line_lives) return ORCH_VIDEO_SILENT_ALONE_MS;
 	return ms < ORCH_VIDEO_SILENT_MIN_MS ? ORCH_VIDEO_SILENT_MIN_MS : ms > ORCH_VIDEO_SILENT_MAX_MS ? ORCH_VIDEO_SILENT_MAX_MS : (int)ms;
 }
 

@@ -342,6 +342,10 @@ BOOL wn_split_recv(HANDLE handle, VOID *pPacket, UINT packetLen, UINT *pRecvLen,
 	return FALSE;
 }
 
+/* the wait for packets ran out: nothing comes. The orchestrator decides by time ("silent for 2.5 s"), and it looked at the clock only
+ * when a packet came (orch_engine.c, idle_tick) */
+void (*wn_idle_hook)(void);
+
 DWORD wn_split_wait(HANDLE h, DWORD ms)
 {
 	if (pending && caller_ovl && h == caller_ovl->hEvent)
@@ -349,6 +353,7 @@ DWORD wn_split_wait(HANDLE h, DWORD ms)
 		HANDLE hs[2] = { ev_main, ev_q };
 		DWORD r = WaitForMultipleObjects(2, hs, FALSE, ms);
 		if (r != WAIT_TIMEOUT) wn_batch_handed();
+		else if (wn_idle_hook) wn_idle_hook();
 		return r == WAIT_TIMEOUT ? WAIT_TIMEOUT : r == WAIT_FAILED ? WAIT_FAILED : WAIT_OBJECT_0;
 	}
 	return WaitForSingleObject(h, ms);

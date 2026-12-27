@@ -203,12 +203,20 @@ bool orch_ask_held(const orch_ask *a, uint64_t t_wait);
  * piece is of no use. Reports of 24-26.12.2026, requests that waited past 4 s: 1869 of those that never got an answer were such and
  * 96 of those that did (1585 of these said "I have it"). Each cost the film 21 s. Only for a line that lives (the engine looks) */
 bool orch_ask_dead(const orch_ask *a, uint64_t t_wait, uint64_t ms);
+/* the same with no other server heard meanwhile: a person who watches one stream has no other connection, so nothing shows that the
+ * line lives. Then three questions have to stay unanswered (about 9 s). Reports of 22.0.1.128-134, 27.12.2026: half of the dead
+ * servers still cost 21 s for want of a witness; of those that were silent past 8 s 675 never answered and some 23 did */
+#define ORCH_ASK_ALONE 3
+bool orch_ask_gone(const orch_ask *a, uint64_t t_wait, uint64_t ms, bool line_lives);
 /* how long a video server may keep silent after the hello, ms. mean: its usual first answer on this line, 0 unknown. Reports of
  * 25-26.12.2026: 13 346 far servers with a small window answered in 0.34 s (half) and 0.97 s (99 of 100), 0.16 % later than 1.5 s;
  * a silent one cost a live stream 2.8 s, more than its player has in store (ZAP-0488 2026-12-26: "lags every couple of minutes") */
 #define ORCH_VIDEO_SILENT_MIN_MS 1200
 #define ORCH_VIDEO_SILENT_MAX_MS 2000
-int orch_video_silent_ms(double mean);
+/* no other server is heard: the line itself may have stopped, so a little longer, but not the usual 4 s. Reports of 27.12.2026: up to
+ * one silent video server in eight (1048 of 8363) was waited for 4-5 s, mostly when one stream was all the person had open */
+#define ORCH_VIDEO_SILENT_ALONE_MS 2500
+int orch_video_silent_ms(double mean, bool line_lives);
 /* the service channel of a Discord call (a websocket to *.discord.media): Discord says "I am here" every 13.75 s and is always
  * answered at once. It was judged by the first answer, 0.1 s after the start, and never looked at again. Automatic reports
  * 2026-12-20..22: calls with up to 50 new channels in 10 minutes, each one a "success" of "pass", nobody heard in the call

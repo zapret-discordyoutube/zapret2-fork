@@ -317,9 +317,10 @@ static uint64_t now_ms(void)
  * owner's PC 2026-12-22, a stop of 1.7 s: "QUIC stuck" for the video servers, and QUIC was off there for two minutes.
  * the verdicts that need time wait until the queue is read, and then as long again as the engine stood */
 static uint64_t judge_from_ms;
+static bool idle_now; /* no packet waits (idle_tick): the last one is old, the engine is not late */
 static bool engine_behind(void)
 {
-	return wn_batch_age_ms() >= ENGINE_LATE_MS || now_ms() < judge_from_ms;
+	return (!idle_now && wn_batch_age_ms() >= ENGINE_LATE_MS) || now_ms() < judge_from_ms;
 }
 
 /* why the last outcome was decided : goes into the event, the program shows it in its log */
@@ -367,6 +368,7 @@ static bool report_refused;
 size_t wn_make_ask(const uint8_t *head, size_t head_len, uint32_t end, uint8_t last, uint8_t *out, size_t cap);
 void wn_send_out(const uint8_t *pkt, size_t len, unsigned idx, unsigned sub);
 extern bool wn_split_asks; /* split.c: the answers to the questions are seen */
+extern void (*wn_idle_hook)(void); /* split.c: the wait for packets ran out */
 static int report_alert; /* the code of the server's TLS alert (RFC 8446 6.2), 0 none */
 
 static bool is_video_site(const char *host)
@@ -487,8 +489,8 @@ static uint64_t video_until;     /* a hello to a video server may be unanswered 
 static bool small_window(const oconn *c) { return !strncmp(orch_strategy_id(c->op->pool, c->strat), "wssize", 6); }
 static uint64_t silence_enough(const oconn *c, uint64_t ms)
 {
-	return has_spare_servers(c) && ms - c->t_out_ms < QUIET_MS && heard_between(c->ip, c->t_out_ms + 500, ms + HEARD_STEP_MS)
-		? (uint64_t)orch_video_silent_ms(video_first_ms[small_window(c)]) : QUIET_MS;
+	return has_spare_servers(c) ? (uint64_t)orch_video_silent_ms(video_first_ms[small_window(c)],
+		heard_between(c->ip, c->t_out_ms + 500, ms + HEARD_STEP_MS)) : QUIET_MS;
 }
 
 static void json_str(char *dst, size_t size, const char *s);
@@ -554,8 +556,8 @@ static bool asked_in_vain(const oconn *c, uint64_t ms)
 	/* a file is being sent: the server answers when it has all of it. The engine follows only the first packets of the client
 	 * and took the rest of the upload for silence */
 	if (address_busy(c)) return false;
-	/* a video server that does not even answer the questions about it, while others are heard */
-	if (is_video_site(c->host) && orch_ask_dead(&c->ask, c->t_wait_ms, ms) && heard_between(c->ip, c->t_wait_ms + 1000, ms)) return true;
+	/* a video server that does not even answer the questions about it, while others are heard or for longer */
+	if (is_video_site(c->host) && orch_ask_gone(&c->ask, c->t_wait_ms, ms, heard_between(c->ip, c->t_wait_ms + 1000, ms))) return true;
 	if (c->reqs)
 	{
 		orch_host_stat(c->op->pool, c->host, c->strat, now_wall(), &ok, &fail);
@@ -744,6 +746,13 @@ static void on_event(void *ud, const orch_event *ev)
 		/* what the server said when it was asked (ask_server), and after how long: "said" is why the answer is late */
 		if (c->ask.sent && (ev->kind != ORCH_EV_SUCCESS || c->held_ms >= 2000) && len > 0 && (size_t)len < sizeof(line))
 			len += snprintf(line + len, sizeof(line) - len, ",\"asked\":%d,\"said\":\"%s\",\"said_ms\":%u,\"missing\":%u", c->ask.sent, ask_word(&c->ask), c->ask.rtt_ms, c->ask.missing);
+		/* it waited and was never asked: why (the client had closed its side, or its last packet was not kept). And no other server
+		 * was heard meanwhile: the wait was longer for that (orch_ask_gone) */
+		if (ev->kind == ORCH_EV_FAIL && c->reqs && c->t_wait_ms && !c->udp && now - c->t_wait_ms >= QUIET_MS && len > 0 && (size_t)len < sizeof(line))
+		{
+			if (!c->ask.sent) len += snprintf(line + len, sizeof(line) - len, ",\"unasked\":\"%s\"", c->client_fin ? "left" : !c->ask_len ? "no_packet" : "late");
+			else if (!heard_between(c->ip, c->t_wait_ms + 1000, now)) len += snprintf(line + len, sizeof(line) - len, ",\"alone\":1");
+		}
 		if (c->gap_ms >= 700 && len > 0 && (size_t)len < sizeof(line))
 			len += snprintf(line + len, sizeof(line) - len, ",\"gap\":%u", c->gap_ms);
 		if (c->idle_ms >= 500 && len > 0 && (size_t)len < sizeof(line))
@@ -3257,9 +3266,11 @@ static void video_tick(void)
 			conn_finish(c, false, "silent");
 }
 
+static uint64_t purge_ms; /* the last look at the clock */
 static void purge(time_t now)
 {
 	oconn *c, *tmp;
+	purge_ms = now_ms();
 	if (video_until) video_tick();
 	if (now - last_snapshot >= 10)
 	{
@@ -3373,6 +3384,21 @@ static void purge(time_t now)
 			HASH_DEL(conns, c);
 			conn_free(c);
 		}
+}
+
+/* nothing comes: the decisions that need time are taken all the same. They were taken only when a packet came, so a person with one
+ * stream open waited 4-6 s for a silent video server instead of 1.2-2.5 s, and a dead one was not even asked (win10 and reports of
+ * 22.0.1.128-134, 27.12.2026: 140 of 854 waits of 15 s and more without a question). The upstream's wait ends every 50 ms
+ * anyway. A long pause between two looks means that the computer slept or stood: that is no silence of the sites */
+#define IDLE_LOOK_MS 100
+static void idle_tick(void)
+{
+	uint64_t ms = now_ms(), gap = ms - purge_ms;
+	if (idle_now || !conns || gap < IDLE_LOOK_MS) return;
+	if (purge_ms && gap >= 2000 && judge_from_ms < ms + (gap < QUIET_MS ? gap : QUIET_MS)) judge_from_ms = ms + (gap < QUIET_MS ? gap : QUIET_MS);
+	idle_now = true;
+	purge(time(NULL));
+	idle_now = false;
 }
 
 /* the server's address and port, for the log */
@@ -4251,6 +4277,7 @@ bool __wrap_lua_init(void)
 	LIST_FOREACH(dpl, &params.desync_profiles, next) profile_get(&dpl->dp);
 	files_start();
 	own_refresh(); /* Windows lists the adapters in up to 800 ms: not on the first packets */
+	wn_idle_hook = idle_tick;
 	if (events_started) wn_load_hook = engine_load;
 	wn_direct_off_hook = direct_off;
 	wn_direct_back_hook = direct_back;
