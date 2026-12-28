@@ -2049,7 +2049,7 @@ extern void (*wn_direct_off_hook)(unsigned long code);
 static orch_proof direct_proof;
 static orch_book direct_said, direct_busy;
 extern void (*wn_direct_back_hook)(const uint8_t ip[16], double seconds, int why);
-extern void (*wn_direct_slow_hook)(const uint8_t ip[16], unsigned ms, bool back);
+extern void (*wn_direct_slow_hook)(const uint8_t ip[16], unsigned ms, bool back, unsigned stood, bool care);
 
 static bool ip16_of(const char *ip, uint8_t out[16])
 {
@@ -2254,16 +2254,18 @@ static void direct_back(const uint8_t ip[16], double seconds, int why)
 }
 
 /* from the thread of exempt.c. a line a minute at most */
-static void direct_slow(const uint8_t ip[16], unsigned took, bool back)
+static void direct_slow(const uint8_t ip[16], unsigned took, bool back, unsigned stood, bool care)
 {
 	static uint64_t said;
 	static const uint8_t v4[12] = { 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xFF, 0xFF };
 	char text[INET6_ADDRSTRLEN] = "", line[240];
 	uint64_t ms = now_ms();
-	if (said && ms - said < 60000) return;
+	static bool cared;
+	if (said && ms - said < 60000 && care <= cared) return; /* the change is always told */
 	said = ms;
+	cared = care;
 	if (!memcmp(ip, v4, 12)) inet_ntop(AF_INET, ip + 12, text, sizeof(text)); else inet_ntop(AF_INET6, ip, text, sizeof(text));
-	snprintf(line, sizeof(line), "{\"t\":%.0f,\"ev\":\"direct_slow\",\"pool\":\"\",\"host\":\"\",\"strategy\":\"\",\"ok\":0,\"fail\":0,\"n\":0,\"ip\":\"%s\",\"ms\":%u,\"back\":%d}", now_wall(), text, took, back);
+	snprintf(line, sizeof(line), "{\"t\":%.0f,\"ev\":\"direct_slow\",\"pool\":\"\",\"host\":\"\",\"strategy\":\"\",\"ok\":0,\"fail\":0,\"n\":0,\"ip\":\"%s\",\"ms\":%u,\"back\":%d,\"stood\":%u,\"care\":%d}", now_wall(), text, took, back, stood, care);
 	orch_events_put(line);
 }
 

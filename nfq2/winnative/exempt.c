@@ -34,6 +34,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include "orchestra/orch_direct.h"
+#include "stood.h"
 
 // not in the headers of mingw: outgoing and incoming packets, IPv4 and IPv6, and WinDivert's sublayers there (sys/windivert.c)
 static const GUID LAYER[4] = {
@@ -58,11 +59,16 @@ static bool told_code, told_others;
 // an address is back in the engine: how long it was away, why (orch_direct_why). from the worker thread
 void (*wn_direct_back_hook)(const uint8_t ip[16], double seconds, int why) = NULL;
 // Windows took this long to accept the filter. While the processor of the network card is busy to the last percent no filter gets
-// in, the transfer stays in the engine all that time (win10 2026-12-26, 115 MB/s down and 37 up). from the worker thread
-void (*wn_direct_slow_hook)(const uint8_t ip[16], unsigned ms, bool back) = NULL;
+// in, the transfer stays in the engine all that time (win10 2026-12-26, 115 MB/s down and 37 up). stood: the longest time the
+// packets stood meanwhile (stood.h), care: slow_here stays on. from the worker thread
+void (*wn_direct_slow_hook)(const uint8_t ip[16], unsigned ms, bool back, unsigned stood, bool care) = NULL;
+extern stood_watch wn_stood; // batch.c
+int64_t wn_clock_ms(int64_t ticks);
 #define SLOW_MS 1000
 #define PAUSE_MS 3000
-static volatile LONG slow_here; // Windows was slow to put or take a filter since the start: here it is asked late and never under a full load
+// the network stood while Windows was slow to put or take a filter: until the restart it is asked late and never under a full load.
+// Also on while the last slow answer is not judged yet
+static volatile LONG slow_here;
 bool wn_direct_slow_here(void) { return slow_here; }
 
 // ---- which addresses are heavy: every packet the engine gets, and every copy of the sniffing thread (split.c) ----
@@ -362,13 +368,25 @@ static DWORD WINAPI worker_main(LPVOID arg)
 	ULONGLONG looked = 0;
 	bool others = false;
 	int stuck = 0;
+	struct { bool wait, sure, back; unsigned took; uint8_t ip[16]; } slowly = { .sure = slow_here };
 	(void)arg;
 	SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL); // a new connection waits for its address to come back
 	while (running == 1)
 	{
 		int have;
-		WaitForSingleObject(wake, 1000); // and once a second from wn_heat_packet
+		WaitForSingleObject(wake, slowly.wait ? STOOD_AFTER_MS : 1000); // and once a second from wn_heat_packet
 		if (running != 1) break;
+		if (slowly.wait && stood_due(&wn_stood, wn_clock_ms(0)))
+		{
+			int64_t stood = stood_verdict(&wn_stood);
+			slowly.wait = false;
+			if (stood >= STOOD_MS) slowly.sure = true;
+			InterlockedExchange(&slow_here, slowly.sure);
+			EnterCriticalSection(&cs);
+			table.slow = slowly.sure;
+			LeaveCriticalSection(&cs);
+			if (wn_direct_slow_hook) wn_direct_slow_hook(slowly.ip, slowly.took, slowly.back, (unsigned)stood, slowly.sure);
+		}
 		downloads_look();
 		for (;;)
 		{
@@ -383,6 +401,7 @@ static DWORD WINAPI worker_main(LPVOID arg)
 			if (i < 0) break;
 			bool ok, slow = false;
 			DWORD r = 0;
+			stood_begin(&wn_stood, wn_clock_ms(0), slowly.wait);
 			if (add)
 			{
 				if (!looked || now - looked >= OTHERS_EVERY_MS) { others = others_use_windivert(); looked = now; }
@@ -392,11 +411,14 @@ static DWORD WINAPI worker_main(LPVOID arg)
 			}
 			else ok = !(r = filters_delete(id));
 			ULONGLONG took = GetTickCount64() - now;
+			stood_end(&wn_stood, wn_clock_ms(0));
 			if (took >= SLOW_MS)
 			{
 				InterlockedExchange(&slow_here, 1);
-				if (wn_direct_slow_hook) wn_direct_slow_hook(ip, (unsigned)took, !add);
+				if (!slowly.wait || took > slowly.took) { slowly.took = (unsigned)took; slowly.back = !add; memcpy(slowly.ip, ip, 16); }
+				slowly.wait = true;
 			}
+			else if (!slowly.wait) wn_stood.from = 0;
 			/* the processor of the network card is full: the filter got in when the load was nearly over (9-12 s, win10 2026-12-26).
 			 * Asking for the next address now would only make Windows wait again */
 			slow = took >= PAUSE_MS;

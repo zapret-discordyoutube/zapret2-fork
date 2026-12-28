@@ -15,6 +15,7 @@
 #include "send_lanes.h"
 #include "load_log.h"
 #include "slept.h"
+#include "stood.h"
 
 #undef WinDivertRecvEx
 #undef WinDivertSend
@@ -69,6 +70,14 @@ static long ticks_ms(LONGLONG d)
 	static LARGE_INTEGER f;
 	if (!f.QuadPart) QueryPerformanceFrequency(&f);
 	return d <= 0 ? 0 : (long)(d * 1000 / f.QuadPart);
+}
+
+// the clock of the packets in ms, 64 bits: ticks_ms ends at 24 days. 0 = now
+int64_t wn_clock_ms(int64_t ticks)
+{
+	LARGE_INTEGER f;
+	QueryPerformanceFrequency(&f);
+	return (ticks ? ticks : qpc()) * 1000 / f.QuadPart;
 }
 
 long wn_batch_age_ms(void)
@@ -179,6 +188,7 @@ void wn_spent(long *send, long *files, long *names, long *net) { *send = spent_s
 
 // the part of the last wait that was a sleep of the computer, ms (slept.h)
 long wn_slept_ms = 0;
+stood_watch wn_stood; // a slow answer of Windows about a filter (exempt.c)
 static long slept_ms(LONGLONG now, LONGLONG stamp)
 {
 	static slept_watch w;
@@ -199,7 +209,20 @@ static void lag_check(void)
 	long late = ticks_ms(now - told_stamp);
 	wn_slept_ms = slept_ms(now, told_stamp);
 	bool copy = wn_split_is_sniffed(&rcv_addr[0]);
-	if (!copy) load_late(late - wn_slept_ms);
+	if (!copy)
+	{
+		load_late(late - wn_slept_ms);
+		int64_t stamp = wn_clock_ms(told_stamp);
+		stood_bulk(&wn_stood, stamp, stamp + late - wn_slept_ms);
+	}
+	// every packet of the bulk while Windows is slow with a filter: the stop may lie inside it. else the last one is enough
+	unsigned all = 0;
+	while (all < rcv_addr_count && rcv_addr[all].Timestamp >= told_stamp) all++;
+	for (unsigned i = wn_stood.from ? 0 : all; i < all; i++)
+		if (!rcv_addr[i].Outbound) stood_in(&wn_stood, copy, wn_clock_ms(rcv_addr[i].Timestamp));
+	if (!wn_stood.from)
+		for (unsigned i = all; i-- > 0;)
+			if (!rcv_addr[i].Outbound) { stood_in(&wn_stood, copy, wn_clock_ms(rcv_addr[i].Timestamp)); break; }
 	if (!wn_lag_hook) return;
 	unsigned n = 0;
 	while (n < rcv_addr_count && rcv_addr[n].Timestamp >= told_stamp) n++;
