@@ -1176,11 +1176,27 @@ static void files_start(void)
 	if (!pthread_create(&th, NULL, files_main, NULL)) { pthread_detach(th); files_run = true; }
 }
 
+/* Windows was slow to say whose a connection is, and the engine went on without the answer: said once a minute at most */
+bool wn_ask_slow(unsigned *ms, unsigned *n); /* applist_fast.c */
+unsigned wn_memory_load(void); /* batch.c */
+static void asks_say(time_t now)
+{
+	static time_t said;
+	unsigned ms, n;
+	char line[200];
+	if ((said && now - said < 60) || !wn_ask_slow(&ms, &n) || ms < 100) return;
+	said = now;
+	snprintf(line, sizeof(line), "{\"t\":%.0f,\"ev\":\"ask_slow\",\"pool\":\"\",\"host\":\"\",\"strategy\":\"\",\"ok\":0,\"fail\":0,\"n\":%u,\"ms\":%u,\"ram\":%u}", now_wall(), n, ms, wn_memory_load());
+	DLOG("orchestra: %s\n", line);
+	orch_events_put(line);
+}
+
 /* with every new connection */
 static void files_refresh(void)
 {
 	time_t now = time(NULL);
 	unsigned ask = 0;
+	asks_say(now);
 	if (!files_run) return;
 	if (closed_path[0] && now - closed_checked >= 2) { closed_checked = now; ask |= FILE_CLOSED; }
 	if (hints_path[0] && now - hints_checked >= 30) { hints_checked = now; ask |= FILE_HINTS; }
@@ -1650,13 +1666,64 @@ static void own_refresh(void)
 
 /* ---- a VPN tunnel (orch_core.h orch_tunnels) ----
  * what Windows said about an adapter is kept for a minute (a number is given anew after its adapter is gone), for a second
- * when it knows none. the names stay in the slot: tunnel_over is said when the adapter is already gone */
+ * when it knows none. the names stay in the slot: tunnel_over is said when the adapter is already gone.
+ * a thread of its own asks: Windows answers in 0.1 ms, but on a busy computer in 0.2 s (users' reports .143, .144), and every
+ * packet waited for that. the engine waits for a new adapter 10 ms at most, an old one keeps its old answer meanwhile */
 #define ADAPTERS_MAX 16
 #define ADAPTERS_S 60
+#define ADAPTER_WAIT_MS 10
 static struct { unsigned idx; time_t at; bool known; struct wn_adapter a; } adapters[ADAPTERS_MAX];
 static orch_tunnels tunnels;
+static SRWLOCK net_lock = SRWLOCK_INIT;
+static CONDITION_VARIABLE net_want = CONDITION_VARIABLE_INIT, net_done = CONDITION_VARIABLE_INIT;
+static struct { unsigned idx; volatile bool asked, ready; bool known; struct wn_adapter a; } net_q; /* one question at a time */
+static bool net_runs;
 
 extern long long wn_net_ticks; /* batch.c */
+
+static void *net_main(void *arg)
+{
+	(void)arg;
+	AcquireSRWLockExclusive(&net_lock);
+	for (;;)
+	{
+		if (!net_q.asked || net_q.ready) { SleepConditionVariableSRW(&net_want, &net_lock, INFINITE, 0); continue; }
+		unsigned idx = net_q.idx;
+		struct wn_adapter a;
+		ReleaseSRWLockExclusive(&net_lock);
+		memset(&a, 0, sizeof(a));
+		bool known = wn_adapter_get(idx, &a);
+		AcquireSRWLockExclusive(&net_lock);
+		net_q.known = known;
+		net_q.a = a;
+		net_q.ready = true;
+		WakeAllConditionVariable(&net_done);
+	}
+	return NULL;
+}
+
+/* before the first packet */
+static void net_start(void)
+{
+	pthread_t th;
+	if (net_runs || pthread_create(&th, NULL, net_main, NULL)) return;
+	pthread_detach(th);
+	net_runs = true;
+}
+
+/* under net_lock: the finished answer goes into its slot */
+static void net_take(void)
+{
+	if (!net_q.ready) return;
+	for (int i = 0; i < ADAPTERS_MAX; i++)
+	{
+		if (adapters[i].idx != net_q.idx) continue;
+		adapters[i].known = net_q.known;
+		if (net_q.known) adapters[i].a = net_q.a;
+	}
+	net_q.asked = net_q.ready = false;
+}
+
 static const struct wn_adapter *adapter_of(unsigned idx, bool gone_too)
 {
 	time_t now = time(NULL);
@@ -1672,12 +1739,32 @@ static const struct wn_adapter *adapter_of(unsigned idx, bool gone_too)
 		adapters[slot].idx = idx;
 	}
 	time_t age = now - adapters[slot].at;
-	if (!adapters[slot].at || age < 0 || age >= (adapters[slot].known ? ADAPTERS_S : 1))
+	bool old = !adapters[slot].at || age < 0 || age >= (adapters[slot].known ? ADAPTERS_S : 1);
+	if (net_q.ready || (old && !net_q.asked))
 	{
-		adapters[slot].at = now;
 		LARGE_INTEGER a, b;
 		QueryPerformanceCounter(&a);
-		adapters[slot].known = wn_adapter_get(idx, &adapters[slot].a);
+		AcquireSRWLockExclusive(&net_lock);
+		net_take();
+		if (old && !net_runs)
+		{
+			adapters[slot].at = now;
+			adapters[slot].known = wn_adapter_get(idx, &adapters[slot].a);
+		}
+		else if (old && !net_q.asked)
+		{
+			bool first = !adapters[slot].at;
+			adapters[slot].at = now;
+			net_q.idx = idx;
+			net_q.asked = true;
+			WakeConditionVariable(&net_want);
+			if (first)
+			{
+				if (!net_q.ready) SleepConditionVariableSRW(&net_done, &net_lock, ADAPTER_WAIT_MS, 0);
+				net_take();
+			}
+		}
+		ReleaseSRWLockExclusive(&net_lock);
 		QueryPerformanceCounter(&b);
 		wn_net_ticks += b.QuadPart - a.QuadPart;
 	}
@@ -3660,8 +3747,8 @@ static uint64_t now_us(void)
 
 bool wn_load_since(bool want, long *own, int *cpu); /* batch.c */
 void wn_spent(long *send, long *files, long *names, long *net);
+extern unsigned wn_page_faults;
 long wn_look_longest(void); /* fast.c */
-unsigned wn_memory_load(void); /* batch.c */
 
 extern long wn_slept_ms; /* batch.c */
 uint64_t wn_split_lost(void); /* split.c */
@@ -3681,7 +3768,7 @@ static const char *watch_json(char *dst, size_t size, unsigned secs)
 
 static void engine_lag(long age, long busy, unsigned packets, bool copy)
 {
-	static struct { long age, busy, orch, own, send, files, names, net; unsigned packets; int fresh, times, cpu; bool copy; } worst;
+	static struct { long age, busy, orch, own, send, files, names, net; unsigned packets, faults; int fresh, times, cpu; bool copy; } worst;
 	static uint64_t said;
 	long orch = (long)(orch_us / 1000);
 	int fresh = orch_fresh;
@@ -3702,15 +3789,16 @@ static void engine_lag(long age, long busy, unsigned packets, bool copy)
 		/* a late copy of a download says little: the traffic itself went on. A packet that really waited goes first */
 		bool worse = !worst.times || (copy == worst.copy ? age > worst.age : worst.copy);
 		worst.times++;
-		if (worse) { worst.age = age; worst.copy = copy; worst.busy = busy; worst.orch = orch; worst.packets = packets; worst.fresh = fresh; worst.own = own; worst.cpu = cpu; worst.send = send; worst.files = files; worst.names = names; worst.net = net; }
+		if (worse) { worst.age = age; worst.copy = copy; worst.busy = busy; worst.orch = orch; worst.packets = packets; worst.fresh = fresh; worst.own = own; worst.cpu = cpu; worst.send = send; worst.files = files; worst.names = names; worst.net = net; worst.faults = wn_page_faults; }
 	}
 	if (!worst.times || (said && now - said < 10000)) return;
 	char line[1000], seen[360];
 	/* "names": the search for the program of a connection, "net": the questions about network adapters,
-	 * "disk": the longest look at a list file (a thread of its own waits for it), "ram": how full the memory is, percent */
-	snprintf(line, sizeof(line), "{\"t\":%.0f,\"ev\":\"lag\",\"pool\":\"\",\"host\":\"\",\"strategy\":\"\",\"ok\":0,\"fail\":0,\"n\":%d,\"ms\":%ld,\"busy\":%ld,\"orch\":%ld,\"packets\":%u,\"fresh\":%d,\"own\":%ld,\"cpu\":%d,\"send\":%ld,\"files\":%ld,\"names\":%ld,\"net\":%ld,\"disk\":%ld,\"ram\":%u,\"copy\":%d%s}",
+	 * "disk": the longest look at a list file (a thread of its own waits for it), "ram": how full the memory is, percent,
+	 * "faults": pages of the engine Windows had to give back meanwhile */
+	snprintf(line, sizeof(line), "{\"t\":%.0f,\"ev\":\"lag\",\"pool\":\"\",\"host\":\"\",\"strategy\":\"\",\"ok\":0,\"fail\":0,\"n\":%d,\"ms\":%ld,\"busy\":%ld,\"orch\":%ld,\"packets\":%u,\"fresh\":%d,\"own\":%ld,\"cpu\":%d,\"send\":%ld,\"files\":%ld,\"names\":%ld,\"net\":%ld,\"disk\":%ld,\"ram\":%u,\"faults\":%u,\"copy\":%d%s}",
 		now_wall(), worst.times, worst.age, worst.busy, worst.orch, worst.packets, worst.fresh, worst.own, worst.cpu, worst.send, worst.files, worst.names, worst.net,
-		wn_look_longest(), wn_memory_load(), worst.copy ? 1 : 0, watch_json(seen, sizeof(seen), said && now - said < 20000 ? 10 : (unsigned)(worst.age / 1000) + 2));
+		wn_look_longest(), wn_memory_load(), worst.faults, worst.copy ? 1 : 0, watch_json(seen, sizeof(seen), said && now - said < 20000 ? 10 : (unsigned)(worst.age / 1000) + 2));
 	DLOG("orchestra: %s\n", line);
 	orch_events_put(line);
 	memset(&worst, 0, sizeof(worst));
@@ -3767,6 +3855,14 @@ static void orch_packet(oprofile *op, const t_lua_desync_context *ctx)
 	}
 	*last = pos->pcounter;
 	c->seen = time(NULL);
+#if HAS_APPLIST == 1
+	/* Windows told the program too late for the first packet (applist_fast.c) */
+	if (!c->app[0] && ct->process_name && c->host[0])
+	{
+		snprintf(c->app, sizeof(c->app), "%s", ct->process_name);
+		if (app_is_quiet(c->app)) c->quiet = true;
+	}
+#endif
 	if (in && dis->len_payload && !op->voice) t_alive_ms = now_ms();
 	if (in && dis->len_payload && dis->tcp && !c->heard && c->host[0])
 	{
@@ -4279,6 +4375,7 @@ bool __wrap_lua_init(void)
 	LIST_FOREACH(dpl, &params.desync_profiles, next) profile_get(&dpl->dp);
 	files_start();
 	own_refresh(); /* Windows lists the adapters in up to 800 ms: not on the first packets */
+	net_start();
 	wn_idle_hook = idle_tick;
 	if (events_started) wn_load_hook = engine_load;
 	wn_direct_off_hook = direct_off;

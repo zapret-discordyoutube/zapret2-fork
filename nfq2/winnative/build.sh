@@ -145,7 +145,7 @@ WRAP="-Wl,--wrap=file_mod_signature -Wl,--wrap=append_to_list_file"
 if [ "$WN_ENGINE" = winws2 ]; then
 	$TRIPLE-clang $CFLAGS -Iwindows -c "$W/applist_fast.c" -o "$OBJ/winnative_applist_fast.o"
 	$TRIPLE-clang $CFLAGS -include "$W/compat.h" -I"$W/include" -Iwindows -I. -c "$W/applist_fast_params.c" -o "$OBJ/winnative_applist_fast_params.o"
-	WRAP="$WRAP -Wl,--wrap=desync_instance -Wl,--wrap=app_process_for_conn -Wl,--wrap=app_cleanup -Wl,--wrap=windivert_init"
+	WRAP="$WRAP -Wl,--wrap=desync_instance -Wl,--wrap=app_process_for_conn -Wl,--wrap=app_cleanup -Wl,--wrap=windivert_init -Wl,--wrap=ConntrackPoolFeed"
 	# native orchestrator : choice of the strategy per connection, learning, locks (orchestra/, orch_engine.c)
 	$TRIPLE-clang $CFLAGS -c "$W/orchestra/orch_core.c" -o "$OBJ/winnative_orch_core.o"
 	$TRIPLE-clang $CFLAGS -c "$W/orchestra/orch_stream.c" -o "$OBJ/winnative_orch_stream.o"

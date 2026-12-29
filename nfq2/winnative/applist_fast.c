@@ -15,10 +15,12 @@
 // Anything not in the table (the event has not arrived yet, the SOCKET layer could not be opened, a socket
 // created before winws2 started) goes to the unchanged upstream lookup, so the result is never worse.
 //
+// Neither the engine nor the thread of the socket events asks Windows itself: a thread of its own does (see "questions").
+//
 // The SOCKET layer is opened right after the own WinDivert handle (windivert_init), before the first packet is looked at.
 // So windivert_init is wrapped too, and the handle is opened only if some profile uses an app filter.
 //
-// Linked with -Wl,--wrap=app_process_for_conn,--wrap=app_cleanup,--wrap=windivert_init (build.sh, winws2 only):
+// Linked with -Wl,--wrap=app_process_for_conn,--wrap=app_cleanup,--wrap=windivert_init,--wrap=ConntrackPoolFeed (build.sh, winws2 only):
 // upstream files are not edited. WN_APPLIST_FAST=0 in the environment turns the fast path off (for comparison and debugging).
 
 #include <windows.h>
@@ -30,11 +32,15 @@
 #include "windivert/windivert.h"
 #include "nthacks.h"
 #include "redirect_core.h"
+#include "ask.h"
 
 char *__real_app_process_for_conn(uint8_t l3proto, uint8_t l4proto, const void *src_addr, const void *dst_addr, uint16_t src_port, uint16_t dst_port);
 void __real_app_cleanup(void);
 bool __real_windivert_init(const char *filter, INT16 prio);
 bool wn_applist_present(void);   // applist_fast_params.c
+bool wn_app_filters(void);
+bool wn_track_asks(const void *ctrack, const void *dis, bool reverse, bool named_too, ask_conn *c);
+void wn_track_name(void *ctrack, char *name, bool choose_again);
 bool wn_orchestra_present(void);
 void wn_direct_start(bool sniffing); // exempt.c
 void wn_watch_start(void); // load_watch.c
@@ -213,7 +219,7 @@ static uint32_t table_lookup(uint8_t proto, uint16_t port, const uint8_t addr[16
 // ---------------------------------------------------------------------------------------------------------
 // socket events
 
-static void name_learn(uint32_t pid);
+static void learn_later(uint32_t pid);
 
 static DWORD WINAPI socket_events_thread(LPVOID arg)
 {
@@ -264,7 +270,7 @@ static DWORD WINAPI socket_events_thread(LPVOID arg)
 		ReleaseSRWLockExclusive(&g_lock);
 		// after the table, so that the engine never waits for a name to see the socket
 		for (UINT i = 0; i < count; i++)
-			if (addrs[i].Event != WINDIVERT_EVENT_SOCKET_CLOSE) name_learn(addrs[i].Socket.ProcessId);
+			if (addrs[i].Event != WINDIVERT_EVENT_SOCKET_CLOSE) learn_later(addrs[i].Socket.ProcessId);
 	}
 	return 0;
 }
@@ -376,8 +382,26 @@ static char *name_known(uint32_t pid, uint64_t since)
 	return name;
 }
 
-// Windows tells a name in microseconds, but with a full memory in half a second (user's report 2026-12-25, 22.0.1.108: 476 ms), and
-// the engine asked with the first packet of a connection, every 2 s anew. Now the thread of the socket events asks
+// ---------------------------------------------------------------------------------------------------------
+// questions
+//
+// Windows tells the name of a program in microseconds, but with a busy processor or a full memory after 0.3-20 s (users' reports
+// 22.0.1.108-144), and so it is with the table of connections and the list of adapters of the upstream lookup. The engine asked with
+// the first packet of a connection, and every connection of the computer stood until the answer. Now a thread asks, and the engine
+// waits for it ASK_MS at most (ASK_FILTER_MS where a profile depends on a program not named lately), then goes on with the name this
+// process had when it was asked about last, or without one. The answer that
+// comes later is given to the connection with one of its next packets (__wrap_ConntrackPoolFeed). After one answer that did not come
+// in time the engine does not wait at all until Windows is quick again
+
+#define LEARNS 64
+static SRWLOCK g_ask_lock = SRWLOCK_INIT;
+static CONDITION_VARIABLE g_ask_want = CONDITION_VARIABLE_INIT, g_ask_done = CONDITION_VARIABLE_INIT;
+static ask_list g_asks;
+static uint32_t g_learn[LEARNS];
+static unsigned g_nlearn;
+static HANDLE g_ask_thread;
+static bool g_ask_stop, g_ask_filters;
+
 static void name_learn(uint32_t pid)
 {
 	uint64_t now = GetTickCount64();
@@ -386,14 +410,143 @@ static void name_learn(uint32_t pid)
 	free(name);
 }
 
-// result is malloced, as upstream's
-static char *cached_process_name(uint32_t pid, uint64_t opened)
+// the thread of the socket events: a program it cannot tell at once must not hold up the events behind it
+static void learn_later(uint32_t pid)
 {
-	char *name = name_known(pid, opened);
+	if (!g_ask_thread) { name_learn(pid); return; }
+	uint64_t now = GetTickCount64();
+	char *name = name_known(pid, now);
+	free(name);
+	if (name) return;
+	AcquireSRWLockExclusive(&g_ask_lock);
+	unsigned i = 0;
+	while (i < g_nlearn && g_learn[i] != pid) i++;
+	if (i == g_nlearn && g_nlearn < LEARNS) // one more than that is asked about with its first packet
+	{
+		g_learn[g_nlearn++] = pid;
+		WakeConditionVariable(&g_ask_want);
+	}
+	ReleaseSRWLockExclusive(&g_ask_lock);
+}
+
+static char *ask_windows(const ask_conn *c, uint32_t pid, uint64_t opened)
+{
+	char *name = pid ? name_known(pid, opened) : NULL;
 	if (name) return name;
 	uint64_t now = GetTickCount64();
-	if ((name = process_name_for_pid(pid))) name_keep(pid, name, now);
+	if (pid && (name = process_name_for_pid(pid)))
+	{
+		name_keep(pid, name, now);
+		return name;
+	}
+	return __real_app_process_for_conn(c->l3, c->l4, c->src, c->dst, c->sport, c->dport);
+}
+
+static DWORD WINAPI ask_thread(LPVOID arg)
+{
+	(void)arg;
+	AcquireSRWLockExclusive(&g_ask_lock);
+	while (!g_ask_stop)
+	{
+		int i = ask_next(&g_asks, GetTickCount64());
+		if (i >= 0)
+		{
+			ask_item q = g_asks.a[i];
+			ReleaseSRWLockExclusive(&g_ask_lock);
+			char *name = ask_windows(&q.conn, q.pid, q.opened);
+			AcquireSRWLockExclusive(&g_ask_lock);
+			ask_answer(&g_asks, i, name, GetTickCount64());
+			WakeAllConditionVariable(&g_ask_done);
+		}
+		else if (g_nlearn)
+		{
+			uint32_t pid = g_learn[0];
+			memmove(g_learn, g_learn + 1, --g_nlearn * sizeof(*g_learn));
+			ReleaseSRWLockExclusive(&g_ask_lock);
+			name_learn(pid);
+			AcquireSRWLockExclusive(&g_ask_lock);
+		}
+		else SleepConditionVariableSRW(&g_ask_want, &g_ask_lock, INFINITE, 0);
+	}
+	ReleaseSRWLockExclusive(&g_ask_lock);
+	return 0;
+}
+
+// before the first packet: the engine creates no threads later
+static void ask_start(void)
+{
+	if (g_ask_thread) return;
+	g_ask_filters = wn_app_filters();
+	g_ask_thread = CreateThread(NULL, 0, ask_thread, NULL, 0, NULL);
+	// its work is microseconds, and with a busy processor the engine waits for them
+	if (g_ask_thread) SetThreadPriority(g_ask_thread, THREAD_PRIORITY_HIGHEST);
+}
+
+// the thread of the engine. result is malloced, as upstream's
+static char *ask(const ask_conn *c, uint32_t pid, uint64_t opened)
+{
+	if (!g_ask_thread) return ask_windows(c, pid, opened);
+	uint64_t start = GetTickCount64(), limit = ASK_MS;
+	char *name = NULL;
+	if (g_ask_filters)
+	{
+		char *lately = pid ? name_known(pid, start > ASK_RECENT_MS ? start - ASK_RECENT_MS : 0) : NULL;
+		if (!lately) limit = ASK_FILTER_MS;
+		free(lately);
+	}
+	AcquireSRWLockExclusive(&g_ask_lock);
+	int i = ask_put(&g_asks, c, pid, opened, start);
+	if (i >= 0)
+	{
+		WakeConditionVariable(&g_ask_want);
+		for (;;)
+		{
+			uint64_t spent = GetTickCount64() - start;
+			if (g_asks.a[i].state == ASK_ANSWERED)
+			{
+				name = ask_take(&g_asks, i);
+				if (spent >= ASK_QUICK_MS) g_asks.late = true; // in time, but the next connection must not wait so long again
+				break;
+			}
+			if (g_asks.late || spent >= limit)
+			{
+				// the old name is wrong only if the number of the process went to another one since, no name is wrong for a profile always
+				name = pid ? name_known(pid, 0) : NULL;
+				ask_leave(&g_asks, i, !name || g_ask_filters);
+				break;
+			}
+			SleepConditionVariableSRW(&g_ask_done, &g_ask_lock, (DWORD)(limit - spent), 0);
+		}
+	}
+	ReleaseSRWLockExclusive(&g_ask_lock);
 	return name;
+}
+
+// for the journal: how long Windows thought and how many connections went on without a name. Once an answer has come
+bool wn_ask_slow(unsigned *ms, unsigned *n)
+{
+	if (!g_asks.gone || !g_asks.longest) return false;
+	AcquireSRWLockExclusive(&g_ask_lock);
+	bool r = ask_told(&g_asks, ms, n);
+	ReleaseSRWLockExclusive(&g_ask_lock);
+	return r;
+}
+
+// a packet of a connection the engine left without a name, or with an old one. Called for every such packet while an answer is still to be given
+bool __real_ConntrackPoolFeed(void *p, const void *dis, void **ctrack, bool *reverse);
+bool __wrap_ConntrackPoolFeed(void *p, const void *dis, void **ctrack, bool *reverse)
+{
+	bool ok = __real_ConntrackPoolFeed(p, dis, ctrack, reverse);
+	ask_conn c;
+	if (ok && g_asks.left && ctrack && *ctrack && wn_track_asks(*ctrack, dis, *reverse, g_ask_filters, &c))
+	{
+		AcquireSRWLockExclusive(&g_ask_lock);
+		int i = ask_find(&g_asks, &c);
+		char *name = i >= 0 ? ask_take(&g_asks, i) : NULL;
+		ReleaseSRWLockExclusive(&g_ask_lock);
+		if (name) wn_track_name(*ctrack, name, g_ask_filters);
+	}
+	return ok;
 }
 
 // ---------------------------------------------------------------------------------------------------------
@@ -422,7 +575,11 @@ bool __wrap_windivert_init(const char *filter, INT16 prio)
 	else wn_split_asks = false;
 	free(main_filter);
 	free(sniff);
-	if (ok && wn_applist_present()) ensure_started();
+	if (ok && wn_applist_present())
+	{
+		ask_start();
+		ensure_started();
+	}
 	// only with the events of new connections (exempt.c)
 	if (ok && wn_orchestra_present()) wn_watch_start();
 	if (ok && wn_orchestra_present() && InterlockedCompareExchange(&g_state, 0, 0) == 1) wn_direct_start(wn_split_on());
@@ -445,8 +602,10 @@ char *__wrap_app_process_for_conn(uint8_t l3proto, uint8_t l4proto, const void *
 
 static char *lookup(uint8_t l3proto, uint8_t l4proto, const void *src_addr, const void *dst_addr, uint16_t src_port, uint16_t dst_port)
 {
-	if (InterlockedCompareExchange(&g_state, 0, 0) == 1 && (l4proto == WN_PROTO_TCP || l4proto == WN_PROTO_UDP) &&
-		(l3proto == WN_IPPROTO_IP || l3proto == WN_IPPROTO_IPV6))
+	if ((l4proto != WN_PROTO_TCP && l4proto != WN_PROTO_UDP) || (l3proto != WN_IPPROTO_IP && l3proto != WN_IPPROTO_IPV6)) return NULL;
+	uint32_t pid = 0;
+	uint64_t opened = 0;
+	if (InterlockedCompareExchange(&g_state, 0, 0) == 1)
 	{
 		uint8_t src[16], dst[16];
 		addr_from_engine(src, l3proto, src_addr);
@@ -454,13 +613,12 @@ static char *lookup(uint8_t l3proto, uint8_t l4proto, const void *src_addr, cons
 		uint64_t now = GetTickCount64();
 		AcquireSRWLockShared(&g_lock);
 		// the local end of the connection is the one a socket of this machine is bound to
-		uint64_t opened = 0;
-		uint32_t pid = table_lookup(l4proto, src_port, src, now, &opened);
+		pid = table_lookup(l4proto, src_port, src, now, &opened);
 		if (!pid) pid = table_lookup(l4proto, dst_port, dst, now, &opened);
 		ReleaseSRWLockShared(&g_lock);
 		if (pid)
 		{
-			char *name = cached_process_name(pid, opened);
+			char *name = name_known(pid, opened);
 			if (name)
 			{
 				InterlockedIncrement64(&g_hits);
@@ -469,7 +627,25 @@ static char *lookup(uint8_t l3proto, uint8_t l4proto, const void *src_addr, cons
 		}
 		InterlockedIncrement64(&g_misses);
 	}
-	return __real_app_process_for_conn(l3proto, l4proto, src_addr, dst_addr, src_port, dst_port);
+	ask_conn c;
+	ask_conn_set(&c, l3proto, l4proto, src_addr, dst_addr, src_port, dst_port, l3proto == WN_IPPROTO_IP ? 4 : 16);
+	return ask(&c, pid, opened);
+}
+
+// false: Windows still holds the thread. It keeps its memory then, the process ends in a moment anyway
+static bool ask_stopped(void)
+{
+	if (!g_ask_thread) return true;
+	AcquireSRWLockExclusive(&g_ask_lock);
+	g_ask_stop = true;
+	WakeAllConditionVariable(&g_ask_want);
+	ReleaseSRWLockExclusive(&g_ask_lock);
+	if (WaitForSingleObject(g_ask_thread, 500) != WAIT_OBJECT_0) return false;
+	CloseHandle(g_ask_thread);
+	g_ask_thread = NULL;
+	for (int i = 0; i < ASKS; i++) free(g_asks.a[i].name);
+	memset(&g_asks, 0, sizeof(g_asks));
+	return true;
 }
 
 void __wrap_app_cleanup(void)
@@ -497,12 +673,9 @@ void __wrap_app_cleanup(void)
 		CloseHandle(g_thread);
 		g_handle = INVALID_HANDLE_VALUE;
 		g_thread = NULL;
-		if (!ended)
-		{
-			__real_app_cleanup();
-			return;
-		}
+		if (!ended) return;
 	}
+	if (!ask_stopped()) return;
 	for (int i = 0; i < NAME_CACHE_SIZE; i++)
 	{
 		free(g_names[i].name);

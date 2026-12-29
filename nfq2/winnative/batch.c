@@ -53,6 +53,27 @@ extern long long wn_files_ticks;
 // the search for the program of a connection (applist_fast.c), the questions about network adapters (orch_engine.c)
 long long wn_names_ticks = 0, wn_net_ticks = 0;
 static long spent_send = 0, spent_files = 0, spent_names = 0, spent_net = 0;
+// how often the engine touched memory that was not in its place since the last sample: with a full memory Windows takes pages away, and
+// the engine waits for the disk without a call of its own. New memory counts too, so only a big number says something
+unsigned wn_page_faults = 0;
+
+typedef struct { DWORD cb, faults; SIZE_T sizes[8]; } memory_counters; // PROCESS_MEMORY_COUNTERS, psapi.h is not needed for it
+static void faults_look(void)
+{
+	typedef BOOL (WINAPI *t_info)(HANDLE, memory_counters *, DWORD);
+	static t_info info;
+	static bool tried;
+	static DWORD was;
+	if (!tried)
+	{
+		tried = true;
+		info = (t_info)(void *)GetProcAddress(GetModuleHandleW(L"kernel32.dll"), "K32GetProcessMemoryInfo");
+	}
+	memory_counters m = { .cb = sizeof(m) };
+	if (!info || !info(GetCurrentProcess(), &m, sizeof(m))) return;
+	wn_page_faults = was ? (unsigned)(m.faults - was) : 0;
+	was = m.faults;
+}
 
 /* early.c: the packets of the time the engine loads */
 void wn_early_stop(void);
@@ -119,6 +140,7 @@ bool wn_load_since(bool want, long *own, int *cpu)
 	spent_send = ticks_ms(send_ticks - was_send); spent_files = ticks_ms(wn_files_ticks - was_files);
 	spent_names = ticks_ms(wn_names_ticks - was_names); spent_net = ticks_ms(wn_net_ticks - was_net);
 	was_send = send_ticks; was_files = wn_files_ticks; was_names = wn_names_ticks; was_net = wn_net_ticks;
+	faults_look();
 	at = now; was_own = t_own; was_idle = t_idle; was_all = t_all;
 	return ok;
 }
