@@ -233,7 +233,10 @@ static void lag_check(void)
 	bool copy = wn_split_is_sniffed(&rcv_addr[0]);
 	if (!copy)
 	{
-		load_late(late - wn_slept_ms);
+		// the packets that came while the engine loaded waited for the start, not for its work: the line "loaded in" tells that
+		static LONGLONG first;
+		if (!first) first = now;
+		if (told_stamp >= first) load_late(late - wn_slept_ms);
 		int64_t stamp = wn_clock_ms(told_stamp);
 		stood_bulk(&wn_stood, stamp, stamp + late - wn_slept_ms);
 	}

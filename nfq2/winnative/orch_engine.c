@@ -125,6 +125,11 @@ typedef struct {
 	/* by strategy index: it consists of "pass" alone and touches nothing. By name it is only found in the pools with a catalog,
 	 * the others have pass_9d4e and alike: a speed test on port 8080 never went past the engine (owner's PC 2026-12-26) */
 	uint8_t *idle;
+	/* the way of wn_func_next, NULL: every function in its turn. By func_n: the function, the next one of the same strategy (0 none);
+	 * by strategy index: its first one */
+	struct func_list **func_at;
+	unsigned *same_next, *first_of;
+	int nstrat;
 } oprofile;
 
 typedef struct oconn_s {
@@ -1309,6 +1314,37 @@ static void load_skip_pass(orch_pool *p, const char *file)
 }
 
 /* profile description, built on the first packet of the profile */
+/* the way straight to the functions of a strategy. The function "orchestra" itself is empty in Lua, orch_packet does its work while the
+ * engine asks whether it is cut off: a payload type that does not exist keeps the engine from making the tables of a packet for it */
+static void jump_make(oprofile *op, struct desync_profile *dp)
+{
+	int ns = orch_strategy_count(op->pool);
+	op->func_at = calloc(op->nfunc + 1, sizeof(*op->func_at));
+	op->same_next = calloc(op->nfunc + 1, sizeof(*op->same_next));
+	op->first_of = calloc(ns > 0 ? ns : 1, sizeof(*op->first_of));
+	if (!op->func_at || !op->same_next || !op->first_of)
+	{
+		free(op->func_at); free(op->same_next); free(op->first_of);
+		op->func_at = NULL; op->same_next = op->first_of = NULL;
+		return;
+	}
+	op->nstrat = ns;
+	struct func_list *f;
+	unsigned k = 0;
+	LIST_FOREACH(f, &dp->lua_desync, next)
+	{
+		op->func_at[++k] = f;
+		if (k == op->orch_n) f->payload_type = 1ULL << 63;
+	}
+	for (k = op->nfunc; k > op->orch_n; k--)
+	{
+		int idx = op->strat_of[k];
+		if (idx < 0 || idx >= ns) continue;
+		op->same_next[k] = op->first_of[idx];
+		op->first_of[idx] = k;
+	}
+}
+
 static oprofile *profile_get(const struct desync_profile *dp)
 {
 	int i;
@@ -1450,6 +1486,7 @@ static oprofile *profile_get(const struct desync_profile *dp)
 			break;
 		}
 	}
+	if (orch && op->pool && op->orch_n == 1 && !op->dns_drop_n && n > 2) jump_make(op, (struct desync_profile *)dp);
 	if (orch)
 	{
 		const char *sp = arg_get(orch, "skip_pass");
@@ -3766,6 +3803,11 @@ static const char *watch_json(char *dst, size_t size, unsigned secs)
 	return dst;
 }
 
+/* the longest wait of live packets of NEAR_LATE_MS and more that is too short for a line of its own: the line about the load says what it
+ * went to (owner's journal 2026-12-29: 98 and 81 ms without a cause) */
+#define NEAR_LATE_MS 50
+static struct { long age, busy, orch, own, send, files, names, net; unsigned packets, faults; int fresh, cpu; } near_late;
+
 static void engine_lag(long age, long busy, unsigned packets, bool copy)
 {
 	static struct { long age, busy, orch, own, send, files, names, net; unsigned packets, faults; int fresh, times, cpu; bool copy; } worst;
@@ -3777,7 +3819,13 @@ static void engine_lag(long age, long busy, unsigned packets, bool copy)
 	uint64_t now = now_ms();
 	long own = -1, send = 0, files = 0, names = 0, net = 0;
 	int cpu = -1;
-	if (wn_load_since(age >= ENGINE_LATE_MS, &own, &cpu)) wn_spent(&send, &files, &names, &net);
+	bool small = !copy && age >= NEAR_LATE_MS && age < ENGINE_LATE_MS && age > near_late.age;
+	if (wn_load_since(small || age >= ENGINE_LATE_MS, &own, &cpu)) wn_spent(&send, &files, &names, &net);
+	if (small)
+	{
+		near_late.age = age; near_late.busy = busy; near_late.orch = orch; near_late.own = own; near_late.send = send; near_late.files = files;
+		near_late.names = names; near_late.net = net; near_late.packets = packets; near_late.faults = wn_page_faults; near_late.fresh = fresh; near_late.cpu = cpu;
+	}
 	if (age >= 500 && judge_from_ms < now + (age < 4000 ? (uint64_t)age : 4000)) judge_from_ms = now + (age < 4000 ? (uint64_t)age : 4000);
 	if (age >= ENGINE_LATE_MS && wn_slept_ms)
 	{
@@ -3812,14 +3860,19 @@ static void engine_load(const load_line *l, const lane_stats *s, int engine_cpu,
 {
 	static uint64_t lost_was;
 	uint64_t lost = wn_split_lost();
-	char line[1000], seen[360];
+	char line[1200], seen[360], late[240] = "";
 	unsigned secs = l->secs ? l->secs : 1;
+	if (near_late.age && l->late >= NEAR_LATE_MS && l->late < ENGINE_LATE_MS)
+		snprintf(late, sizeof(late), ",\"late\":{\"ms\":%ld,\"busy\":%ld,\"orch\":%ld,\"own\":%ld,\"cpu\":%d,\"send\":%ld,\"files\":%ld,\"names\":%ld,\"net\":%ld,\"packets\":%u,\"fresh\":%d,\"faults\":%u}",
+			near_late.age, near_late.busy, near_late.orch, near_late.own, near_late.cpu, near_late.send, near_late.files, near_late.names, near_late.net,
+			near_late.packets, near_late.fresh, near_late.faults);
+	memset(&near_late, 0, sizeof(near_late));
 	snprintf(line, sizeof(line), "{\"t\":%.0f,\"ev\":\"load\",\"pool\":\"\",\"host\":\"\",\"strategy\":\"\",\"ok\":0,\"fail\":0,\"n\":%u,\"sec\":%u,\"over\":%d,\"mbit\":%.0f,\"packets\":%llu,\"copies\":%llu,"
-		"\"ms\":%ld,\"engine\":%d,\"all\":%d,\"threads\":%u,\"by_threads\":%llu,\"queue\":%u,\"moved\":%llu,\"waits\":%llu,\"errors\":%llu,\"code\":%lu,\"ram\":%u,\"send10\":%u,\"lost\":%llu%s}",
+		"\"ms\":%ld,\"engine\":%d,\"all\":%d,\"threads\":%u,\"by_threads\":%llu,\"queue\":%u,\"moved\":%llu,\"waits\":%llu,\"errors\":%llu,\"code\":%lu,\"ram\":%u,\"send10\":%u,\"lost\":%llu%s%s}",
 		now_wall(), l->bursts, l->secs, l->over ? 1 : 0, (double)l->bytes * 8 / 1e6 / secs, (unsigned long long)(l->sent / secs), (unsigned long long)(l->copies / secs),
 		l->late, engine_cpu, all_cpu, s->lanes, (unsigned long long)(l->sent ? s->by_lanes * 100 / l->sent : 0), s->depth,
 		(unsigned long long)s->moved, (unsigned long long)s->waits, (unsigned long long)s->errors, s->errors ? s->last_error : 0ul,
-		wn_memory_load(), wn_send_cost(), (unsigned long long)(lost - lost_was), watch_json(seen, sizeof(seen), secs + (l->over ? LOAD_CALM_S : 0)));
+		wn_memory_load(), wn_send_cost(), (unsigned long long)(lost - lost_was), watch_json(seen, sizeof(seen), secs + (l->over ? LOAD_CALM_S : 0)), late);
 	lost_was = lost;
 	DLOG("orchestra: %s\n", line);
 	orch_events_put(line);
@@ -4367,6 +4420,34 @@ bool __wrap_lua_instance_cutoff_check(lua_State *L, const t_lua_desync_context *
 	return runs(ctx, __real_lua_instance_cutoff_check(L, ctx, bIn));
 }
 
+/* the step of the two loops of desync() (pre/desync.c.h): after "orchestra" only the functions of the strategy this connection has, and
+ * of them only those that are not cut off. The others would be asked and refused one by one, which came to the same. With none left the
+ * engine makes no tables of the packet for Lua */
+void *wn_func_next(const void *func)
+{
+	t_lua_desync_context *ctx = params.desync_ctx_singleton;
+	oprofile *op = ctx && ctx->dp ? profile_get(ctx->dp) : NULL;
+	if (!op || !op->func_at) return LIST_NEXT((const struct func_list *)func, next);
+	/* the loop has counted func_n on already */
+	unsigned k = ctx->func_n - 1;
+	oconn *c = NULL;
+	if (ctx->ctrack) HASH_FIND_PTR(conns, &ctx->ctrack, c);
+	if (k < 1 || k > op->nfunc || !c || c->strat < 0 || c->strat >= op->nstrat) return NULL;
+	if (op->idle && c->strat < op->nsyn_touch && op->idle[c->strat]) return NULL; /* "pass" does nothing */
+	k = k == op->orch_n ? op->first_of[c->strat] : op->strat_of[k] == c->strat ? op->same_next[k] : 0;
+	for (; k; k = op->same_next[k])
+	{
+		static char instance[256];
+		struct func_list *f = op->func_at[k];
+		desync_instance(f->func, ctx->dp->n, k, instance, sizeof(instance));
+		ctx->func = f->func;
+		ctx->instance = instance;
+		ctx->func_n = k;
+		if (!__real_lua_instance_cutoff_check(params.L, ctx, ctx->incoming)) return f;
+	}
+	return NULL;
+}
+
 /* profiles and saved knowledge are loaded at start, not on the first packet of a profile */
 bool __wrap_lua_init(void)
 {
@@ -4403,7 +4484,14 @@ void __wrap_lua_shutdown(void)
 	memset(&counters, 0, sizeof(counters));
 	memset(pool_loaded, 0, sizeof(pool_loaded));
 	HASH_ITER(hh, conns, c, tmp) { HASH_DEL(conns, c); conn_free(c); }
-	for (int i = 0; i < nprofiles; i++) free(profiles[i].strat_of);
+	for (int i = 0; i < nprofiles; i++)
+	{
+		free(profiles[i].strat_of);
+		free(profiles[i].func_at);
+		free(profiles[i].same_next);
+		free(profiles[i].first_of);
+		profiles[i].func_at = NULL;
+	}
 	nprofiles = 0;
 	for (int i = 0; i < npools; i++) orch_pool_destroy(pools[i]);
 	npools = 0;
