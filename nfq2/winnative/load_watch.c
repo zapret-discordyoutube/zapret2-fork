@@ -162,6 +162,8 @@ static void take_programs(uint64_t now, bool fresh)
 	ReleaseSRWLockExclusive(&lock);
 }
 
+void wn_keep_memory(void); /* batch.c */
+
 static DWORD WINAPI watch_thread(LPVOID arg)
 {
 	uint64_t was = 0, scanned = 0;
@@ -186,6 +188,8 @@ static DWORD WINAPI watch_thread(LPVOID arg)
 				if (fresh || now - scanned >= SCAN_MS) { take_programs(now, fresh); scanned = now; }
 			}
 		}
+		static unsigned turn;
+		if (++turn % 60 == 0) wn_keep_memory();
 		Sleep(1000);
 	}
 	return 0;

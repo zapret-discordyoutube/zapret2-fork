@@ -75,6 +75,56 @@ static void faults_look(void)
 	was = m.faults;
 }
 
+// The memory the engine works with stays in its place. With a full memory Windows takes pages of quiet programs away, the engine is
+// quiet between two packets, and every page it needs then is a read from a disk that is busy with the pages of all the others: a user's
+// report 2026-12-29, memory 95 % full: 1156 pages came back in 6.9 s, 1 packet, 0 ms of work, the network stood.
+// The pages are locked (VirtualLock). A hard minimum of the working set alone was not enough on win10: a cleaner of the memory takes
+// them all the same. Called when the engine has loaded and once a minute (load_watch.c), for what came since. WN_KEEP=0 turns it off
+#define KEEP_MORE ((SIZE_T)8 << 20)
+#define KEEP_MOST ((SIZE_T)96 << 20)
+static SIZE_T keep_walk(bool lock, unsigned long *error)
+{
+	static const wchar_t *const mine[] = { NULL, L"ntdll.dll", L"kernel32.dll", L"kernelbase.dll", L"msvcrt.dll", L"ws2_32.dll", L"WinDivert.dll" };
+	SIZE_T sum = 0;
+	MEMORY_BASIC_INFORMATION r;
+	for (char *p = NULL; VirtualQuery(p, &r, sizeof(r)); )
+	{
+		char *next = (char *)r.BaseAddress + r.RegionSize;
+		if (next <= p) break;
+		p = next;
+		if (r.State != MEM_COMMIT || (r.Protect & (PAGE_GUARD | PAGE_NOACCESS)) || sum + r.RegionSize > KEEP_MOST) continue;
+		bool take = r.Type == MEM_PRIVATE;
+		for (unsigned i = 0; !take && r.Type == MEM_IMAGE && i < sizeof(mine) / sizeof(mine[0]); i++)
+			take = (void *)GetModuleHandleW(mine[i]) == r.AllocationBase;
+		if (!take) continue;
+		if (lock && !VirtualLock(r.BaseAddress, r.RegionSize)) { *error = GetLastError(); continue; } // freed meanwhile, or not to be had
+		sum += r.RegionSize;
+	}
+	return sum;
+}
+
+void wn_keep_memory(void)
+{
+	static SIZE_T room;
+	static bool off, told;
+	const char *v = told ? NULL : getenv("WN_KEEP");
+	if (v && *v == '0') off = true;
+	if (off) return;
+	unsigned long error = 0;
+	SIZE_T want = keep_walk(false, NULL) + KEEP_MORE; // Windows locks no more than the minimum of the working set, that is all it is for: the locks hold the pages, not the minimum
+	if (want > room)
+	{
+		if (SetProcessWorkingSetSizeEx(GetCurrentProcess(), want, want + ((SIZE_T)256 << 20), QUOTA_LIMITS_HARDWS_MIN_DISABLE | QUOTA_LIMITS_HARDWS_MAX_DISABLE)) room = want;
+		else { error = GetLastError(); off = true; } // Windows has no memory to promise
+	}
+	SIZE_T kept = off ? 0 : keep_walk(true, &error);
+	if (told) return;
+	told = true;
+	if (kept) printf("memory: %u MB of the engine are kept in memory\n", (unsigned)(kept >> 20));
+	else printf("memory: Windows does not keep the engine in memory, error %lu\n", error);
+	fflush(stdout);
+}
+
 /* early.c: the packets of the time the engine loads */
 void wn_early_stop(void);
 void wn_say(const char *line); /* fast.c */
@@ -313,6 +363,8 @@ static void wn_batch_flush(void)
 BOOL wn_WinDivertRecvEx(HANDLE handle, VOID *pPacket, UINT packetLen, UINT *pRecvLen, UINT64 flags, WINDIVERT_ADDRESS *pAddr, UINT *pAddrLen, LPOVERLAPPED lpOverlapped)
 {
 	wn_early_stop();
+	static bool loaded;
+	if (!loaded) { loaded = true; wn_keep_memory(); }
 	// receive buffer is about to be overwritten
 	wn_batch_flush();
 	lag_check();
