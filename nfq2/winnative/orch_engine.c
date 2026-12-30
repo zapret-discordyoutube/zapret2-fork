@@ -3808,9 +3808,13 @@ static const char *watch_json(char *dst, size_t size, unsigned secs)
 #define NEAR_LATE_MS 50
 static struct { long age, busy, orch, own, send, files, names, net; unsigned packets, faults; int fresh, cpu; } near_late;
 
-static void engine_lag(long age, long busy, unsigned packets, bool copy)
+/* the last long work on a bulk: the packets behind it wait for the same, and the time it went to is counted with it, not with them
+ * (a user's report 2026-12-30: 250 ms for the name of a program, and the next line said that Windows gave no processor) */
+static struct { uint64_t end; long own, send, files, names, net; unsigned faults; int cpu; } stuck;
+
+static void engine_lag(long age, long busy, long before, unsigned packets, bool copy)
 {
-	static struct { long age, busy, orch, own, send, files, names, net; unsigned packets, faults; int fresh, times, cpu; bool copy; } worst;
+	static struct { long age, busy, before, orch, own, send, files, names, net; unsigned packets, faults; int fresh, times, cpu; bool copy; } worst;
 	static uint64_t said;
 	long orch = (long)(orch_us / 1000);
 	int fresh = orch_fresh;
@@ -3819,12 +3823,22 @@ static void engine_lag(long age, long busy, unsigned packets, bool copy)
 	uint64_t now = now_ms();
 	long own = -1, send = 0, files = 0, names = 0, net = 0;
 	int cpu = -1;
+	unsigned faults = 0;
 	bool small = !copy && age >= NEAR_LATE_MS && age < ENGINE_LATE_MS && age > near_late.age;
-	if (wn_load_since(small || age >= ENGINE_LATE_MS, &own, &cpu)) wn_spent(&send, &files, &names, &net);
+	if (wn_load_since(small || age >= ENGINE_LATE_MS || busy >= NEAR_LATE_MS, &own, &cpu)) { wn_spent(&send, &files, &names, &net); faults = wn_page_faults; }
+	if (busy >= NEAR_LATE_MS)
+	{
+		stuck.end = now; stuck.own = own; stuck.send = send; stuck.files = files; stuck.names = names; stuck.net = net; stuck.faults = faults; stuck.cpu = cpu;
+	}
+	else if (before * 2 >= age && stuck.end && stuck.end + (uint64_t)age >= now)
+	{
+		own = own < 0 ? stuck.own : own + (stuck.own > 0 ? stuck.own : 0); send += stuck.send; files += stuck.files; names += stuck.names; net += stuck.net;
+		faults += stuck.faults; cpu = stuck.cpu;
+	}
 	if (small)
 	{
 		near_late.age = age; near_late.busy = busy; near_late.orch = orch; near_late.own = own; near_late.send = send; near_late.files = files;
-		near_late.names = names; near_late.net = net; near_late.packets = packets; near_late.faults = wn_page_faults; near_late.fresh = fresh; near_late.cpu = cpu;
+		near_late.names = names; near_late.net = net; near_late.packets = packets; near_late.faults = faults; near_late.fresh = fresh; near_late.cpu = cpu;
 	}
 	if (age >= 500 && judge_from_ms < now + (age < 4000 ? (uint64_t)age : 4000)) judge_from_ms = now + (age < 4000 ? (uint64_t)age : 4000);
 	if (age >= ENGINE_LATE_MS && wn_slept_ms)
@@ -3837,15 +3851,16 @@ static void engine_lag(long age, long busy, unsigned packets, bool copy)
 		/* a late copy of a download says little: the traffic itself went on. A packet that really waited goes first */
 		bool worse = !worst.times || (copy == worst.copy ? age > worst.age : worst.copy);
 		worst.times++;
-		if (worse) { worst.age = age; worst.copy = copy; worst.busy = busy; worst.orch = orch; worst.packets = packets; worst.fresh = fresh; worst.own = own; worst.cpu = cpu; worst.send = send; worst.files = files; worst.names = names; worst.net = net; worst.faults = wn_page_faults; }
+		if (worse) { worst.age = age; worst.copy = copy; worst.busy = busy; worst.before = before; worst.orch = orch; worst.packets = packets; worst.fresh = fresh; worst.own = own; worst.cpu = cpu; worst.send = send; worst.files = files; worst.names = names; worst.net = net; worst.faults = faults; }
 	}
 	if (!worst.times || (said && now - said < 10000)) return;
 	char line[1000], seen[360];
 	/* "names": the search for the program of a connection, "net": the questions about network adapters,
 	 * "disk": the longest look at a list file (a thread of its own waits for it), "ram": how full the memory is, percent,
-	 * "faults": pages of the engine Windows had to give back meanwhile */
-	snprintf(line, sizeof(line), "{\"t\":%.0f,\"ev\":\"lag\",\"pool\":\"\",\"host\":\"\",\"strategy\":\"\",\"ok\":0,\"fail\":0,\"n\":%d,\"ms\":%ld,\"busy\":%ld,\"orch\":%ld,\"packets\":%u,\"fresh\":%d,\"own\":%ld,\"cpu\":%d,\"send\":%ld,\"files\":%ld,\"names\":%ld,\"net\":%ld,\"disk\":%ld,\"ram\":%u,\"faults\":%u,\"copy\":%d%s}",
-		now_wall(), worst.times, worst.age, worst.busy, worst.orch, worst.packets, worst.fresh, worst.own, worst.cpu, worst.send, worst.files, worst.names, worst.net,
+	 * "faults": pages of the engine Windows had to give back meanwhile, "before": ms the engine still worked on earlier packets (what
+	 * the time went to is theirs then) */
+	snprintf(line, sizeof(line), "{\"t\":%.0f,\"ev\":\"lag\",\"pool\":\"\",\"host\":\"\",\"strategy\":\"\",\"ok\":0,\"fail\":0,\"n\":%d,\"ms\":%ld,\"busy\":%ld,\"before\":%ld,\"orch\":%ld,\"packets\":%u,\"fresh\":%d,\"own\":%ld,\"cpu\":%d,\"send\":%ld,\"files\":%ld,\"names\":%ld,\"net\":%ld,\"disk\":%ld,\"ram\":%u,\"faults\":%u,\"copy\":%d%s}",
+		now_wall(), worst.times, worst.age, worst.busy, worst.before, worst.orch, worst.packets, worst.fresh, worst.own, worst.cpu, worst.send, worst.files, worst.names, worst.net,
 		wn_look_longest(), wn_memory_load(), worst.faults, worst.copy ? 1 : 0, watch_json(seen, sizeof(seen), said && now - said < 20000 ? 10 : (unsigned)(worst.age / 1000) + 2));
 	DLOG("orchestra: %s\n", line);
 	orch_events_put(line);

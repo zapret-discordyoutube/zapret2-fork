@@ -58,6 +58,7 @@ static LPOVERLAPPED caller_ovl;
 static uint8_t *caller_buf;
 static UINT caller_len;
 void wn_batch_handed(void); /* batch.c: when the engine got the packets it works on */
+void wn_batch_wanted(void); /* batch.c: when it began to wait for them */
 static WINDIVERT_ADDRESS *caller_addr;
 static UINT *caller_alen;
 static UINT caller_acap;
@@ -353,7 +354,7 @@ DWORD wn_split_wait(HANDLE h, DWORD ms)
 		HANDLE hs[2] = { ev_main, ev_q };
 		DWORD r = WaitForMultipleObjects(2, hs, FALSE, ms);
 		if (r != WAIT_TIMEOUT) wn_batch_handed();
-		else if (wn_idle_hook) wn_idle_hook();
+		else if (wn_idle_hook) { wn_idle_hook(); wn_batch_wanted(); }
 		return r == WAIT_TIMEOUT ? WAIT_TIMEOUT : r == WAIT_FAILED ? WAIT_FAILED : WAIT_OBJECT_0;
 	}
 	return WaitForSingleObject(h, ms);

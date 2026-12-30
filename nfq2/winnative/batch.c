@@ -42,8 +42,9 @@ static int batch_off = -1;
 // how late the engine is. every packet carries the time the driver took it (QueryPerformanceCounter units). one thread
 // handles all packets : while it is busy, every connection of the computer waits. upstream does not notice it, and the
 // orchestrator took the packets that piled up meanwhile for an answerless site (user log 2026-12-22, 30 sites in a second)
-void (*wn_lag_hook)(long age, long busy, unsigned packets, bool copy) = NULL; // copy: a copy of a download, the traffic itself did not wait
-static LONGLONG hand_time = 0, told_stamp = 0;
+// before: the part of the wait the engine still worked on earlier packets, what is left besides "busy" Windows took to hand the packet over
+void (*wn_lag_hook)(long age, long busy, long before, unsigned packets, bool copy) = NULL; // copy: a copy of a download, the traffic itself did not wait
+static LONGLONG hand_time = 0, told_stamp = 0, want_time = 0;
 // what the engine waited for: the sends of its own thread, the looks at the list files (fast.c). since the last sample of
 // wn_load_since
 static LONGLONG send_ticks = 0;
@@ -160,6 +161,12 @@ long wn_batch_age_ms(void)
 void wn_batch_handed(void)
 {
 	hand_time = qpc();
+}
+
+// the engine is free and waits for packets from here on
+void wn_batch_wanted(void)
+{
+	want_time = qpc();
 }
 
 static uint64_t ft64(FILETIME t)
@@ -301,7 +308,8 @@ static void lag_check(void)
 	if (!wn_lag_hook) return;
 	unsigned n = 0;
 	while (n < rcv_addr_count && rcv_addr[n].Timestamp >= told_stamp) n++;
-	wn_lag_hook(ticks_ms(now - told_stamp), hand_time ? ticks_ms(now - hand_time) : -1, n, copy);
+	long before = want_time ? ticks_ms(want_time - told_stamp) - wn_slept_ms : 0;
+	wn_lag_hook(ticks_ms(now - told_stamp), hand_time ? ticks_ms(now - hand_time) : -1, before < 0 ? 0 : before, n, copy);
 }
 
 // the threads that send (send_lanes.h) are off unless asked for. on win10 2026-12-25 with 8 uploads they gave from 0.2 to 3 times the
@@ -375,6 +383,7 @@ BOOL wn_WinDivertRecvEx(HANDLE handle, VOID *pPacket, UINT packetLen, UINT *pRec
 	rcv_size = packetLen;
 	rcv_addr = pAddr;
 	rcv_addr_count = (pAddr && pAddrLen) ? *pAddrLen / sizeof(WINDIVERT_ADDRESS) : 0;
+	wn_batch_wanted();
 	return wn_split_recv(handle, pPacket, packetLen, pRecvLen, flags, pAddr, pAddrLen, lpOverlapped);
 }
 

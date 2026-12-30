@@ -10,6 +10,7 @@
 #define ASKS 32
 #define ASK_MS 10		// the engine waits so long for an answer
 #define ASK_FILTER_MS 250	// where a profile depends on the program (--filter-applist): a wrong one costs more than a wait
+#define ASK_CALM_MS 600000	// but once in so long: the whole network stands meanwhile, and with a busy disk many answers are slow (a user's report 2026-12-30: 25 lines about stops of 0.25 s in 40 minutes)
 #define ASK_QUICK_MS 20		// Windows is quick again (GetTickCount64 has steps of 16 ms)
 #define ASK_KEEP_MS 30000	// an answer nobody took is forgotten
 #define ASK_RECENT_MS 300000	// a process named not longer ago hardly gave its number to another one: no long wait for it
@@ -34,6 +35,7 @@ typedef struct
 	ask_item a[ASKS];
 	volatile unsigned left;	// connections that wait for their name
 	volatile bool late;	// an answer did not come in time: no more waits until one comes quickly
+	uint64_t slow_at;	// when Windows was slow last, 0 = never
 	volatile unsigned longest;	// ms, the longest answer the engine did not wait for
 	volatile unsigned gone;	// how many they were, since the journal asked last
 } ask_list;
@@ -109,11 +111,24 @@ static inline char *ask_take(ask_list *l, int i)
 	return name;
 }
 
+// how long the engine waits for an answer. unknown: a profile depends on the program and nobody named it lately
+static inline unsigned ask_limit(const ask_list *l, bool unknown, uint64_t now)
+{
+	return unknown && (!l->slow_at || now - l->slow_at >= ASK_CALM_MS) ? ASK_FILTER_MS : ASK_MS;
+}
+
+// Windows is slow: the next connections do not wait
+static inline void ask_slow(ask_list *l, uint64_t now)
+{
+	l->late = true;
+	l->slow_at = now;
+}
+
 // the engine goes on. wanted: the connection has no name, or an old one a profile depends on, and gets the answer later
-static inline void ask_leave(ask_list *l, int i, bool wanted)
+static inline void ask_leave(ask_list *l, int i, bool wanted, uint64_t now)
 {
 	l->gone++;
-	l->late = true;
+	ask_slow(l, now);
 	if (!wanted) { ask_forget(l, i); return; }
 	l->a[i].left = true;
 	l->left++;

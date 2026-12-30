@@ -388,9 +388,8 @@ static char *name_known(uint32_t pid, uint64_t since)
 // Windows tells the name of a program in microseconds, but with a busy processor or a full memory after 0.3-20 s (users' reports
 // 22.0.1.108-144), and so it is with the table of connections and the list of adapters of the upstream lookup. The engine asked with
 // the first packet of a connection, and every connection of the computer stood until the answer. Now a thread asks, and the engine
-// waits for it ASK_MS at most (ASK_FILTER_MS where a profile depends on a program not named lately), then goes on with the name this
-// process had when it was asked about last, or without one. The answer that
-// comes later is given to the connection with one of its next packets (__wrap_ConntrackPoolFeed). After one answer that did not come
+// waits for it ASK_MS at most (ASK_FILTER_MS where a profile depends on a program not named lately, once in ASK_CALM_MS), then goes on
+// with the name this process had when it was asked about last, or without one. The answer that comes later is given to the connection with one of its next packets (__wrap_ConntrackPoolFeed). After one answer that did not come
 // in time the engine does not wait at all until Windows is quick again
 
 #define LEARNS 64
@@ -486,15 +485,12 @@ static void ask_start(void)
 static char *ask(const ask_conn *c, uint32_t pid, uint64_t opened)
 {
 	if (!g_ask_thread) return ask_windows(c, pid, opened);
-	uint64_t start = GetTickCount64(), limit = ASK_MS;
-	char *name = NULL;
-	if (g_ask_filters)
-	{
-		char *lately = pid ? name_known(pid, start > ASK_RECENT_MS ? start - ASK_RECENT_MS : 0) : NULL;
-		if (!lately) limit = ASK_FILTER_MS;
-		free(lately);
-	}
+	uint64_t start = GetTickCount64();
+	char *name = NULL, *lately = g_ask_filters && pid ? name_known(pid, start > ASK_RECENT_MS ? start - ASK_RECENT_MS : 0) : NULL;
+	bool unknown = g_ask_filters && !lately;
+	free(lately);
 	AcquireSRWLockExclusive(&g_ask_lock);
+	unsigned limit = ask_limit(&g_asks, unknown, start);
 	int i = ask_put(&g_asks, c, pid, opened, start);
 	if (i >= 0)
 	{
@@ -505,14 +501,14 @@ static char *ask(const ask_conn *c, uint32_t pid, uint64_t opened)
 			if (g_asks.a[i].state == ASK_ANSWERED)
 			{
 				name = ask_take(&g_asks, i);
-				if (spent >= ASK_QUICK_MS) g_asks.late = true; // in time, but the next connection must not wait so long again
+				if (spent >= ASK_QUICK_MS) ask_slow(&g_asks, start + spent); // in time, but the next connection must not wait so long again
 				break;
 			}
 			if (g_asks.late || spent >= limit)
 			{
 				// the old name is wrong only if the number of the process went to another one since, no name is wrong for a profile always
 				name = pid ? name_known(pid, 0) : NULL;
-				ask_leave(&g_asks, i, !name || g_ask_filters);
+				ask_leave(&g_asks, i, !name || g_ask_filters, start + spent);
 				break;
 			}
 			SleepConditionVariableSRW(&g_ask_done, &g_ask_lock, (DWORD)(limit - spent), 0);
