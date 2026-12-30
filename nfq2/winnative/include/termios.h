@@ -26,5 +26,23 @@ struct termios
 #define TCSANOW   0
 #define TCSADRAIN 1
 #define TCSAFLUSH 2
+#define TCIFLUSH  0
+#define TCOFLUSH  1
+#define TCIOFLUSH 2
+#define TCOOFF 0
+#define TCOON  1
+#define TCIOFF 2
+#define TCION  3
+// the console has no line speed: it is always the one usual for terminals
+#define B0     0
+#define B38400 0000017
+static inline speed_t cfgetispeed(const struct termios *t) { (void)t; return B38400; }
+static inline speed_t cfgetospeed(const struct termios *t) { (void)t; return B38400; }
+static inline int cfsetispeed(struct termios *t, speed_t speed) { (void)t; (void)speed; return 0; }
+static inline int cfsetospeed(struct termios *t, speed_t speed) { (void)t; (void)speed; return 0; }
+int tcdrain(int fd);
+int tcflow(int fd, int action);
+int tcflush(int fd, int queue);
+int tcsendbreak(int fd, int duration);
 int tcgetattr(int fd, struct termios *t);
 int tcsetattr(int fd, int action, const struct termios *t);

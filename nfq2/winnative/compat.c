@@ -1032,6 +1032,52 @@ int fcntl(int fd, int cmd, ...)
 int mkfifo(const char *path, mode_t mode) { (void)path; (void)mode; errno = ENOSYS; return -1; }
 int wn_pipe(int fds[2]) { return _pipe(fds, 65536, _O_BINARY); }
 int fsync(int fd) { return _commit(fd); }
+
+#include "include/poll.h"
+// poll() for posix.poll: Windows has none for pipes and consoles, so they are looked at every few ms
+static short poll_look(const struct pollfd *p)
+{
+	HANDLE h = (HANDLE)_get_osfhandle((int)p->fd);
+	if (h == INVALID_HANDLE_VALUE || h == (HANDLE)(intptr_t)-2) return POLLNVAL;
+	DWORD n = 0, mode;
+	if (GetFileType(h) == FILE_TYPE_PIPE)
+	{
+		if (PeekNamedPipe(h, NULL, 0, NULL, &n, NULL)) return n ? p->events & POLLIN : 0;
+		// the end for writing cannot be looked into: a write waits if the pipe is full
+		return GetLastError() == ERROR_BROKEN_PIPE ? POLLHUP : p->events & POLLOUT;
+	}
+	if (GetConsoleMode(h, &mode) && GetNumberOfConsoleInputEvents(h, &n))
+	{
+		// only a pressed key gives something to read
+		INPUT_RECORD r;
+		while (PeekConsoleInputW(h, &r, 1, &n) && n)
+		{
+			if (r.EventType == KEY_EVENT && r.Event.KeyEvent.bKeyDown) return p->events & POLLIN;
+			if (!ReadConsoleInputW(h, &r, 1, &n)) break;
+		}
+		return 0;
+	}
+	return p->events & (POLLIN | POLLOUT); // files, NUL, the screen: always ready
+}
+
+int poll(struct pollfd *fds, nfds_t nfds, int timeout)
+{
+	ULONGLONG start = GetTickCount64();
+	for (;;)
+	{
+		int ready = 0;
+		for (nfds_t i = 0; i < nfds; i++)
+		{
+			fds[i].revents = (int)fds[i].fd < 0 ? 0 : poll_look(fds + i);
+			if (fds[i].revents) ready++;
+		}
+		ULONGLONG spent = GetTickCount64() - start;
+		if (ready || (timeout >= 0 && spent >= (ULONGLONG)timeout)) return ready;
+		ULONGLONG left = timeout < 0 ? 10 : (ULONGLONG)timeout - spent;
+		Sleep(left < 10 ? (DWORD)left : 10);
+	}
+}
+
 void sync(void) {}
 unsigned int alarm(unsigned int seconds) { (void)seconds; errno = ENOSYS; return 0; }
 int nice(int inc) { (void)inc; return 0; }
@@ -1310,6 +1356,26 @@ int tcsetattr(int fd, int action, const struct termios *t)
 		SetConsoleMode(out, omode | ENABLE_PROCESSED_OUTPUT | ENABLE_VIRTUAL_TERMINAL_PROCESSING);
 	return 0;
 }
+
+int tcdrain(int fd)
+{
+	DWORD mode;
+	if (console_of(fd, &mode)) return 0; // what is written to the console is on the screen
+	errno = ENOTTY;
+	return -1;
+}
+
+int tcflush(int fd, int queue)
+{
+	DWORD mode;
+	HANDLE h = console_of(fd, &mode);
+	if (!h) { errno = ENOTTY; return -1; }
+	if (queue != TCOFLUSH) FlushConsoleInputBuffer(h); // refused for the screen: nothing to drop there
+	return 0;
+}
+
+int tcflow(int fd, int action) { (void)fd; (void)action; errno = ENOSYS; return -1; }
+int tcsendbreak(int fd, int duration) { (void)fd; (void)duration; errno = ENOSYS; return -1; }
 
 int ioctl(int fd, unsigned long request, ...)
 {

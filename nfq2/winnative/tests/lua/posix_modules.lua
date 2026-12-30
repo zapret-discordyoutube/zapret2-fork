@@ -46,6 +46,33 @@ if rfd then
 	unistd.close(rfd); unistd.close(wfd)
 end
 
+print("step: 4a.") -- poll: an empty pipe, a full one, both at once, a closed writer, a number that is no file
+local poll = require "posix.poll"
+local r4, w4 = unistd.pipe()
+check(poll.rpoll(r4, 50) == 0, "poll: an empty pipe times out")
+unistd.write(w4, "x")
+check(poll.rpoll(r4, 1000) == 1, "poll: a pipe with data is ready")
+local set = { [r4] = { events = { IN = true } }, [w4] = { events = { OUT = true } } }
+check(poll.poll(set, 0) == 2 and set[r4].revents.IN and set[w4].revents.OUT, "poll: both ends are ready")
+unistd.read(r4, 1)
+set = { [r4] = { events = { IN = true } } }
+check(poll.poll(set, 0) == 0, "poll: nothing more to read")
+unistd.close(w4)
+check(poll.poll(set, 1000) == 1 and set[r4].revents.HUP and not set[r4].revents.IN, "poll: the writer is gone")
+unistd.close(r4)
+check(poll.poll(set, 0) == 1 and set[r4].revents.NVAL, "poll: a closed number")
+set = { [-1] = { events = { IN = true } } }
+check(poll.poll(set, 0) == 0, "poll: a negative number is passed over")
+
+print("step: 4b.") -- termio: a file is no terminal
+local termio = require "posix.termio"
+local tf = os.tmpname()
+local th = assert(io.open(tf, "w"))
+local tfd = require("posix.stdio").fileno(th)
+check(termio.tcgetattr(tfd) == nil and termio.tcdrain(tfd) == nil and termio.tcflush(tfd, termio.TCIFLUSH) == nil, "termio: a file is no terminal")
+check(poll.rpoll(tfd, 0) == 1, "poll: a file is ready")
+th:close(); os.remove(tf)
+
 print("step: 5.") -- start processes, wait for them, kill one (the blockcheck use case)
 local function start(cmd)
 	local h = io.popen('powershell -NoProfile -Command "$p = Start-Process -PassThru -WindowStyle Hidden ' .. cmd .. '; $p.Id"')
