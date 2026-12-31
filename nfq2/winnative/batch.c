@@ -354,6 +354,7 @@ static void send_run(void)
 	}
 }
 
+void wn_files_flush(void); // compat.c
 static void wn_batch_flush(void)
 {
 	if (run_count)
@@ -375,6 +376,7 @@ BOOL wn_WinDivertRecvEx(HANDLE handle, VOID *pPacket, UINT packetLen, UINT *pRec
 	if (!loaded) { loaded = true; wn_keep_memory(); }
 	// receive buffer is about to be overwritten
 	wn_batch_flush();
+	wn_files_flush();
 	lag_check();
 	load_check();
 	wn_control_poll();

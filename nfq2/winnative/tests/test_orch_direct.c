@@ -145,6 +145,7 @@ static void test_proof(void)
 	for (unsigned i = 0; i < 20000; i++) { ip(c, 100 + i * 419); orch_proof_win(&proof, c); }
 	for (int i = 0; i < 5; i++) orch_proof_win(&proof, a);
 	CHECK(!orch_proof_ok(&proof, a), "still known after 20000 other addresses");
+	CHECK(orch_proof_needed(&proof, a) && !orch_proof_needed(&proof, c), "a bypass was needed there, not here");
 	ip(c, 9999991);
 	for (int i = 0; i < 3; i++) orch_proof_win(&proof, c);
 	CHECK(orch_proof_ok(&proof, c), "a full table still learns");

@@ -661,6 +661,42 @@ static void test_quic_off(void)
 	orch_pool_destroy(p);
 }
 
+/* owner 31.12.2026: an address that never answers QUIC is refused at once, but QUIC is never closed for good */
+static void test_a_silent_quic_address(void)
+{
+	int n;
+	CHECK(!orch_qaddr_refused("147.45.157.50", 100));
+	CHECK(!orch_qaddr_fail("147.45.157.50", 100, &n) && n == 1);
+	CHECK(!orch_qaddr_fail("147.45.157.50", 101, &n) && !orch_qaddr_refused("147.45.157.50", 101));
+	CHECK(orch_qaddr_fail("147.45.157.50", 102, &n) && n == 3);
+	CHECK(orch_qaddr_refused("147.45.157.50", 103) && orch_qaddr_refused("147.45.157.50", 341));
+	CHECK(!orch_qaddr_fail("147.45.157.50", 104, &n));           /* one that was under way: no second line of the log */
+	CHECK(!orch_qaddr_refused("147.45.157.50", 343));            /* a real try */
+	CHECK(orch_qaddr_fail("147.45.157.50", 347, &n) && orch_qaddr_refused("147.45.157.50", 580) && !orch_qaddr_refused("147.45.157.50", 588));
+	orch_qaddr_answered("147.45.157.50", 590);                   /* it came to life */
+	for (int i = 0; i < 9; i++) CHECK(!orch_qaddr_fail("147.45.157.50", 600 + i, &n));
+	CHECK(!orch_qaddr_refused("147.45.157.50", 610) && !orch_qaddr_refused("", 610) && !orch_qaddr_fail("", 610, &n));
+	/* the table is full: the oldest goes, nothing breaks */
+	char ip[46];
+	for (int i = 0; i < 700; i++) { snprintf(ip, sizeof(ip), "10.0.%d.%d", i / 250, i % 250); orch_qaddr_fail(ip, 1000 + i, &n); }
+	orch_pool *p = pool_new(4, 0);
+	CHECK(orch_choose_dead(p, "a.io", 1) == -1);
+	orch_pool_set_off(p, 3);
+	CHECK(orch_choose_dead(p, "a.io", 1) == 3 && last_choose_n == ORCH_WHY_DEAD);
+	CHECK(orch_load_user_lock(p, "pin.io", 2) && orch_choose_dead(p, "pin.io", 1) == -1);
+	/* a proven lock survives an address that does not know QUIC (google.com on the owner's PC: 28 successes, lost to 147.45.157.50) */
+	for (int i = 0; i < 6; i++) { orch_server(p, "142.251.14.0/24"); orch_report(p, "g.com", 1, true, 10 + i); }
+	CHECK(orch_host_lock(p, "g.com") == 1);
+	for (int i = 0; i < 6; i++) { orch_server(p, "147.45.157.0/24"); orch_report(p, "g.com", 1, false, 20 + i); }
+	CHECK(orch_host_lock(p, "g.com") == 1);
+	orch_server(p, "147.45.157.0/24");
+	CHECK(orch_quic_stuck(p, "g.com", 1, 30) == 0 && orch_host_lock(p, "g.com") == 1);
+	orch_server(p, "142.251.14.0/24");
+	CHECK(orch_choose(p, "g.com", 31) == 1);
+	CHECK(orch_quic_stuck(p, "g.com", 1, 32) == 120 && orch_host_lock(p, "g.com") == -1); /* on a server that knows it: as before */
+	orch_pool_destroy(p);
+}
+
 static void test_quic_stuck_is_short(void)
 {
 	/* owner 2026-12-18: nothing is switched off wholesale. A stuck QUIC handshake turns QUIC off only when
@@ -682,10 +718,10 @@ static void test_quic_stuck_is_short(void)
 	CHECK(c != off && c != a && c != b);
 	orch_report(p, "m.io", c, true, 470);  /* the handshake ended: the series starts again */
 	CHECK(orch_quic_stuck(p, "m.io", c, 480) == 120);
-	/* the windows grow and stop at an hour */
+	/* the windows grow and stop at ten minutes */
 	double w = 0;
 	for (int i = 0; i < 8; i++) w = orch_quic_stuck(p, "cap.io", 1, 1000);
-	CHECK(w == 3600);
+	CHECK(w == 600);
 	/* another strategy worked here: nothing is turned off, the next connection takes it */
 	orch_report(p, "k.io", 1, true, 10);
 	orch_report(p, "k.io", 2, true, 10);
@@ -2096,6 +2132,7 @@ int main(void)
 	test_plain_strategies_first_when_fakes_reach_the_server();
 	test_quic_packets();
 	test_quic_off();
+	test_a_silent_quic_address();
 	test_quic_stuck_is_short();
 	test_ipv6_apart();
 	test_address_neighbours();

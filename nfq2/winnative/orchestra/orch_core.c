@@ -2155,12 +2155,14 @@ bool orch_host_is_off(orch_pool *p, const char *host, double now)
 }
 
 #define OFF_BASE_S 120.0
-#define OFF_MAX_S 3600.0
+#define OFF_MAX_S 600.0 /* an hour until 31.12.2026: a browser that comes back to QUIC must get a real try */
 double orch_quic_stuck(orch_pool *p, const char *name, int idx, double now)
 {
 	if (!p || idx < 0 || idx >= p->n) return 0;
 	host_t *h = host_get(p, name, true);
 	if (!h || !host_grow(h, p->n)) return 0;
+	/* a server that never answered here, while others of the site do: its own trouble (server_report) */
+	if (p->srv[0] && !h->pinned && works_elsewhere(p, h, now) && !answered_before(p, h)) return 0;
 	/* a stuck handshake is final for this strategy here: it goes behind the others, a lock of it goes now
 	 * (n -2 of the event: the QUIC handshake got stuck) */
 	h->miss[idx] = 2;
@@ -2180,6 +2182,64 @@ double orch_quic_stuck(orch_pool *p, const char *name, int idx, double now)
 	if (h->off_n < 255) h->off_n++;
 	h->off_until = now + w;
 	return w;
+}
+
+#define QADDR_SLOTS 256
+static struct { char ip[46]; double t, refuse_until; int fails; bool answered; } qaddr[QADDR_SLOTS];
+static int qaddr_find(const char *ip)
+{
+	if (!ip || !*ip) return -1;
+	for (int i = 0; i < QADDR_SLOTS; i++) if (qaddr[i].ip[0] && !strcmp(qaddr[i].ip, ip)) return i;
+	return -1;
+}
+static int qaddr_slot(const char *ip, double now)
+{
+	int i = qaddr_find(ip), old = 0;
+	if (i < 0)
+	{
+		if (!ip || !*ip) return -1;
+		for (int k = 0; k < QADDR_SLOTS; k++)
+		{
+			if (!qaddr[k].ip[0]) { old = k; break; }
+			if (qaddr[k].t < qaddr[old].t) old = k;
+		}
+		memset(&qaddr[old], 0, sizeof(qaddr[old]));
+		snprintf(qaddr[old].ip, sizeof(qaddr[old].ip), "%s", ip);
+		i = old;
+	}
+	qaddr[i].t = now;
+	return i;
+}
+bool orch_qaddr_fail(const char *ip, double now, int *n)
+{
+	int i = qaddr_slot(ip, now);
+	*n = 0;
+	if (i < 0) return false;
+	*n = ++qaddr[i].fails;
+	if (qaddr[i].answered || qaddr[i].fails < ORCH_QADDR_FAILS || qaddr[i].refuse_until > now) return false;
+	qaddr[i].refuse_until = now + ORCH_QADDR_REFUSE_S;
+	return true;
+}
+void orch_qaddr_answered(const char *ip, double now)
+{
+	int i = qaddr_slot(ip, now);
+	if (i < 0) return;
+	qaddr[i].answered = true;
+	qaddr[i].fails = 0;
+	qaddr[i].refuse_until = 0;
+}
+bool orch_qaddr_refused(const char *ip, double now)
+{
+	int i = qaddr_find(ip);
+	return i >= 0 && qaddr[i].refuse_until > now;
+}
+int orch_choose_dead(orch_pool *p, const char *name, double now)
+{
+	host_t *h = p && p->off >= 0 && p->off < p->n ? host_get(p, name, true) : NULL;
+	(void)now;
+	if (!h || h->pinned) return -1;
+	emit(p, ORCH_EV_CHOOSE, h, p->off, ORCH_WHY_DEAD);
+	return p->off;
 }
 
 void orch_note_big(orch_pool *p, const char *host, int idx)

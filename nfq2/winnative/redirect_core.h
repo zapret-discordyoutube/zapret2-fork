@@ -19,6 +19,10 @@ size_t wn_make_refusal(const uint8_t *pkt, size_t len, uint8_t *out, size_t cap)
 size_t wn_make_ask(const uint8_t *head, size_t head_len, uint32_t end, uint8_t last, uint8_t *out, size_t cap);
 /* an empty ACK whose first SACK block is one byte long: what such a question is answered with. The header length, 0 when not */
 size_t wn_ask_answer(const uint8_t *pkt, size_t len);
+/* the server's "none of your versions" for the first QUIC packet pkt that goes out (IPv4 or IPv6): a client has to give QUIC up at once
+ * then (RFC 9000, 6.2), and Chromium and Firefox do. "Port unreachable" would say the same, but the Windows firewall drops it, a real
+ * one too (win10 31.12.2026). out holds 110 bytes; returns the length, 0 when pkt is no long-header QUIC */
+size_t wn_make_quic_no(const uint8_t *pkt, size_t len, uint8_t *out, size_t cap);
 /* windows side (redirect.c): the filter winws2 opens WinDivert with, widened when redirects are set */
 const char *wn_redirect_filter(const char *filter);
 /* " or ip.SrcAddr==…" for the working addresses of the redirects (split.c keeps them diverted) */

@@ -112,6 +112,12 @@ bool orch_proof_ok(const orch_proof *p, const uint8_t ip[16])
 	return i >= 0 && !p->s[i].needs && p->s[i].wins >= ORCH_PROOF_WINS;
 }
 
+bool orch_proof_needed(const orch_proof *p, const uint8_t ip[16])
+{
+	int i = proof_slot((orch_proof *)p, ip, false);
+	return i >= 0 && p->s[i].needs;
+}
+
 static int find(const orch_direct *d, const uint8_t ip[16])
 {
 	for (int i = 0; i < ORCH_DIRECT_MAX; i++)

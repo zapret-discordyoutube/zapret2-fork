@@ -115,8 +115,35 @@ static void test_ask(void)
 	a[32] = 0x80; a[3] = 52; CHECK(!wn_ask_answer(a, 52), "timestamps alone");
 }
 
+static void test_quic_no(void)
+{
+	uint8_t p[1300] = { 0x45, 0, 5, 20, 1, 2, 0x40, 0, 128, 17, 0, 0, 192, 168, 1, 2, 147, 45, 157, 50, 0xC0, 1, 1, 0xBB, 5, 0, 0, 0,
+		0xC3, 0, 0, 0, 1, 8, 'd', 'e', 's', 't', 'c', 'i', 'd', '8', 3, 's', 'r', 'c', 0 }, r[110];
+	size_t n = wn_make_quic_no(p, 1300, r, sizeof(r));
+	CHECK(n == 20 + 8 + 5 + 1 + 3 + 1 + 8 + 4 && r[3] == n && r[9] == 17, "quic no v4");
+	CHECK(!memcmp(r + 12, p + 16, 4) && !memcmp(r + 16, p + 12, 4) && !memcmp(r + 20, "\x01\xBB\xC0\x01", 4), "quic no: from the server");
+	CHECK((r[28] & 0x80) && !r[29] && !r[30] && !r[31] && !r[32] && r[33] == 3 && !memcmp(r + 34, "src", 3) && r[37] == 8 && !memcmp(r + 38, "destcid8", 8) && r[46] == 0x1A, "quic no: ids swapped, version 0");
+	CHECK(verify(r, 20, 0, 0) == 0xFFFF, "quic no ip checksum");
+	uint32_t s4 = 17 + (uint32_t)(n - 20);
+	for (int i = 12; i < 20; i += 2) s4 += (uint32_t)((r[i] << 8) | r[i + 1]);
+	CHECK(verify(r, n, 20, s4) == 0xFFFF, "quic no udp checksum");
+	CHECK(!wn_make_quic_no(p, 1300, r, 40), "small buffer");
+	p[33] = 21; CHECK(!wn_make_quic_no(p, 1300, r, sizeof(r)), "a long id is none"); p[33] = 8;
+	CHECK(!wn_make_quic_no(p, 40, r, sizeof(r)), "cut inside an id");
+	p[28] = 0x43; CHECK(!wn_make_quic_no(p, 1300, r, sizeof(r)), "a short header is none"); p[28] = 0xC3;
+	p[32] = 0; CHECK(!wn_make_quic_no(p, 1300, r, sizeof(r)), "version negotiation itself is none"); p[32] = 1;
+	p[9] = 6; CHECK(!wn_make_quic_no(p, 1300, r, sizeof(r)), "TCP is none");
+	uint8_t q[1300] = { 0x60, 0, 0, 0, 4, 236, 17, 60, 0x20, 1, [23] = 1, [24] = 0xFD, [39] = 2, [40] = 0xC0, 1, 1, 0xBB, 4, 236, [48] = 0xC3, 0, 0, 0, 1, 1, 'd', 0 };
+	n = wn_make_quic_no(q, 1300, r, sizeof(r));
+	CHECK(n == 40 + 8 + 5 + 1 + 1 + 1 + 4 && r[5] == n - 40 && r[6] == 17 && r[23] == 2 && r[24] == 0x20, "quic no v6");
+	uint32_t s6 = 17 + (uint32_t)(n - 40);
+	for (int i = 8; i < 40; i += 2) s6 += (uint32_t)((r[i] << 8) | r[i + 1]);
+	CHECK(verify(r, n, 40, s6) == 0xFFFF, "quic no v6 checksum");
+}
+
 int main(void)
 {
+	test_quic_no();
 	test_ask();
 	test_reset();
 	test_widen();

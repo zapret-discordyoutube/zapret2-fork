@@ -452,6 +452,7 @@ enum {
 	                           * kbs_old / kbs_new carry the two costs */
 	ORCH_WHY_SERVER = 18,     /* chosen for this one server of the site: others of the site open (orch_server) */
 	ORCH_WHY_REFUSED = 19,    /* the browser refuses the site's answer whatever the strategy: without bypass (orch_browser_refused) */
+	ORCH_WHY_DEAD = 20,       /* this address never answered QUIC: the browser is sent to TCP at once (orch_qaddr_refused) */
 	ORCH_WHY_PLAIN = 17,      /* fakes reach this server: a strategy without fakes first */
 };
 
@@ -475,6 +476,22 @@ void orch_host_off(orch_pool *p, const char *host, double until);
  * A handshake that ends resets the series. Returns the seconds of the off window, 0 when not turned off.
  * Call it before the failure is reported. */
 double orch_quic_stuck(orch_pool *p, const char *host, int idx, double now);
+
+/* An address that has never answered QUIC in this run (a proxy of a hosts file, a server with QUIC closed). A browser of the Chromium
+ * family waits 0.35 s for QUIC on every new connection there, a refusal costs it nothing (measured 31.12.2026 with real browsers:
+ * 449 ms against 95 with no QUIC and 125 with a refusal; Firefox loses nothing either way). After ORCH_QADDR_FAILS silences the
+ * browser is refused for ORCH_QADDR_REFUSE_S, then a real try with the next strategy follows, for ever: owner 31.12.2026 «лучше один раз
+ * проверить, чем не проверить», and of 872 such addresses with three strategies failed 5.6 % answered later, of 43 with sixteen 11.6 %.
+ * The window is shorter than the 5 minutes for which Chromium itself leaves a broken QUIC alone: each time it comes back, it is a real try.
+ * An address that has answered once is never refused: after three silences in a row 34 % of them answer again.
+ * fail: true when a refusal begins; *n the silences so far */
+#define ORCH_QADDR_FAILS 3
+#define ORCH_QADDR_REFUSE_S 240.0
+bool orch_qaddr_fail(const char *ip, double now, int *n);
+void orch_qaddr_answered(const char *ip, double now);
+bool orch_qaddr_refused(const char *ip, double now);
+/* the "off" strategy of the pool for such an address (with its event), -1: the pool has none or the user has locked the site */
+int orch_choose_dead(orch_pool *p, const char *host, double now);
 bool orch_host_is_off(orch_pool *p, const char *host, double now);
 void orch_clear_dirty(orch_pool *p);
 

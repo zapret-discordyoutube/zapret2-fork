@@ -47,6 +47,7 @@ void orch_proof_win(orch_proof *p, const uint8_t ip[16]);    /* a success withou
 void orch_proof_lose(orch_proof *p, const uint8_t ip[16]);   /* a failure, with a bypass or without */
 void orch_proof_needs(orch_proof *p, const uint8_t ip[16]);  /* a bypass was chosen there */
 bool orch_proof_ok(const orch_proof *p, const uint8_t ip[16]);
+bool orch_proof_needed(const orch_proof *p, const uint8_t ip[16]); /* a bypass was chosen there once */
 
 /* the addresses that go past the engine. The caller locks */
 #define ORCH_DIRECT_MAX 64

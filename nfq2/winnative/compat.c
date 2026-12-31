@@ -264,15 +264,32 @@ char *wn_basename(char *path)
 
 // ---- append mode cache
 // upstream writes every log line as fopen("at") + fprintf + fclose. on windows that is several syscalls,
-// path conversion and antivirus scan per line. here the file stays open, fclose() only flushes.
+// path conversion and antivirus scan per line. here the file stays open, fclose() flushes at most every WN_APPEND_FLUSH_MS:
+// with the debug log on that was one write per line, up to 39000 a second (reports of 26.12.2026). what is left goes out with the next
+// receive (wn_files_flush) and at the exit.
 // the file is opened with full sharing. if somebody deletes it, it is reopened (checked once per second).
 #define WN_APPEND_MAX 4
+#define WN_APPEND_FLUSH_MS 100
+#define WN_APPEND_BUF 65536
 static struct
 {
 	char *path;
 	FILE *F;
-	DWORD checked;
+	DWORD checked, flushed;
+	bool dirty;
 } wn_append[WN_APPEND_MAX];
+
+void wn_files_flush(void)
+{
+	DWORD now = GetTickCount();
+	for (int i = 0; i < WN_APPEND_MAX; i++)
+		if (wn_append[i].dirty && now - wn_append[i].flushed >= WN_APPEND_FLUSH_MS)
+		{
+			fflush(wn_append[i].F);
+			wn_append[i].flushed = now;
+			wn_append[i].dirty = false;
+		}
+}
 
 static FILE *append_open(const wchar_t *w, bool binary_plus)
 {
@@ -324,6 +341,9 @@ static FILE *append_get(const char *path, const char *mode)
 	{
 		wn_append[free_slot].F = F;
 		wn_append[free_slot].checked = GetTickCount();
+		wn_append[free_slot].flushed = 0;
+		wn_append[free_slot].dirty = false;
+		setvbuf(F, NULL, _IOFBF, WN_APPEND_BUF);
 	}
 	// no free slot : the caller gets an ordinary stream and fclose() really closes it
 	return F;
@@ -333,8 +353,10 @@ int wn_fclose(FILE *f)
 	for (int i = 0; i < WN_APPEND_MAX; i++)
 		if (wn_append[i].path && wn_append[i].F == f)
 		{
-			int r = fflush(f);
+			int r = ferror(f) ? EOF : 0;
 			DWORD now = GetTickCount();
+			wn_append[i].dirty = true;
+			wn_files_flush();
 			if (now - wn_append[i].checked >= 1000)
 			{
 				wn_append[i].checked = now;
@@ -344,6 +366,7 @@ int wn_fclose(FILE *f)
 					free(wn_append[i].path);
 					wn_append[i].path = NULL;
 					wn_append[i].F = NULL;
+					wn_append[i].dirty = false;
 				}
 			}
 			return r;

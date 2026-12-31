@@ -167,6 +167,7 @@ typedef struct oconn_s {
 	bool hang_cut;               /* ... inside a record; else its request has no answer */
 	orch_stream st;              /* the answer as TLS records, in order : a cut stream ends inside a record */
 	bool quic;                   /* began with a QUIC Initial : success only when the handshake ends */
+	uint64_t t_quic_ok;          /* its handshake ended (quic_not_stuck) */
 	uint8_t rst[60];             /* the server's refusal for this connection, ready to send (refuse), rst_len 0 none */
 	uint8_t rst_len;
 	unsigned rst_if, rst_sub;    /* the interface it goes in by */
@@ -368,6 +369,7 @@ uint32_t wn_rst_seq, wn_rst_ack;
  * substitute: it answers the film of the first one with 400 or 421. So a server that says nothing is refused to the player */
 bool wn_out_if(unsigned *idx, unsigned *sub);
 void wn_send_in(const uint8_t *pkt, size_t len, unsigned idx, unsigned sub);
+size_t wn_make_quic_no(const uint8_t *pkt, size_t len, uint8_t *out, size_t cap);
 size_t wn_make_refusal(const uint8_t *pkt, size_t len, uint8_t *out, size_t cap);
 size_t wn_make_reset(const uint8_t *pkt, size_t len, uint32_t seq, uint32_t ack, uint8_t *out, size_t cap);
 static bool report_refused;
@@ -2175,6 +2177,13 @@ extern void (*wn_direct_off_hook)(unsigned long code);
 #define DIRECT_BUSY_S 3.0
 static orch_proof direct_proof;
 static orch_book direct_said, direct_busy;
+/* Transfers the engine does nothing to, yet every packet of them went through it: 65-70 MB/s and a whole core of the processor against
+ * 2500 MB/s past it (win10 31.12.2026). Reports of 23-31.12.2026: 81 % of the 1722 heavy uploads kept in the engine were of torrents. TCP
+ * without a site name gets no profile at all, the orchestrator never hears of it (idle_flows asks the connection table of the engine);
+ * UDP peers do have one and are left alone (torrent_flow), their addresses are remembered here */
+static orch_book direct_peers;
+#define DIRECT_PEER_S 21600.0
+#define IDLE_PACKETS 20
 extern void (*wn_direct_back_hook)(const uint8_t ip[16], double seconds, int why);
 extern void (*wn_direct_slow_hook)(const uint8_t ip[16], unsigned ms, bool back, unsigned stood, bool care);
 
@@ -2285,6 +2294,40 @@ static const oconn *direct_ready(const char *text, uint64_t ms)
 	return best;
 }
 
+/* does the engine leave every connection with this address alone? peer: a profile that leaves it alone (torrent_flow). A connection of
+ * a few packets may still show its name and get a profile: it is waited for. 0 no, else how many connections */
+static int idle_flows(const uint8_t ip[16], bool peer)
+{
+	static const uint8_t v4[12] = { 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xFF, 0xFF };
+	const bool is4 = !memcmp(ip, v4, 12);
+	struct timespec now;
+	int n = 0;
+	t_conntrack_pool *t, *tmp;
+	if (clock_gettime(CLOCK_BOOT_OR_UPTIME, &now)) return 0; /* the clock of conntrack.c */
+	HASH_ITER(hh, params.conntrack.pool, t, tmp)
+	{
+		/* whoever opened it: a peer of a torrent may have called this computer */
+		if (is4 ? t->conn.l3proto != IPPROTO_IP || (memcmp(&t->conn.dst.ip, ip + 12, 4) && memcmp(&t->conn.src.ip, ip + 12, 4))
+			: t->conn.l3proto != IPPROTO_IPV6 || (memcmp(&t->conn.dst.ip6, ip, 16) && memcmp(&t->conn.src.ip6, ip, 16))) continue;
+		const t_ctrack *k = &t->track;
+		if (!k->dp || (LIST_FIRST(&k->dp->lua_desync) && !peer)) return 0;
+		if (k->pos.client.pcounter + k->pos.server.pcounter < IDLE_PACKETS && now.tv_sec - k->pos.t_last.tv_sec < 10) return 0;
+		n++;
+	}
+	return n;
+}
+
+/* nothing on this address needs the engine: no strategy was ever chosen for it, no call or chat runs on it */
+static bool direct_peer_ready(const uint8_t ip[16], const char *text, double now)
+{
+	oconn *c, *tmp;
+	if (orch_proof_needed(&direct_proof, ip) || chat_on(text)) return false;
+	if (!idle_flows(ip, orch_book_has(&direct_peers, ip, now, DIRECT_PEER_S))) return false;
+	HASH_ITER(hh, conns, c, tmp)
+		if (!strcmp(c->ip, text) && (c->strat >= 0 || !c->done)) return false;
+	return true;
+}
+
 /* how long this address has been heavy without a break, ms */
 static uint64_t hot_for(const uint8_t ip[16], uint64_t ms)
 {
@@ -2335,15 +2378,18 @@ static void direct_hot(const uint8_t ip[16], unsigned rate, int seconds, bool do
 	if (!(is4 ? inet_ntop(AF_INET, ip + 12, text, sizeof(text)) : inet_ntop(AF_INET6, ip, text, sizeof(text)))) return;
 	if (is4 && wn_redirect_has(ip + 12)) { direct_no_say(ip, text, rate, down, "redirect", ms, now); return; }
 	const oconn *best = orch_proof_ok(&direct_proof, ip) ? direct_ready(text, ms) : NULL;
-	direct_no = "bypass"; /* an upload: a bypass is or was needed here, or not enough is known yet */
-	bool in_only = !best && down;
+	/* an upload: a bypass is or was needed here, or not enough is known yet */
+	direct_no = "bypass";
+	bool peer = !best && direct_peer_ready(ip, text, now);
+	bool in_only = !best && !peer && down;
 	if (in_only) best = direct_in_ready(text, ms);
-	if (!best) { if (wn_direct_on()) direct_no_say(ip, text, rate, down, direct_no, ms, now); return; }
+	if (!best && !peer) { if (wn_direct_on()) direct_no_say(ip, text, rate, down, direct_no, ms, now); return; }
 	/* a filter asked for while the processor of the network card is full gets in when the load is over, and the network of the whole
 	 * computer stands meanwhile: pauses above 0.3 s in 6 of 40 runs, none in 20 without asking (win10 2026-12-26). Not everywhere: the
 	 * owner's PC takes it at once at 90 %, and waiting for a calmer second cost it three. So only where Windows was slow once */
 	if (wn_direct_slow_here() && wn_watch_full()) { direct_no_say(ip, text, rate, down, "busy", ms, now); return; }
 	if (!wn_direct_ask(ip, in_only)) return;
+	if (peer && orch_book_has(&direct_peers, ip, now, DIRECT_PEER_S)) orch_book_note(&direct_peers, ip, now);
 	HASH_ITER(hh, conns, c, tmp)
 		if (!strcmp(c->ip, text))
 		{
@@ -2354,10 +2400,10 @@ static void direct_hot(const uint8_t ip[16], unsigned rate, int seconds, bool do
 	if (orch_book_has(&direct_said, ip, now, DIRECT_SAY_S)) return;
 	orch_book_note(&direct_said, ip, now);
 	char host[ORCH_HOST_MAX * 2], app[100], line[900];
-	json_str(host, sizeof(host), best->sni[0] ? best->sni : best->host);
-	json_str(app, sizeof(app), best->app);
-	snprintf(line, sizeof(line), "{\"t\":%.0f,\"ev\":\"direct\",\"pool\":\"%s\",\"host\":\"%s\",\"strategy\":\"\",\"ok\":0,\"fail\":0,\"n\":%u,\"ip\":\"%s\",\"port\":%u,\"app\":\"%s\",\"half\":%d,\"after\":%llu}",
-		now, orch_pool_key(best->op->pool), host, rate, text, (unsigned)best->port, app, in_only, (unsigned long long)waited);
+	json_str(host, sizeof(host), !best ? text : best->sni[0] ? best->sni : best->host);
+	json_str(app, sizeof(app), best ? best->app : "");
+	snprintf(line, sizeof(line), "{\"t\":%.0f,\"ev\":\"direct\",\"pool\":\"%s\",\"host\":\"%s\",\"strategy\":\"\",\"ok\":0,\"fail\":0,\"n\":%u,\"ip\":\"%s\",\"port\":%u,\"app\":\"%s\",\"half\":%d,\"peer\":%d,\"after\":%llu}",
+		now, best ? orch_pool_key(best->op->pool) : "unknown", host, rate, text, best ? (unsigned)best->port : 0u, app, in_only, peer, (unsigned long long)waited);
 	DLOG("orchestra: %s\n", line);
 	orch_events_put(line);
 }
@@ -2735,6 +2781,45 @@ static bool rest_now(const oconn *c)
 	int tried = 0, r = c->op && !c->op->voice && (strchr(c->host, '/') || !strcmp(orch_pool_key(c->op->pool), "quic")) ? orch_rest(c->op->pool, c->host, now_wall(), &tried) : ORCH_REST_NO;
 	if (r == ORCH_REST_BEGINS) rest_say(c, "rest", tried);
 	return r != ORCH_REST_NO;
+}
+/* the program is told at once that there is no QUIC, instead of waiting for an answer that is not going to come. Browsers only: they
+ * have TCP beside QUIC, another program may take it for the end */
+static void quic_refuse(const oconn *c, const struct dissect *dis)
+{
+	uint8_t no[110];
+	unsigned idx, sub;
+	if (!orch_app_browser(c->app) || !dis->data_pkt || !wn_out_if(&idx, &sub)) return;
+	size_t n = wn_make_quic_no(dis->data_pkt, dis->len_pkt, no, sizeof(no));
+	if (n) wn_send_in(no, n, idx, sub);
+}
+static void quic_dead_say(const oconn *c, int n)
+{
+	char host[ORCH_HOST_MAX * 2], app[140], line[600];
+	json_str(host, sizeof(host), c->sni[0] ? c->sni : c->host);
+	json_str(app, sizeof(app), c->app);
+	snprintf(line, sizeof(line), "{\"t\":%.0f,\"ev\":\"quic_dead\",\"pool\":\"%s\",\"host\":\"%s\",\"strategy\":\"\",\"ok\":0,\"fail\":0,\"n\":%d,\"sec\":%.0f,\"ip\":\"%s\",\"port\":%u,\"app\":\"%s\"}",
+		now_wall(), orch_pool_key(c->op->pool), host, n, ORCH_QADDR_REFUSE_S, c->ip, (unsigned)c->port, app);
+	DLOG("orchestra: %s\n", line);
+	orch_events_put(line);
+}
+/* no answer to QUIC. Only while other servers are heard: when the whole line stands, every address is silent */
+static void quic_silent(const oconn *c)
+{
+	int n;
+	if (c->quic && !c->in_data && c->ip[0] && !c->quiet && c->strat != orch_pool_off(c->op->pool) && others_heard(c->ip, c->t_out_ms) &&
+	    orch_qaddr_fail(c->ip, now_wall(), &n)) quic_dead_say(c, n);
+}
+/* A handshake that did not end is the filter's work only when the browser goes on and gets nothing. Reports of 23-31.12.2026: in 1696 of
+ * 3306 "stuck" ones it had sent nothing at all after the server's answer: a spare connection it left itself (Firefox above all), and in
+ * 70 % of these another QUIC connection of the site was working at that very moment. The strategy lost its lock for it, QUIC was turned
+ * off. The same strategy at work here in the same seconds clears it too */
+static bool quic_not_stuck(const oconn *c, uint64_t ms)
+{
+	if (!c->out_after_in) return true;
+	oconn *o, *tmp;
+	HASH_ITER(hh, conns, o, tmp)
+		if (o != c && o->quic && o->op == c->op && o->strat == c->strat && o->t_quic_ok && ms - o->t_quic_ok <= 10000 && !strcmp(o->host, c->host)) return true;
+	return false;
 }
 static bool peer_offline(const oconn *c)
 {
@@ -3444,15 +3529,17 @@ static void purge(time_t now)
 				if (c->out_data && c->t_out_ms && ms - c->t_out_ms >= silence_enough(c, ms))
 				{
 					if (c->udp && !c->quic) udp_fail_rotate(c, "silent");
-					else conn_finish(c, false, "silent");
+					else { quic_silent(c); conn_finish(c, false, "silent"); }
 				}
 			}
 			else if (c->quic)
 			{
 				/* the server answered the Initial, but no 1-RTT packet came : the browser waits for the
 				 * handshake and only then falls back to TCP, the page opens ~10 s late */
-				if (ms - c->t_in_ms >= QUIC_HANDSHAKE_MS)
+				if (ms - c->t_in_ms >= QUIC_HANDSHAKE_MS && quic_not_stuck(c, ms)) c->done = true;
+				else if (ms - c->t_in_ms >= QUIC_HANDSHAKE_MS)
 				{
+					orch_server(c->op->pool, c->srv);
 					/* not a whole hour off at once: a short window only when nothing else worked here */
 					report_off = orch_quic_stuck(c->op->pool, c->host, c->strat, now_wall());
 					conn_finish(c, false, "quic_stuck");
@@ -3975,7 +4062,7 @@ static void orch_packet(oprofile *op, const t_lua_desync_context *ctx)
 			if (!strchr(c->host, '/'))
 			{
 				net_of(c->net, sizeof(c->net), c->ip);
-				if (dis->tcp || is_video_site(c->host)) srv_of(c->srv, sizeof(c->srv), c->ip, c->host);
+				if (dis->tcp || is_video_site(c->host) || (dis->udp && orch_quic_initial(dis->data_payload, dis->len_payload))) srv_of(c->srv, sizeof(c->srv), c->ip, c->host);
 			}
 #if HAS_APPLIST == 1
 			if (ct->process_name) snprintf(c->app, sizeof(c->app), "%s", ct->process_name);
@@ -4019,6 +4106,8 @@ static void orch_packet(oprofile *op, const t_lua_desync_context *ctx)
 			}
 			else if (torrent_flow(c, dis))
 			{
+				uint8_t peer[16];
+				if (ip16_of(c->ip, peer)) orch_book_note(&direct_peers, peer, now_wall());
 				c->strat = -1;
 				c->done = true;
 				c->left_alone = true;
@@ -4029,6 +4118,9 @@ static void orch_packet(oprofile *op, const t_lua_desync_context *ctx)
 				c->done = true;
 				c->left_alone = true;
 			}
+			else if (dis->udp && orch_app_browser(c->app) && orch_quic_initial(dis->data_payload, dis->len_payload) && orch_qaddr_refused(c->ip, now_wall()) &&
+			         (c->strat = orch_choose_dead(op->pool, c->host, now_wall())) >= 0)
+				c->udp = c->done = true;
 			/* (c->udp is set further down, with the first packet judged: dis says it already) */
 			else if (dis->udp && rest_now(c))
 			{
@@ -4102,6 +4194,8 @@ static void orch_packet(oprofile *op, const t_lua_desync_context *ctx)
 	}
 	if (c->done && c->watch && c->strat >= 0) { watch_packet(c, dis, in); purge(time(NULL)); return; }
 	if (c->done && c->late_check && in && dis->tcp && dis->len_payload && c->strat >= 0) late_answer(c);
+	if (!in && dis->udp && c->strat >= 0 && c->strat == orch_pool_off(op->pool)) quic_refuse(c, dis);
+	if (in && dis->udp && c->quic && !c->in_data && c->ip[0]) orch_qaddr_answered(c->ip, now_wall());
 	if (c->done || c->strat < 0) { purge(time(NULL)); return; }
 
 	if (dis->tcp)
@@ -4345,16 +4439,17 @@ static void orch_packet(oprofile *op, const t_lua_desync_context *ctx)
 		if (op->voice && !c->vport) c->vport = ntohs(in ? dis->udp->uh_dport : dis->udp->uh_sport);
 		if (in) { c->in_data++; c->in_bytes += dis->len_payload; if (!c->t_in_ms) c->t_in_ms = ms; c->t_last_in_ms = ms; c->out_since_in = 0; }
 		else { c->out_data++; c->out_bytes += dis->len_payload; if (!c->t_out_ms) c->t_out_ms = ms; c->out_since_in++; }
+		if (c->quic && !in && c->in_data) c->out_after_in = true;
 		if (c->quic)
 		{
 			/* QUIC works when the server sends 1-RTT data; the first answer alone is only the handshake */
-			if (in && orch_quic_short(dis->data_payload, dis->len_payload)) conn_finish(c, true, "quic_ok");
+			if (in && orch_quic_short(dis->data_payload, dis->len_payload)) { c->t_quic_ok = ms; conn_finish(c, true, "quic_ok"); }
 			/* no answer only after UDP_ANSWER_MS too: Chrome sends its Initial and the retries in one burst,
 			 * udp_out packets went out before any server could answer (owner 2026-12-18: all 68 QUIC "no answer"
 			 * of a session were judged at 0.0 s; gstatic.com 6 ok / 32 fail, false failures that turned QUIC off
 			 * and moved sites to worse strategies, pages opened slowly) */
 			else if (!c->in_data && c->out_data >= op->udp_out && ms - c->t_out_ms >= UDP_ANSWER_MS)
-				conn_finish(c, false, "udp_no_answer");
+				{ quic_silent(c); conn_finish(c, false, "udp_no_answer"); }
 		}
 		else if (op->voice && c->in_data) voice_packet(c, dis->data_payload, dis->len_payload, in, ms);
 		else if (c->in_data >= op->udp_in)

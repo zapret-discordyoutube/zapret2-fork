@@ -16,6 +16,7 @@
 #include <stdio.h>
 #include <string.h>
 
+#include <stdbool.h>
 #include "redirect_core.h"
 
 #define EMPTY_CLAUSE "(!tcp or tcp.Syn or tcp.Rst or tcp.Fin or tcp.PayloadLength>0)"
@@ -220,4 +221,59 @@ size_t wn_make_refusal(const uint8_t *pkt, size_t len, uint8_t *out, size_t cap)
 	memcpy(back + hl, pkt + hl + 2, 2);
 	memcpy(back + hl + 2, pkt + hl, 2);
 	return wn_make_reset(back, hl + 20, pkt[hl + 13] & 0x10 ? get32(pkt + hl + 8) : 0, next, out, cap);
+}
+
+size_t wn_make_quic_no(const uint8_t *pkt, size_t len, uint8_t *out, size_t cap)
+{
+	bool v4 = len >= 28 && (pkt[0] >> 4) == 4, v6 = len >= 48 && (pkt[0] >> 4) == 6;
+	size_t hl = v4 ? (size_t)(pkt[0] & 0x0F) * 4 : 40, head = v4 ? 20 : 40;
+	if ((!v4 && !v6) || hl < 20 || len < hl + 8 + 7 || pkt[v4 ? 9 : 6] != 17) return 0;
+	if (v4 && ((pkt[6] & 0x3F) || pkt[7])) return 0; /* a fragment */
+	const uint8_t *q = pkt + hl + 8, *end = pkt + len;
+	/* a long header with a version: the client is still at the handshake */
+	if (!(q[0] & 0x80) || !(q[1] | q[2] | q[3] | q[4])) return 0;
+	size_t dl = q[5];
+	if (dl > 20 || q + 6 + dl + 1 > end) return 0;
+	size_t sl = q[6 + dl];
+	if (sl > 20 || q + 7 + dl + sl > end) return 0;
+	size_t ul = 8 + 5 + 1 + sl + 1 + dl + 4, total = head + ul;
+	if (cap < total) return 0;
+	memset(out, 0, total);
+	uint8_t *u = out + head, *p = u + 8;
+	uint32_t s;
+	uint16_t c;
+	if (v4)
+	{
+		out[0] = 0x45;
+		out[2] = (uint8_t)(total >> 8); out[3] = (uint8_t)total;
+		out[8] = 64; out[9] = 17;
+		memcpy(out + 12, pkt + 16, 4);
+		memcpy(out + 16, pkt + 12, 4);
+		c = fold(sum16(out, 20, 0));
+		out[10] = (uint8_t)(c >> 8); out[11] = (uint8_t)c;
+		s = sum16(out + 12, 8, 17 + (uint32_t)ul);
+	}
+	else
+	{
+		out[0] = 0x60;
+		out[4] = (uint8_t)(ul >> 8); out[5] = (uint8_t)ul;
+		out[6] = 17; out[7] = 64;
+		memcpy(out + 8, pkt + 24, 16);
+		memcpy(out + 24, pkt + 8, 16);
+		s = sum16(out + 8, 32, 17 + (uint32_t)ul);
+	}
+	memcpy(u, pkt + hl + 2, 2);
+	memcpy(u + 2, pkt + hl, 2);
+	u[4] = (uint8_t)(ul >> 8); u[5] = (uint8_t)ul;
+	p[0] = 0xC0 | (q[0] & 0x3F);           /* version 0: version negotiation (RFC 9000, 17.2.1) */
+	p[5] = (uint8_t)sl;
+	memcpy(p + 6, q + 7 + dl, sl);
+	p[6 + sl] = (uint8_t)dl;
+	memcpy(p + 7 + sl, q + 6, dl);
+	memset(p + 7 + sl + dl, 0, 4);
+	p[7 + sl + dl] = 0x1A; p[8 + sl + dl] = 0x2A; p[9 + sl + dl] = 0x3A; p[10 + sl + dl] = 0x4A; /* a reserved version nobody speaks */
+	c = fold(sum16(u, ul, s));
+	if (!c) c = 0xFFFF;
+	u[6] = (uint8_t)(c >> 8); u[7] = (uint8_t)c;
+	return total;
 }
