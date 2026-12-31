@@ -19,7 +19,7 @@
 #include <stdint.h>
 
 /* packets per second by address */
-#define ORCH_HEAT_SLOTS 1024
+#define ORCH_HEAT_SLOTS 4096
 typedef struct { struct { uint8_t ip[16]; uint32_t t, n, bt, bn; uint8_t used, hot; } s[ORCH_HEAT_SLOTS]; } orch_heat;
 /* one packet of ip. When a second of it is over and it had limit packets: how many such seconds in a row (1..255), *rate is
  * packets per second. Else 0 */
@@ -50,7 +50,7 @@ bool orch_proof_ok(const orch_proof *p, const uint8_t ip[16]);
 bool orch_proof_needed(const orch_proof *p, const uint8_t ip[16]); /* a bypass was chosen there once */
 
 /* the addresses that go past the engine. The caller locks */
-#define ORCH_DIRECT_MAX 64
+#define ORCH_DIRECT_MAX 512         /* 64 until 31.12.2026: a torrent sends to hundreds of peers at once */
 #define ORCH_DIRECT_TTL_MS 120000   /* below the 300 s after which the engine forgets a silent connection */
 #define ORCH_DIRECT_CALM_MS 250     /* a new connection was opened: the engine has to see it first, then its state decides (orch_engine.c) */
 #define ORCH_DIRECT_CALM_SLOW_MS 1500 /* where Windows was slow with a filter (slow): connections 0.3 s apart made it put and take the filter all the time */

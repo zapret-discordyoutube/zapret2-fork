@@ -143,6 +143,8 @@ bool windivert_send(const uint8_t *packet, size_t len, const WINDIVERT_ADDRESS *
 void orch_voice_hook(const uint8_t *pkt, size_t len, bool out);
 void wn_heat_packet(const uint8_t *p, size_t len, bool out); /* exempt.c */
 void orch_call_end(void);
+extern bool orch_touched;                  /* a function of a strategy ran for this packet (orch_engine.c) */
+extern uint32_t orch_packets, orch_idle;   /* for the line about the load: packets, and those the engine only let through */
 void orch_chat_hook(const uint8_t *pkt, size_t len, bool out);
 void orch_ask_hook(const uint8_t *pkt, size_t len, size_t hl);
 
@@ -206,7 +208,10 @@ uint8_t __wrap_dpi_desync_packet(uint32_t fwmark, const char *ifin, const char *
 		if (npairs == 0) return V_PASS;
 	}
 	size_t cap = *len_mod_pkt;
+	orch_touched = false;
 	uint8_t v = redirect_packet(fwmark, ifin, ifout, data_pkt, len_pkt, mod_pkt, len_mod_pkt);
+	orch_packets++;
+	if (!orch_touched) orch_idle++;
 	orch_call_end();
 	if (ifout && *ifout && winfix_on())
 	{

@@ -2177,6 +2177,7 @@ extern void (*wn_direct_off_hook)(unsigned long code);
 #define DIRECT_BUSY_S 3.0
 static orch_proof direct_proof;
 static orch_book direct_said, direct_busy;
+unsigned wn_direct_away(void);
 /* Transfers the engine does nothing to, yet every packet of them went through it: 65-70 MB/s and a whole core of the processor against
  * 2500 MB/s past it (win10 31.12.2026). Reports of 23-31.12.2026: 81 % of the 1722 heavy uploads kept in the engine were of torrents. TCP
  * without a site name gets no profile at all, the orchestrator never hears of it (idle_flows asks the connection table of the engine);
@@ -2406,6 +2407,39 @@ static void direct_hot(const uint8_t ip[16], unsigned rate, int seconds, bool do
 		now, best ? orch_pool_key(best->op->pool) : "unknown", host, rate, text, best ? (unsigned)best->port : 0u, app, in_only, peer, (unsigned long long)waited);
 	DLOG("orchestra: %s\n", line);
 	orch_events_put(line);
+}
+
+static int light_n;
+static uint64_t light_since;
+/* from purge(): when all of them have left, no packet of theirs asks for it any more */
+static void light_say(uint64_t ms)
+{
+	static uint64_t said;
+	char line[260];
+	if (!light_n || ms - light_since < 5000 || (said && ms - said < 300000)) return;
+	snprintf(line, sizeof(line), "{\"t\":%.0f,\"ev\":\"direct_light\",\"pool\":\"\",\"host\":\"\",\"strategy\":\"\",\"ok\":0,\"fail\":0,\"n\":%d,\"away\":%u}", now_wall(), light_n, wn_direct_away());
+	orch_events_put(line);
+	said = ms;
+	light_n = 0;
+}
+
+/* a light flow (exempt.c, HEAT_LIMIT_IDLE): past the engine only when it never touches it. No line per address, one for all in five minutes */
+extern void (*wn_light_hook)(const uint8_t ip[16], unsigned rate);
+static void direct_light(const uint8_t ip[16], unsigned rate)
+{
+	static orch_book no;
+	static const uint8_t v4[12] = { 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xFF, 0xFF };
+	char text[INET6_ADDRSTRLEN];
+	double now = now_wall();
+	uint64_t ms = now_ms();
+	bool is4 = !memcmp(ip, v4, 12);
+	(void)rate;
+	if (!wn_direct_on() || wn_direct_slow_here() || orch_book_has(&no, ip, now, 20)) return;
+	if (!(is4 ? inet_ntop(AF_INET, ip + 12, text, sizeof(text)) : inet_ntop(AF_INET6, ip, text, sizeof(text)))) return;
+	if ((is4 && wn_redirect_has(ip + 12)) || !direct_peer_ready(ip, text, now)) { orch_book_note(&no, ip, now); return; }
+	if (!wn_direct_ask(ip, false)) return;
+	if (orch_book_has(&direct_peers, ip, now, DIRECT_PEER_S)) orch_book_note(&direct_peers, ip, now);
+	if (!light_n++) light_since = ms;
 }
 
 /* from the thread of exempt.c. a line a minute at most, n = how many times an address came back since the last one */
@@ -3501,6 +3535,7 @@ static void purge(time_t now)
 		if (!behind) { syn_scan(); line_tick(); }
 		tunnel_tick();
 		chat_tick(now_ms());
+		light_say(now_ms());
 		/* decisions that need time : once a second over the open connections */
 		if (!behind) HASH_ITER(hh, conns, c, tmp)
 		{
@@ -3960,6 +3995,46 @@ static void engine_lag(long age, long busy, long before, unsigned packets, bool 
 	said = now;
 }
 
+bool orch_touched;
+uint32_t orch_packets, orch_idle;
+unsigned wn_heat_addresses(void);
+unsigned wn_direct_away(void);
+/* whose packets keep the engine busy: the programs of the connections that are alive now, by their mean rate. Owner 31.12.2026: the log has
+ * to show such a thing by itself. For weeks it said "11 % of a core" and not that nine tenths of it were a torrent the engine never touches */
+static void who_json(char *out, size_t size)
+{
+	struct { const char *name; double v; } top[24];
+	int n = 0, len = 0;
+	double all = 0;
+	struct timespec now;
+	t_conntrack_pool *t, *tmp;
+	*out = 0;
+	if (clock_gettime(CLOCK_BOOT_OR_UPTIME, &now)) return;
+	HASH_ITER(hh, params.conntrack.pool, t, tmp)
+	{
+		const t_ctrack *k = &t->track;
+		if (now.tv_sec - k->pos.t_last.tv_sec > 3) continue;
+		double age = (double)(k->pos.t_last.tv_sec - k->t_start.tv_sec), v = (double)(k->pos.client.pcounter + k->pos.server.pcounter) / (age < 1 ? 1 : age);
+		const char *name = k->process_name ? k->process_name : "?";
+		int i = 0;
+		while (i < n && strcasecmp(top[i].name, name)) i++;
+		if (i == n) { if (n == 24) continue; top[n].name = name; top[n++].v = 0; }
+		top[i].v += v;
+		all += v;
+	}
+	for (int k = 0; k < 3 && all > 0; k++)
+	{
+		int best = -1;
+		for (int i = 0; i < n; i++) if (top[i].v > 0 && (best < 0 || top[i].v > top[best].v)) best = i;
+		if (best < 0 || top[best].v * 100 < all * 3) break;
+		char name[140];
+		json_str(name, sizeof(name), top[best].name);
+		len += snprintf(out + len, size - (size_t)len, "%s%s %.0f %%", len ? ", " : "", name, top[best].v * 100 / all);
+		top[best].v = 0;
+		if ((size_t)len >= size) { *out = 0; return; }
+	}
+}
+
 /* the engine under load: a line of its own, so that a report shows what the computer was doing when something was slow */
 extern void (*wn_load_hook)(const load_line *l, const lane_stats *s, int engine_cpu, int all_cpu);
 unsigned wn_send_cost(void); /* batch.c */
@@ -3967,7 +4042,12 @@ static void engine_load(const load_line *l, const lane_stats *s, int engine_cpu,
 {
 	static uint64_t lost_was;
 	uint64_t lost = wn_split_lost();
-	char line[1200], seen[360], late[240] = "";
+	char line[1700], seen[360], late[240] = "", who[300];
+	static uint32_t packets_was, idle_was;
+	uint32_t dp = orch_packets - packets_was, di = orch_idle - idle_was;
+	packets_was = orch_packets;
+	idle_was = orch_idle;
+	who_json(who, sizeof(who));
 	unsigned secs = l->secs ? l->secs : 1;
 	if (near_late.age && l->late >= NEAR_LATE_MS && l->late < ENGINE_LATE_MS)
 		snprintf(late, sizeof(late), ",\"late\":{\"ms\":%ld,\"busy\":%ld,\"orch\":%ld,\"own\":%ld,\"cpu\":%d,\"send\":%ld,\"files\":%ld,\"names\":%ld,\"net\":%ld,\"packets\":%u,\"fresh\":%d,\"faults\":%u}",
@@ -3975,11 +4055,11 @@ static void engine_load(const load_line *l, const lane_stats *s, int engine_cpu,
 			near_late.packets, near_late.fresh, near_late.faults);
 	memset(&near_late, 0, sizeof(near_late));
 	snprintf(line, sizeof(line), "{\"t\":%.0f,\"ev\":\"load\",\"pool\":\"\",\"host\":\"\",\"strategy\":\"\",\"ok\":0,\"fail\":0,\"n\":%u,\"sec\":%u,\"over\":%d,\"mbit\":%.0f,\"packets\":%llu,\"copies\":%llu,"
-		"\"ms\":%ld,\"engine\":%d,\"all\":%d,\"threads\":%u,\"by_threads\":%llu,\"queue\":%u,\"moved\":%llu,\"waits\":%llu,\"errors\":%llu,\"code\":%lu,\"ram\":%u,\"send10\":%u,\"lost\":%llu%s%s}",
+		"\"ms\":%ld,\"engine\":%d,\"all\":%d,\"threads\":%u,\"by_threads\":%llu,\"queue\":%u,\"moved\":%llu,\"waits\":%llu,\"errors\":%llu,\"code\":%lu,\"ram\":%u,\"send10\":%u,\"lost\":%llu,\"idle\":%u,\"addrs\":%u,\"away\":%u,\"who\":\"%s\"%s%s}",
 		now_wall(), l->bursts, l->secs, l->over ? 1 : 0, (double)l->bytes * 8 / 1e6 / secs, (unsigned long long)(l->sent / secs), (unsigned long long)(l->copies / secs),
 		l->late, engine_cpu, all_cpu, s->lanes, (unsigned long long)(l->sent ? s->by_lanes * 100 / l->sent : 0), s->depth,
 		(unsigned long long)s->moved, (unsigned long long)s->waits, (unsigned long long)s->errors, s->errors ? s->last_error : 0ul,
-		wn_memory_load(), wn_send_cost(), (unsigned long long)(lost - lost_was), watch_json(seen, sizeof(seen), secs + (l->over ? LOAD_CALM_S : 0)), late);
+		wn_memory_load(), wn_send_cost(), (unsigned long long)(lost - lost_was), dp ? (unsigned)((uint64_t)di * 100 / dp) : 0u, wn_heat_addresses(), wn_direct_away(), who, watch_json(seen, sizeof(seen), secs + (l->over ? LOAD_CALM_S : 0)), late);
 	lost_was = lost;
 	DLOG("orchestra: %s\n", line);
 	orch_events_put(line);
@@ -4471,6 +4551,7 @@ static const t_lua_desync_context *run_ctx;
 
 static bool runs(const t_lua_desync_context *ctx, bool cut)
 {
+	if (!cut && strcmp(ctx->func, "orchestra")) orch_touched = true;
 	run_ctx = cut ? NULL : ctx;
 	return cut;
 }
@@ -4558,7 +4639,7 @@ void *wn_func_next(const void *func)
 		ctx->func = f->func;
 		ctx->instance = instance;
 		ctx->func_n = k;
-		if (!__real_lua_instance_cutoff_check(params.L, ctx, ctx->incoming)) return f;
+		if (!__real_lua_instance_cutoff_check(params.L, ctx, ctx->incoming)) { orch_touched = true; return f; }
 	}
 	return NULL;
 }
@@ -4578,6 +4659,7 @@ bool __wrap_lua_init(void)
 	wn_direct_back_hook = direct_back;
 	wn_direct_slow_hook = direct_slow;
 	wn_hot_hook = direct_hot;
+	wn_light_hook = direct_light;
 	return true;
 }
 
@@ -4586,6 +4668,7 @@ void __wrap_lua_shutdown(void)
 	oconn *c, *tmp;
 	wn_load_hook = NULL;
 	wn_hot_hook = NULL;
+	wn_light_hook = NULL;
 	wn_direct_back_hook = NULL;
 	wn_direct_slow_hook = NULL;
 	wn_direct_off_hook = NULL;

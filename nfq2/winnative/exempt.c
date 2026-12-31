@@ -75,6 +75,11 @@ bool wn_direct_slow_here(void) { return slow_here; }
 #define HEAT_LIMIT 400          // packets a second through the engine: ~5 Mbit/s of upload
 #define HEAT_LIMIT_SNIFFED 1500 // copies of incoming data: ~17 Mbit/s of download
 #define BURST_RATE (ORCH_BURST_PACKETS * 1000 / ORCH_BURST_MS) // at least so many a second (orch_heat_burst)
+// what the engine does not touch goes past it from a much lower rate on, while the engine has something to do at all. Reports of
+// 23-31.12.2026: 57 % of its loaded time were many small flows, nine tenths of them a torrent sending to hundreds of peers
+#define HEAT_LIMIT_IDLE 5 // 200 peers share 3000 packets/s: 15 each (win10 31.12.2026: a limit of 30 let none of them go)
+#define HEAT_ENGINE_BUSY 500
+void (*wn_light_hook)(const uint8_t ip[16], unsigned rate) = NULL; // engine thread, twice in a row and below HEAT_LIMIT
 void (*wn_hot_hook)(const uint8_t ip[16], unsigned rate, int seconds, bool down) = NULL; // engine thread. down: incoming data
 static orch_heat heat_engine, heat_sniffed;
 static struct { uint8_t ip[16]; unsigned rate; int seconds; } told[8]; // from the sniffing thread to the engine's
@@ -104,7 +109,16 @@ void wn_heat_packet(const uint8_t *p, size_t len, bool out)
 	// of the idle ones: the worker's wait of one second took eleven (win10 2026-12-26). The engine still gets packets then
 	static ULONGLONG woken;
 	if (now - woken >= 1000) { woken = now; SetEvent(wake); }
-	int seconds = orch_heat_add(&heat_engine, ip, (uint32_t)now, HEAT_LIMIT, &rate);
+	static ULONGLONG sec_at;
+	static unsigned sec_n, engine_rate;
+	sec_n++;
+	if (now - sec_at >= 1000) { engine_rate = (unsigned)(sec_n * 1000ull / (now - sec_at)); sec_n = 0; sec_at = now; }
+	int seconds = orch_heat_add(&heat_engine, ip, (uint32_t)now, engine_rate >= HEAT_ENGINE_BUSY ? HEAT_LIMIT_IDLE : HEAT_LIMIT, &rate);
+	if (seconds && rate < HEAT_LIMIT)
+	{
+		if (seconds >= 2 && wn_light_hook) wn_light_hook(ip, rate);
+		seconds = 0;
+	}
 	bool burst = !slow_here && orch_heat_burst(&heat_engine, ip, (uint32_t)now);
 	if (seconds) wn_hot_hook(ip, rate, seconds, false);
 	else if (burst) wn_hot_hook(ip, BURST_RATE, 1, false);
@@ -542,6 +556,23 @@ void wn_direct_stop(void)
 }
 
 bool wn_direct_on(void) { return running == 1; }
+
+// for the line about the load: addresses with packets in the engine in the last two seconds, and those past it
+unsigned wn_heat_addresses(void)
+{
+	unsigned n = 0;
+	uint32_t now = (uint32_t)GetTickCount64();
+	for (int i = 0; i < ORCH_HEAT_SLOTS; i++) n += heat_engine.s[i].used && now - heat_engine.s[i].t < 2000;
+	return n;
+}
+unsigned wn_direct_away(void)
+{
+	if (running != 1) return 0;
+	EnterCriticalSection(&cs);
+	unsigned n = (unsigned)orch_direct_count(&table);
+	LeaveCriticalSection(&cs);
+	return n;
+}
 
 // the engine is done with this address for now
 bool wn_direct_ask(const uint8_t ip[16], bool in_only)
