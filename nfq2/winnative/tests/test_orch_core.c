@@ -1515,18 +1515,28 @@ static void test_a_dead_video_server_is_left(void)
 static void test_an_early_probe_is_no_drop(void)
 {
 	/* ZAP-0488 2026-12-22: 58 successes, three "stalls" on a live stream, the lock and the connections gone */
-	CHECK(orch_ask_patience(58, 3, 0, true) == ORCH_ASK_HELD_MS);
-	CHECK(orch_ask_patience(58, 3, 1, true) == ORCH_ASK_HELD_MS);  /* one resend: Windows probes the end of a request */
-	CHECK(orch_ask_patience(58, 3, 2, true) == ORCH_ASK_QUIET_MS); /* the request does not get through */
-	CHECK(orch_ask_patience(0, 0, 0, true) == ORCH_ASK_HELD_MS);   /* nothing proven yet, but the server has the request */
-	CHECK(orch_ask_patience(9, 8, 0, true) == ORCH_ASK_HELD_MS);
-	CHECK(orch_ask_patience(0, 0, 1, true) == ORCH_ASK_QUIET_MS);  /* resent and nothing proven: the search goes on */
-	CHECK(orch_ask_patience(9, 8, 1, true) == ORCH_ASK_QUIET_MS);
+	CHECK(orch_ask_patience(58, 3, 0, true, true) == ORCH_ASK_HELD_MS);
+	CHECK(orch_ask_patience(58, 3, 1, true, true) == ORCH_ASK_HELD_MS);  /* one resend: Windows probes the end of a request */
+	CHECK(orch_ask_patience(58, 3, 2, true, true) == ORCH_ASK_QUIET_MS); /* the request does not get through */
+	CHECK(orch_ask_patience(0, 0, 0, true, true) == ORCH_ASK_HELD_MS);   /* nothing proven yet, but the server has the request */
+	CHECK(orch_ask_patience(9, 8, 0, true, true) == ORCH_ASK_HELD_MS);
+	CHECK(orch_ask_patience(0, 0, 1, true, true) == ORCH_ASK_QUIET_MS);  /* resent and nothing proven: the search goes on */
+	CHECK(orch_ask_patience(9, 8, 1, true, true) == ORCH_ASK_QUIET_MS);
 	/* an ordinary site: discord.com 2026-12-24 answered its five-minute request after 9.8 s, "cut by volume" each time */
-	CHECK(orch_ask_patience(9, 0, 0, false) == ORCH_ASK_HELD_MS);
-	CHECK(orch_ask_patience(0, 0, 0, false) == ORCH_ASK_QUIET_MS);  /* nothing proven: the search goes on */
-	CHECK(orch_ask_patience(9, 8, 0, false) == ORCH_ASK_QUIET_MS);
-	CHECK(orch_ask_patience(58, 3, 1, false) == ORCH_ASK_QUIET_MS); /* resent: it does not get through */
+	CHECK(orch_ask_patience(9, 0, 0, false, true) == ORCH_ASK_HELD_MS);
+	CHECK(orch_ask_patience(0, 0, 0, false, true) == ORCH_ASK_QUIET_MS);  /* nothing proven: the search goes on */
+	CHECK(orch_ask_patience(9, 8, 0, false, true) == ORCH_ASK_QUIET_MS);
+	CHECK(orch_ask_patience(58, 3, 1, false, true) == ORCH_ASK_QUIET_MS); /* resent: it does not get through */
+	/* 31.12.2026 opencode, codex: the server has the request and a language model thinks; a program is no browser */
+	CHECK(orch_ask_patience(0, 0, 0, false, false) == ORCH_ASK_HELD_MS);
+	CHECK(orch_ask_patience(9, 8, 0, false, false) == ORCH_ASK_HELD_MS);
+	CHECK(orch_ask_patience(0, 0, 1, false, false) == ORCH_ASK_QUIET_MS);  /* it did not get through: the search goes on */
+	CHECK(orch_ask_patience(0, 0, 0, true, false) == ORCH_ASK_HELD_MS);
+	CHECK(orch_app_browser("Chrome.exe") && orch_app_browser("firefox.exe") && orch_app_browser("msedgewebview2.exe"));
+	CHECK(!orch_app_browser("opencode-cli.exe") && !orch_app_browser("codex.exe") && !orch_app_browser("claude.exe") && !orch_app_browser("node.exe"));
+	CHECK(!orch_app_browser("") && !orch_app_browser(NULL));
+	CHECK(orch_close_after_ms(true, true) == 4000 && orch_close_after_ms(true, false) == 4000);
+	CHECK(orch_close_after_ms(false, true) == ORCH_CLOSE_PROGRAM_MS && orch_close_after_ms(false, false) == 0);
 	CHECK(!orch_resent_is_drop(2, 2, 40, true)); /* two probes 40 ms after the request prove nothing */
 	CHECK(!orch_resent_is_drop(5, 2, 100, false));
 	CHECK(!orch_resent_is_drop(1, 2, 900, false));

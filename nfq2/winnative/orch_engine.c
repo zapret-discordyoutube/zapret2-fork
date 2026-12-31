@@ -164,6 +164,7 @@ typedef struct oconn_s {
 	uint64_t t_idle_ms;          /* the silence is counted up to here (the client broke it) */
 	uint32_t gap_ms;             /* the longest silence inside a record that ended by itself */
 	bool hang;                   /* judged cut inside a record, the program still waits on it (hang_check) */
+	bool hang_cut;               /* ... inside a record; else its request has no answer */
 	orch_stream st;              /* the answer as TLS records, in order : a cut stream ends inside a record */
 	bool quic;                   /* began with a QUIC Initial : success only when the handshake ends */
 	uint8_t rst[60];             /* the server's refusal for this connection, ready to send (refuse), rst_len 0 none */
@@ -566,7 +567,7 @@ static bool asked_in_vain(const oconn *c, uint64_t ms)
 	if (c->reqs)
 	{
 		orch_host_stat(c->op->pool, c->host, c->strat, now_wall(), &ok, &fail);
-		patience = orch_ask_patience(ok, fail, c->ask_resent, is_video_site(c->host));
+		patience = orch_ask_patience(ok, fail, c->ask_resent, is_video_site(c->host), orch_app_browser(c->app));
 	}
 	return ms - c->t_wait_ms >= (uint64_t)patience;
 }
@@ -576,7 +577,9 @@ static void hang_check(oconn *c, uint64_t ms)
 	if (!c->hang) return;
 	uint64_t quiet = ms - c->t_last_in_ms;
 	if (c->client_fin || c->st.off || !c->rst_len || quiet >= HANG_GIVE_UP_MS) { c->hang = false; return; }
-	if (quiet < QUIET_MS || !others_heard(c->ip, c->t_last_in_ms)) return;
+	unsigned after = orch_close_after_ms(orch_app_browser(c->app), c->hang_cut);
+	if (!after) { c->hang = false; return; }
+	if (quiet < after || !others_heard(c->ip, c->t_last_in_ms)) return;
 	if (!c->out_after_in && hello_closed_lately(c->sni[0] ? c->sni : c->host, ms)) { c->hang = false; return; }
 	uint8_t rst[60];
 	/* the reset is taken only at the byte the client waits for: the end of what came in order, not the highest one */
@@ -2496,6 +2499,7 @@ static void conn_finish(oconn *c, bool success, const char *why)
 	orch_report_proof(c->op->pool, c->host, c->strat, success, silent && proof == ORCH_PROOF_NONE ? ORCH_PROOF_SILENT : proof, now_wall());
 	if (report_refused) refuse(c);
 	report_refused = false;
+	c->hang_cut = !strcmp(why, "cut");
 	c->hang = !success && c->tls_client && c->rst_len && (!strcmp(why, "cut") || (!strcmp(why, "stalled") && swallowed(c)));
 	hang_check(c, now_ms());
 	/* "no answer" is said after QUIET_S, but a slow server may still answer: keep listening, and if it does, the failure
@@ -2813,6 +2817,7 @@ static void conn_late_fail(oconn *c, const char *why)
 	orch_report_proof(c->op->pool, c->host, c->strat, false, proof, now_wall());
 	if (c->net[0] && proof == ORCH_PROOF_CUT) orch_note_net_big(c->op->pool, c->net, c->strat, false);
 	if (c->net[0]) orch_note_net(c->op->pool, c->net, c->strat, false, now_wall());
+	c->hang_cut = true;
 	c->hang = !strcmp(why, "cut_late") && c->tls_client && c->rst_len;
 	hang_check(c, now_ms());
 	report_why = NULL;

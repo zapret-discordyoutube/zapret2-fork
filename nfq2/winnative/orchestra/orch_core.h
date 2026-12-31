@@ -173,7 +173,18 @@ bool orch_resent_is_drop(int resent, int limit, uint64_t ms_since_request, bool 
 /* any other site: only a request that was never resent and only a strategy that has proven itself there. Automatic reports of
  * 2026-12-23..24: of such "stalled" verdicts 332 of 417 were taken back, the server did answer (discord.com asks every five
  * minutes and is answered after 9.8 s); of the verdicts on a strategy with nothing proven only 64 of 378 */
-int orch_ask_patience(double ok, double fail, int resent, bool video);
+/* a program that is no browser: a request that was never resent gets HELD with any strategy too. An answer of a language model begins
+ * after 5-60 s, and the program is told of a closed connection (users of opencode and codex, 31.12.2026, "ECONNRESET": a request of
+ * 13 KB was received by the server, 4.7 s later the engine had closed it and thrown the working strategy away, again and again) */
+int orch_ask_patience(double ok, double fail, int resent, bool video, bool browser);
+/* a browser opens a connection that was closed under it again, without a word. Any other program reports an error, and a request
+ * that is not repeated is lost. An unknown name is no browser */
+bool orch_app_browser(const char *app);
+/* a dead connection is closed for the program after this much silence, 0: never. cut: the answer stopped inside a TLS record, else
+ * the request has no answer. Reports of 26-31.12.2026: after a close for silence the next connection of a program worked in 11 % of
+ * 298 cases; of the streams of programs that went on by themselves 9 of 10 did so within 15 s */
+unsigned orch_close_after_ms(bool browser, bool cut);
+#define ORCH_CLOSE_PROGRAM_MS 15000
 /* is the site slow, or is its answer lost on the way? A late answer alone says neither (owner 2026-12-25: "are you sure that
  * it is the site and not TSPU?"). So a server that is silent for ORCH_ASK_FIRST_MS is asked: the last byte of the request is
  * sent once more. The server has it, throws it away and answers at once with an empty packet (RFC 9293 3.10.7.4) that holds two

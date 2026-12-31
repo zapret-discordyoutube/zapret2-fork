@@ -1741,9 +1741,24 @@ bool orch_rest_answered(orch_pool *p, const char *name, double now)
 	return true;
 }
 
-int orch_ask_patience(double ok, double fail, int resent, bool video)
+bool orch_app_browser(const char *app)
+{
+	static const char *const names[] = { "chrome.exe", "firefox.exe", "msedge.exe", "opera.exe", "browser.exe", "vivaldi.exe", "brave.exe",
+		"zen.exe", "librewolf.exe", "waterfox.exe", "floorp.exe", "chromium.exe", "thorium.exe", "supermium.exe", "catsxp.exe", "arc.exe",
+		"tor.exe", "iexplore.exe", "palemoon.exe", "mullvadbrowser.exe", "msedgewebview2.exe", "steamwebhelper.exe", "avastbrowser.exe",
+		"avgbrowser.exe", "ccleanerbrowser.exe", "duckduckgo.exe", "maxthon.exe", "360se.exe", "360chrome.exe", "360chromex.exe", "qqbrowser.exe",
+		"ucbrowser.exe", "whale.exe", "epic.exe", "dragon.exe", "slimjet.exe", "seamonkey.exe", "basilisk.exe", "k-meleon.exe", "falkon.exe",
+		"atom.exe", "helium.exe", "comet.exe", "dia.exe", "samsunginternet.exe", "sidekick.exe", "cachyos-browser.exe" };
+	for (size_t i = 0; app && i < sizeof(names) / sizeof(*names); i++) if (!strcasecmp(app, names[i])) return true;
+	return false;
+}
+
+unsigned orch_close_after_ms(bool browser, bool cut) { return browser ? ORCH_ASK_QUIET_MS : cut ? ORCH_CLOSE_PROGRAM_MS : 0; }
+
+int orch_ask_patience(double ok, double fail, int resent, bool video, bool browser)
 {
 	bool proven = ok >= 2.5 && ok > 2 * fail;
+	if (!video && !browser && resent <= 0) return ORCH_ASK_HELD_MS;
 	if (!video) return resent <= 0 && proven ? ORCH_ASK_HELD_MS : ORCH_ASK_QUIET_MS;
 	if (resent <= 0) return ORCH_ASK_HELD_MS;
 	return resent < 2 && proven ? ORCH_ASK_HELD_MS : ORCH_ASK_QUIET_MS;
