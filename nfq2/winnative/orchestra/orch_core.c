@@ -1675,13 +1675,26 @@ unsigned orch_tunnel_over(orch_tunnels *t, double now, int *n, double *seconds)
 	{
 		if (!t->e[i].n || now - t->e[i].last < ORCH_TUNNEL_IDLE_S) continue;
 		bool told = t->e[i].told;
-		*n = t->e[i].n;
+		*n = t->e[i].past ? 0 : t->e[i].n; /* past the engine nobody counted them */
 		*seconds = t->e[i].last - t->e[i].first;
 		t->e[i].n = 0;
-		t->e[i].told = false;
+		t->e[i].told = t->e[i].past = false;
 		if (told) return t->e[i].idx;
 	}
 	return 0;
+}
+
+bool orch_tunnel_past(orch_tunnels *t, unsigned idx, double now)
+{
+	for (int i = 0; i < ORCH_TUNNELS; i++)
+	{
+		if (t->e[i].idx != idx || !t->e[i].n) continue;
+		bool say = t->e[i].told && !t->e[i].past;
+		t->e[i].last = now;
+		t->e[i].past = true;
+		return say;
+	}
+	return false;
 }
 
 bool orch_tunnel_broke(const orch_tunnels *t, double t_conn, double now)

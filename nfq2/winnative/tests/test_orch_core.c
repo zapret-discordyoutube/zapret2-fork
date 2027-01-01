@@ -432,6 +432,9 @@ static void test_tunnel(void)
 	/* a tunnel used now and then is no line every minute, and its end is not said without its beginning */
 	CHECK(!orch_tunnel_use(&t, 26, 1500) && orch_tunnel_over(&t, 1580, &n, &sec) == 0);
 	CHECK(orch_tunnel_use(&t, 26, 1700));
+	/* its packets leave the engine: said once, and silence is no end as long as they do */
+	CHECK(orch_tunnel_past(&t, 26, 1702) && !orch_tunnel_past(&t, 26, 1900) && !orch_tunnel_past(&t, 99, 1900));
+	CHECK(orch_tunnel_over(&t, 1950, &n, &sec) == 0 && orch_tunnel_over(&t, 1961, &n, &sec) == 26 && n == 0 && !orch_tunnel_past(&t, 26, 1962));
 	for (unsigned i = 0; i < 20; i++) orch_tunnel_use(&t, 100 + i, 1701 + i); /* no room: the oldest goes */
 }
 

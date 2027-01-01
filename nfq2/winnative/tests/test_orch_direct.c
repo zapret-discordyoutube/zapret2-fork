@@ -184,8 +184,22 @@ static void test_half(void)
 	CHECK(!orch_direct_ask(&d, a, true, 20001) && orch_direct_ask(&d, a, true, 20000 + ORCH_DIRECT_PAUSE_MS), "a pause after a slow filter");
 }
 
+static void test_all_but(void)
+{
+	uint8_t v4[4][16] = { {8,8,8,8}, {1,1,1,1}, {8,8,8,8}, {1,1,1,2} }, ends[2][16] = { {255,255,255,255}, {0,0,0,0} }, v6[1][16];
+	orch_range r[5];
+	static const uint8_t lo0[4] = {0,0,0,0}, hi0[4] = {1,1,1,0}, lo1[4] = {1,1,1,3}, hi1[4] = {8,8,8,7}, lo2[4] = {8,8,8,9}, hi2[4] = {255,255,255,255};
+	CHECK(orch_all_but(v4, 4, 4, r) == 3, "three ranges around neighbours and a double");
+	CHECK(!memcmp(r[0].lo, lo0, 4) && !memcmp(r[0].hi, hi0, 4) && !memcmp(r[1].lo, lo1, 4) && !memcmp(r[1].hi, hi1, 4) && !memcmp(r[2].lo, lo2, 4) && !memcmp(r[2].hi, hi2, 4), "their ends");
+	CHECK(orch_all_but(ends, 2, 4, r) == 1 && r[0].lo[3] == 1 && r[0].hi[3] == 254 && r[0].hi[0] == 255, "the first and the last address");
+	CHECK(orch_all_but(ends, 0, 4, r) == 1 && !memcmp(r[0].lo, lo0, 4) && !memcmp(r[0].hi, hi2, 4), "nothing to leave out");
+	memset(v6[0], 0, 16); v6[0][0] = 0x20; v6[0][1] = 1;
+	CHECK(orch_all_but(v6, 1, 16, r) == 2 && r[0].hi[1] == 0 && r[0].hi[15] == 0xFF && r[1].lo[1] == 1 && r[1].lo[15] == 1, "IPv6: a borrow through all bytes");
+}
+
 int main(void)
 {
+	test_all_but();
 	test_half();
 	test_proof();
 	test_heat();

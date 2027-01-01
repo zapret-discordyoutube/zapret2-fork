@@ -224,3 +224,43 @@ int orch_direct_count(const orch_direct *d)
 	for (int i = 0; i < ORCH_DIRECT_MAX; i++) n += d->s[i].state != ORCH_DIRECT_FREE;
 	return n;
 }
+
+static bool step(uint8_t *a, int width, int by)
+{
+	for (int i = width - 1; i >= 0; i--)
+	{
+		uint8_t was = a[i];
+		a[i] = (uint8_t)(was + by);
+		if (by > 0 ? was != 0xFF : was != 0) return true;
+	}
+	return false; /* went round the end */
+}
+
+int orch_all_but(uint8_t (*skip)[16], int n, int width, orch_range *out)
+{
+	uint8_t lo[16] = { 0 }, t[16];
+	int k = 0;
+	for (int i = 1; i < n; i++)
+		for (int j = i; j > 0 && memcmp(skip[j], skip[j - 1], width) < 0; j--)
+		{
+			memcpy(t, skip[j], width);
+			memcpy(skip[j], skip[j - 1], width);
+			memcpy(skip[j - 1], t, width);
+		}
+	for (int i = 0; i < n; i++)
+	{
+		int c = memcmp(skip[i], lo, width);
+		if (c < 0) continue; /* the same one twice */
+		if (c > 0)
+		{
+			memcpy(out[k].lo, lo, 16);
+			memcpy(out[k].hi, skip[i], width);
+			step(out[k++].hi, width, -1);
+		}
+		memcpy(lo, skip[i], width);
+		if (!step(lo, width, 1)) return k;
+	}
+	memcpy(out[k].lo, lo, 16);
+	memset(out[k++].hi, 0xFF, width);
+	return k;
+}

@@ -364,12 +364,14 @@ bool orch_if_tunnel(unsigned type, const char *driver);
 #define ORCH_TUNNEL_SAY_S 600.0   /* the same tunnel is said again not sooner */
 #define ORCH_TUNNEL_GRACE_S 60.0  /* connections older than the tunnel may die of it, not of the filter */
 typedef struct {
-	struct { unsigned idx; double first, last, said; int n; bool told; } e[ORCH_TUNNELS];
+	struct { unsigned idx; double first, last, said; int n; bool told, past; } e[ORCH_TUNNELS];
 } orch_tunnels;
 /* a connection goes through the tunnel idx; true: say that it has begun */
 bool orch_tunnel_use(orch_tunnels *t, unsigned idx, double now);
-/* a tunnel that was said and is over now: its number, the connections (n) and seconds; 0 none */
+/* a tunnel that was said and is over now: its number, the connections (n, 0 when they went past the engine) and seconds; 0 none */
 unsigned orch_tunnel_over(orch_tunnels *t, double now, int *n, double *seconds);
+/* its packets go past the engine now (exempt.c): it is not over, and n stops counting. true: say that they do */
+bool orch_tunnel_past(orch_tunnels *t, unsigned idx, double now);
 /* a connection that began at t_conn broke now, and a tunnel took over the traffic in between */
 bool orch_tunnel_broke(const orch_tunnels *t, double t_conn, double now);
 

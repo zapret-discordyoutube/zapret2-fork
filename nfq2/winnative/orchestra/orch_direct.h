@@ -83,3 +83,8 @@ void orch_direct_pause(orch_direct *d, uint64_t ms);
 /* all of them come back */
 void orch_direct_lift_all(orch_direct *d);
 int orch_direct_count(const orch_direct *d);
+
+/* all addresses of width bytes (4 or 16, the highest byte first) except the n given ones, as ranges. skip is put in order here.
+ * out has room for n + 1, returns how many */
+typedef struct { uint8_t lo[16], hi[16]; } orch_range;
+int orch_all_but(uint8_t (*skip)[16], int n, int width, orch_range *out);

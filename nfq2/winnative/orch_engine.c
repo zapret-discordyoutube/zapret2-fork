@@ -1825,6 +1825,8 @@ static void tunnel_event(const char *ev, unsigned idx, int n, double seconds)
 	orch_events_put(line);
 }
 
+bool wn_tunnel_ask(unsigned idx);  /* exempt.c */
+bool wn_tunnel_past(unsigned idx);
 /* the packet under way leaves by a VPN tunnel. count: it begins a connection */
 static bool by_tunnel(bool count)
 {
@@ -1832,7 +1834,11 @@ static bool by_tunnel(bool count)
 	if (!wn_out_if(&idx, &sub)) return false;
 	const struct wn_adapter *a = adapter_of(idx, false);
 	if (!a || !orch_if_tunnel(a->type, a->driver)) return false;
-	if (count && orch_tunnel_use(&tunnels, idx, now_wall())) tunnel_event("tunnel", idx, 0, 0);
+	if (count)
+	{
+		if (orch_tunnel_use(&tunnels, idx, now_wall())) tunnel_event("tunnel", idx, 0, 0);
+		wn_tunnel_ask(idx);
+	}
 	return true;
 }
 
@@ -1840,6 +1846,11 @@ static void tunnel_tick(void)
 {
 	int n;
 	double seconds;
+	for (int i = 0; i < ORCH_TUNNELS; i++)
+	{
+		unsigned at = tunnels.e[i].idx;
+		if (tunnels.e[i].n && wn_tunnel_past(at) && orch_tunnel_past(&tunnels, at, now_wall())) tunnel_event("tunnel_past", at, 0, 0);
+	}
 	unsigned idx = orch_tunnel_over(&tunnels, now_wall(), &n, &seconds);
 	if (idx) tunnel_event("tunnel_over", idx, n, seconds);
 }

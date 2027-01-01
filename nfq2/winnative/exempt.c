@@ -44,8 +44,10 @@ static const GUID SUBLAYER[4] = {
 	{0xB0BB07C6,0x3B3B,0x41FE,{0x83,0x8B,0xD8,0x37,0xDD,0xB8,0x75,0x41}}, {0x82A99281,0x0389,0x4DE2,{0xAE,0x2D,0xA4,0x51,0x59,0x16,0x26,0x06}},
 	{0x6672F761,0xA0F2,0x4578,{0x92,0x50,0x09,0x03,0x0D,0x4E,0x8C,0x46}}, {0xD7674846,0x3AB5,0x4E93,{0x82,0xD0,0x2F,0xCC,0x03,0xA2,0x88,0x7A}} };
 static const GUID REMOTE_ADDRESS = {0xb235ae9a,0x1d64,0x49b8,{0xa4,0x4c,0x5f,0xf3,0xd9,0x09,0x50,0x45}};
+static const GUID LOCAL_INTERFACE = {0x4cd62a49,0x59c3,0x4969,{0xb7,0xf3,0xbd,0xa5,0xd3,0x28,0x90,0xa4}};
 #define SESSION_DYNAMIC 1u
 #define OTHERS_EVERY_MS 5000
+#define OTHERS_TELL_MS 20000
 
 static HANDLE engine, wake, worker;
 static volatile LONG running;      // 0 off, 1 on, 2 stopping, 3 given up until the next start
@@ -56,6 +58,7 @@ static orch_direct table;
 // told once per start, from the worker thread. code: the Windows error, 0 = another program uses WinDivert
 void (*wn_direct_off_hook)(unsigned long code) = NULL;
 static bool told_code, told_others;
+static ULONGLONG started;
 // an address is back in the engine: how long it was away, why (orch_direct_why). from the worker thread
 void (*wn_direct_back_hook)(const uint8_t ip[16], double seconds, int why) = NULL;
 // Windows took this long to accept the filter. While the processor of the network card is busy to the last percent no filter gets
@@ -342,7 +345,7 @@ static DWORD filters_delete(const uint64_t id[2])
 
 // more handles of WinDivert than our own on one of the four layers. No answer from Windows counts as one too
 static int own_in = 1; // ours that take incoming packets: the diverting one and the sniffing one (split.c). Outgoing: one
-static bool others_on(int k)
+static bool others_on(HANDLE engine, int k)
 {
 	FWPM_FILTER_ENUM_TEMPLATE0 t;
 	HANDLE en;
@@ -363,16 +366,17 @@ static bool others_on(int k)
 	return have > (k & 1 ? own_in : 1);
 }
 
-static bool others_use_windivert(void)
+static bool others_use_windivert(HANDLE engine)
 {
-	for (int k = 0; k < 4; k++) if (others_on(k)) return true;
+	for (int k = 0; k < 4; k++) if (others_on(engine, k)) return true;
 	return false;
 }
 
 static void tell_off(DWORD code)
 {
 	bool *told = code ? &told_code : &told_others;
-	if (*told) return;
+	// at a restart the engine before this one is still there for a moment: no other program
+	if (*told || (!code && GetTickCount64() - started < OTHERS_TELL_MS)) return;
 	*told = true;
 	if (wn_direct_off_hook) wn_direct_off_hook(code);
 }
@@ -418,7 +422,7 @@ static DWORD WINAPI worker_main(LPVOID arg)
 			stood_begin(&wn_stood, wn_clock_ms(0), slowly.wait);
 			if (add)
 			{
-				if (!looked || now - looked >= OTHERS_EVERY_MS) { others = others_use_windivert(); looked = now; }
+				if (!looked || now - looked >= OTHERS_EVERY_MS) { others = others_use_windivert(engine); looked = now; }
 				if (others) tell_off(0);
 				else if ((r = filters_add(ip, in_only, id))) tell_off(r);
 				ok = !others && !r;
@@ -469,7 +473,7 @@ static DWORD WINAPI worker_main(LPVOID arg)
 			if (have)
 			{
 				looked = now;
-				if ((others = others_use_windivert()))
+				if ((others = others_use_windivert(engine)))
 				{
 					tell_off(0);
 					EnterCriticalSection(&cs);
@@ -502,6 +506,270 @@ static void keep_right(HANDLE thread)
 	if (!imp || !SetThreadToken(&thread, imp)) printf("direct: the thread has no rights of its own, error %lu\n", GetLastError());
 }
 
+// ---- a VPN tunnel goes past the engine as a whole ----
+// What enters a tunnel is encrypted before the provider sees it: such a connection gets no strategy and no verdict. But every packet
+// of it was still taken and given back, and whatever a VPN carries passes twice, inside the tunnel and outside (users' reports
+// 2027-01-01: 8 % of the people, 14 % of all the load of the engine, 99 % of those packets only let through). One filter for the
+// adapter ends that whatever the addresses. What comes out of the VPN program goes through the engine as before.
+// DNS servers stay in sight: names from DNS answers serve the connections outside of the tunnel too. Not the ones in the tunnel's own
+// network: sing-tun sends everything of the tunnel through such an address inside Windows (172.19.0.2, "DNS server" and the other end
+// of every connection at once), with it in sight 3000-16000 packets a second stayed in the engine (win10 2027-01-01).
+// A thread and a session of its own: the list of adapters took up to 800 ms while a VPN was starting, and the worker above has to
+// bring addresses back at once
+#define TUNNELS 4
+#define TUNNEL_DNS 8
+#define TUNNEL_DNS_MS 30000
+enum { TUN_FREE = 0, TUN_ASKED, TUN_ON };
+typedef struct { uint8_t ip[2][TUNNEL_DNS][16]; int n[2]; } dns_list; // IPv4 in the first 4 bytes, IPv6
+static struct { unsigned idx; int state; NET_LUID luid; uint64_t id[4]; } tun[TUNNELS]; // idx and state under cs
+static HANDLE tun_engine, tun_wake, tun_worker;
+static ULONGLONG tun_pause; // under cs
+static volatile LONG tun_lost; // Windows did not let the thread go in time: no second one beside it, tunnels stay in the engine until the restart
+
+static bool dns_read(dns_list *d)
+{
+	ULONG flags = GAA_FLAG_SKIP_UNICAST | GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST | GAA_FLAG_SKIP_FRIENDLY_NAME, size = 16384, r = ERROR_BUFFER_OVERFLOW;
+	IP_ADAPTER_ADDRESSES *all = NULL;
+	memset(d, 0, sizeof(*d));
+	for (int k = 0; k < 4 && r == ERROR_BUFFER_OVERFLOW; k++)
+	{
+		free(all);
+		if (!(all = malloc(size))) return false;
+		r = GetAdaptersAddresses(AF_UNSPEC, flags, NULL, all, &size);
+	}
+	if (!r)
+		for (IP_ADAPTER_ADDRESSES *a = all; a; a = a->Next)
+			for (IP_ADAPTER_DNS_SERVER_ADDRESS *s = a->FirstDnsServerAddress; s; s = s->Next)
+			{
+				bool six = s->Address.lpSockaddr->sa_family == AF_INET6;
+				uint8_t ip[16] = { 0 };
+				if (six) memcpy(ip, &((struct sockaddr_in6 *)s->Address.lpSockaddr)->sin6_addr, 16);
+				else if (s->Address.lpSockaddr->sa_family == AF_INET) memcpy(ip, &((struct sockaddr_in *)s->Address.lpSockaddr)->sin_addr, 4);
+				else continue;
+				bool have = d->n[six] == TUNNEL_DNS;
+				for (int i = 0; i < d->n[six]; i++) have |= !memcmp(d->ip[six][i], ip, 16);
+				if (!have) memcpy(d->ip[six][d->n[six]++], ip, 16);
+			}
+	free(all);
+	return !r;
+}
+
+static bool in_net(const uint8_t *a, const uint8_t *b, unsigned bits)
+{
+	return !memcmp(a, b, bits / 8) && (!(bits % 8) || !((a[bits / 8] ^ b[bits / 8]) >> (8 - bits % 8)));
+}
+
+// the DNS servers in the network of this adapter are no reason to look into it
+static void dns_outside(dns_list *d, NET_LUID luid)
+{
+	MIB_UNICASTIPADDRESS_TABLE *t = NULL;
+	if (GetUnicastIpAddressTable(AF_UNSPEC, &t)) return;
+	for (ULONG i = 0; i < t->NumEntries; i++)
+	{
+		const MIB_UNICASTIPADDRESS_ROW *r = &t->Table[i];
+		bool six = r->Address.si_family == AF_INET6;
+		const uint8_t *own = six ? (const uint8_t *)&r->Address.Ipv6.sin6_addr : (const uint8_t *)&r->Address.Ipv4.sin_addr;
+		if (r->InterfaceLuid.Value != luid.Value || !r->OnLinkPrefixLength || r->OnLinkPrefixLength > (six ? 128 : 32)) continue;
+		for (int k = 0; k < d->n[six];)
+		{
+			if (in_net(d->ip[six][k], own, r->OnLinkPrefixLength)) memcpy(d->ip[six][k], d->ip[six][--d->n[six]], 16);
+			else k++;
+		}
+	}
+	FreeMibTable(t);
+}
+
+static DWORD tunnel_filters_add(NET_LUID luid, dns_list dns, uint64_t id[4])
+{
+	UINT64 weight = ~0ull, adapter = luid.Value;
+	dns_outside(&dns, luid);
+	FWPM_FILTER_CONDITION0 c[TUNNEL_DNS + 2];
+	FWP_RANGE0 range[TUNNEL_DNS + 1];
+	orch_range r[TUNNEL_DNS + 1];
+	memset(id, 0, 4 * sizeof(id[0]));
+	DWORD e = FwpmTransactionBegin0(tun_engine, 0);
+	if (e) return e;
+	for (int k = 0; k < 4 && !e; k++)
+	{
+		int six = k / 2, n = dns.n[six] ? orch_all_but(dns.ip[six], dns.n[six], six ? 16 : 4, r) : 0;
+		memset(c, 0, sizeof(c));
+		c[0].fieldKey = LOCAL_INTERFACE;
+		c[0].matchType = FWP_MATCH_EQUAL;
+		c[0].conditionValue.type = FWP_UINT64;
+		c[0].conditionValue.uint64 = &adapter;
+		for (int i = 0; i < n; i++) // conditions on one field: any of them
+		{
+			if (six)
+			{
+				range[i].valueLow.type = range[i].valueHigh.type = FWP_BYTE_ARRAY16_TYPE;
+				range[i].valueLow.byteArray16 = (FWP_BYTE_ARRAY16 *)r[i].lo;
+				range[i].valueHigh.byteArray16 = (FWP_BYTE_ARRAY16 *)r[i].hi;
+			}
+			else
+			{
+				UINT32 lo, hi;
+				memcpy(&lo, r[i].lo, 4);
+				memcpy(&hi, r[i].hi, 4);
+				range[i].valueLow.type = range[i].valueHigh.type = FWP_UINT32;
+				range[i].valueLow.uint32 = ntohl(lo);
+				range[i].valueHigh.uint32 = ntohl(hi);
+			}
+			c[i + 1].fieldKey = REMOTE_ADDRESS;
+			c[i + 1].matchType = FWP_MATCH_RANGE;
+			c[i + 1].conditionValue.type = FWP_RANGE_TYPE;
+			c[i + 1].conditionValue.rangeValue = &range[i];
+		}
+		FWPM_FILTER0 f;
+		memset(&f, 0, sizeof(f));
+		f.displayData.name = L"Zapret: a VPN tunnel needs no bypass";
+		f.layerKey = LAYER[k];
+		f.subLayerKey = SUBLAYER[k];
+		f.weight.type = FWP_UINT64;
+		f.weight.uint64 = &weight;
+		f.action.type = FWP_ACTION_PERMIT;
+		f.numFilterConditions = (UINT32)n + 1;
+		f.filterCondition = c;
+		e = FwpmFilterAdd0(tun_engine, &f, NULL, &id[k]);
+	}
+	if (!e) e = FwpmTransactionCommit0(tun_engine);
+	else FwpmTransactionAbort0(tun_engine);
+	if (e) memset(id, 0, 4 * sizeof(id[0]));
+	return e;
+}
+
+static bool tunnel_filters_delete(const uint64_t id[4])
+{
+	bool ok = true;
+	for (int k = 0; k < 4; k++)
+	{
+		DWORD r = id[k] ? FwpmFilterDeleteById0(tun_engine, id[k]) : 0;
+		if (r && r != (DWORD)FWP_E_FILTER_NOT_FOUND) ok = false;
+	}
+	return ok;
+}
+
+static bool adapter_alive(NET_LUID luid, unsigned idx)
+{
+	MIB_IF_ROW2 row;
+	memset(&row, 0, sizeof(row));
+	row.InterfaceLuid = luid;
+	return !GetIfEntry2(&row) && row.InterfaceIndex == idx && row.OperStatus != IfOperStatusDown && row.OperStatus != IfOperStatusNotPresent && row.OperStatus != IfOperStatusLowerLayerDown;
+}
+
+static DWORD WINAPI tunnels_main(LPVOID arg)
+{
+	dns_list dns, fresh;
+	ULONGLONG dns_at = 0, looked = 0;
+	bool others = false, changed = false;
+	int stuck = 0;
+	(void)arg;
+	memset(&dns, 0, sizeof(dns));
+	while (running == 1 && !tun_lost && stuck < 5)
+	{
+		int busy = 0;
+		for (int i = 0; i < TUNNELS; i++) busy += tun[i].state != TUN_FREE;
+		if (WaitForSingleObject(tun_wake, busy ? 1000 : INFINITE) == WAIT_FAILED) Sleep(1000);
+		if (running != 1 || tun_lost) break;
+		ULONGLONG now = GetTickCount64();
+		if (!looked || now - looked >= OTHERS_EVERY_MS) { others = others_use_windivert(tun_engine); looked = now; }
+		if (!dns_at || now - dns_at >= TUNNEL_DNS_MS)
+		{
+			dns_at = now;
+			changed = dns_read(&fresh) && memcmp(&fresh, &dns, sizeof(dns));
+			if (changed) dns = fresh;
+		}
+		for (int i = 0; i < TUNNELS && running == 1 && !tun_lost; i++)
+		{
+			EnterCriticalSection(&cs);
+			int state = tun[i].state;
+			unsigned idx = tun[i].idx;
+			LeaveCriticalSection(&cs);
+			if (state == TUN_FREE) continue;
+			DWORD r = 0;
+			bool on = state == TUN_ON;
+			if (!on)
+			{
+				if (others) tell_off(0);
+				else if (!ConvertInterfaceIndexToLuid(idx, &tun[i].luid) && adapter_alive(tun[i].luid, idx))
+				{
+					if ((r = tunnel_filters_add(tun[i].luid, dns, tun[i].id))) tell_off(r);
+					on = !r;
+				}
+			}
+			else if (others || changed || !adapter_alive(tun[i].luid, idx))
+			{
+				on = !tunnel_filters_delete(tun[i].id); // the next connection in the tunnel asks again
+				stuck = on ? stuck + 1 : 0;
+			}
+			EnterCriticalSection(&cs);
+			tun[i].state = on ? TUN_ON : TUN_FREE;
+			if (r || others) tun_pause = GetTickCount64() + (r ? ORCH_DIRECT_PAUSE_MS : OTHERS_EVERY_MS);
+			LeaveCriticalSection(&cs);
+		}
+		changed = false;
+	}
+	// running 3: the other thread has given up. stuck: Windows keeps a filter, the end of the session takes it along
+	bool clean = true;
+	if (tun_lost) return 0; // its session is closed, and the filters with it
+	for (int i = 0; i < TUNNELS; i++) if (tun[i].state == TUN_ON && !tunnel_filters_delete(tun[i].id)) clean = false;
+	EnterCriticalSection(&cs);
+	for (int i = 0; i < TUNNELS; i++) tun[i].state = TUN_FREE;
+	tun_pause = ~0ull;
+	LeaveCriticalSection(&cs);
+	if (!clean) { FwpmEngineClose0(tun_engine); tun_engine = NULL; }
+	return 0;
+}
+
+static void tunnels_start(void)
+{
+	if (!tun_engine || tun_lost) return;
+	memset(tun, 0, sizeof(tun));
+	tun_pause = 0;
+	if (!tun_wake) tun_wake = CreateEventW(NULL, FALSE, FALSE, NULL);
+	tun_worker = tun_wake ? CreateThread(NULL, 0, tunnels_main, NULL, CREATE_SUSPENDED, NULL) : NULL;
+	if (tun_worker) { keep_right(tun_worker); ResumeThread(tun_worker); }
+}
+
+// running is not 1 any more
+static void tunnels_stop(void)
+{
+	if (!tun_worker) return;
+	SetEvent(tun_wake);
+	bool over = WaitForSingleObject(tun_worker, 5000) == WAIT_OBJECT_0;
+	CloseHandle(tun_worker);
+	tun_worker = NULL;
+	if (!over) InterlockedExchange(&tun_lost, 1);
+	if (!over && tun_engine) { FwpmEngineClose0(tun_engine); tun_engine = NULL; }
+}
+
+// a connection begins in the tunnel of this adapter. true: its packets leave the engine or will in a moment
+bool wn_tunnel_ask(unsigned idx)
+{
+	if (running != 1 || !tun_worker) return false;
+	int at = -1;
+	EnterCriticalSection(&cs);
+	for (int i = 0; i < TUNNELS; i++)
+	{
+		if (tun[i].state != TUN_FREE && tun[i].idx == idx) { LeaveCriticalSection(&cs); return true; }
+		if (tun[i].state == TUN_FREE && at < 0) at = i;
+	}
+	if (GetTickCount64() < tun_pause) at = -1;
+	if (at >= 0) { tun[at].idx = idx; tun[at].state = TUN_ASKED; }
+	LeaveCriticalSection(&cs);
+	if (at >= 0) SetEvent(tun_wake);
+	return at >= 0;
+}
+
+bool wn_tunnel_past(unsigned idx)
+{
+	bool on = false;
+	if (running != 1 || !tun_worker) return false;
+	EnterCriticalSection(&cs);
+	for (int i = 0; i < TUNNELS; i++) on |= tun[i].state == TUN_ON && tun[i].idx == idx;
+	LeaveCriticalSection(&cs);
+	return on;
+}
+
 // the WinDivert handles are open, the sandbox is still ahead
 void wn_direct_start(bool sniffing)
 {
@@ -513,6 +781,7 @@ void wn_direct_start(bool sniffing)
 	s.displayData.name = L"Zapret";
 	s.flags = SESSION_DYNAMIC;
 	s.txnWaitTimeoutInMSec = 1000;
+	if (!engine && !tun_engine && !tun_lost && FwpmEngineOpen0(NULL, RPC_C_AUTHN_WINNT, NULL, &s, &tun_engine)) tun_engine = NULL;
 	// WinDivert is opened again when the network comes back, after the sandbox: the session of the first start is still there
 	DWORD r = engine ? 0 : FwpmEngineOpen0(NULL, RPC_C_AUTHN_WINNT, NULL, &s, &engine);
 	for (int k = 0; !r && k < 4; k++)
@@ -530,13 +799,15 @@ void wn_direct_start(bool sniffing)
 	if (!cs_ready) { InitializeCriticalSection(&cs); cs_ready = true; }
 	memset(&table, 0, sizeof(table));
 	told_code = told_others = false;
+	started = GetTickCount64();
 	own_in = sniffing ? 2 : 1;
 	if (!wake) wake = CreateEventW(NULL, FALSE, FALSE, NULL);
 	InterlockedExchange(&running, 1);
 	worker = wake ? CreateThread(NULL, 0, worker_main, NULL, CREATE_SUSPENDED, NULL) : NULL;
 	if (worker) { keep_right(worker); ResumeThread(worker); }
 	if (!worker) { InterlockedExchange(&running, 0); FwpmEngineClose0(engine); engine = NULL; return; }
-	printf("direct: heavy transfers without a bypass and heavy downloads go past the engine\n");
+	tunnels_start();
+	printf("direct: heavy transfers without a bypass, heavy downloads and VPN tunnels go past the engine\n");
 }
 
 // before the WinDivert handle closes: the filters must be gone when the driver unloads
@@ -544,6 +815,7 @@ void wn_direct_stop(void)
 {
 	if (InterlockedCompareExchange(&running, 2, 1) != 1 && InterlockedCompareExchange(&running, 2, 3) != 3) return;
 	SetEvent(wake);
+	tunnels_stop();
 	// a call into Windows waits at most for its own timeout of 1 s
 	bool clean = WaitForSingleObject(worker, 5000) == WAIT_OBJECT_0;
 	CloseHandle(worker);
